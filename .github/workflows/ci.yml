@@ -54,6 +54,8 @@ jobs:
       IMAGE: rbackup:ci-${{ github.run_id }}
     steps:
       - uses: actions/checkout@v4
+      - name: Drop stale registry logins on the shared runner
+        run: docker logout ghcr.io || true
       - name: Build image (x86_64 + aarch64 binaries)
         run: docker build -t "$IMAGE" .
       - name: End-to-end backup / restore test
@@ -81,7 +83,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build and push
         run: |
+          # Throwaway config: the job token must not stay logged in on the self-hosted runner.
+          DOCKER_CONFIG="$(mktemp -d)"
+          export DOCKER_CONFIG
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker build -t ghcr.io/arumes31/rbackup:latest -t ghcr.io/arumes31/rbackup:sha-${GITHUB_SHA::7} .
+          docker build -t ghcr.io/arumes31/rbackup:latest -t "ghcr.io/arumes31/rbackup:sha-${GITHUB_SHA::7}" .
           docker push ghcr.io/arumes31/rbackup:latest
-          docker push ghcr.io/arumes31/rbackup:sha-${GITHUB_SHA::7}
+          docker push "ghcr.io/arumes31/rbackup:sha-${GITHUB_SHA::7}"
