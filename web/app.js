@@ -155,7 +155,7 @@ function addHost() {
 
 function showEnroll(name, token) {
   const server = location.origin;
-  const cmd = `curl -fsS ${server}/agent/binary -o /usr/local/bin/rbackup && chmod 755 /usr/local/bin/rbackup && rbackup enroll ${server} ${token}`;
+  const cmd = `curl -fsS "${server}/agent/binary?arch=$(uname -m)" -o /usr/local/bin/rbackup && chmod 755 /usr/local/bin/rbackup && rbackup enroll ${server} ${token}`;
   setTimeout(() => dialog("Enroll " + name, [
     el("p", {}, "Run as root on the host (or use scripts/deploy-agent.sh), then install the service unit from deploy/:"),
     el("textarea", { readonly: true, onclick: (e) => e.target.select() }, cmd),
@@ -213,9 +213,9 @@ async function pageHost(name, tab) {
   const head = el("div", { class: "row", style: "justify-content:space-between" },
     el("h1", {}, el("span", { class: "dot " + s.state, title: s.state }), name),
     isAdmin() ? el("div", { class: "row" },
-      el("button", { onclick: () => act(() => api("POST", `/api/hosts/${enc(name)}/run`, { full: false }), "Incremental backup queued") }, "Back up now"),
-      el("button", { class: "ghost", onclick: () => act(() => api("POST", `/api/hosts/${enc(name)}/run`, { full: true }), "Full backup queued") }, "Full backup"),
-      el("button", { class: "ghost", onclick: () => act(() => api("POST", `/api/hosts/${enc(name)}/update-agent`), "Agent update queued") }, "Update agent"),
+      el("button", { onclick: () => act(() => api("POST", `/api/hosts/${enc(name)}/run`, { full: false }), "Incremental backup queued").then(() => pageHost(name, tab)) }, "Back up now"),
+      el("button", { class: "ghost", onclick: () => act(() => api("POST", `/api/hosts/${enc(name)}/run`, { full: true }), "Full backup queued").then(() => pageHost(name, tab)) }, "Full backup"),
+      el("button", { class: "ghost", onclick: () => act(() => api("POST", `/api/hosts/${enc(name)}/update-agent`), "Agent update queued").then(() => pageHost(name, tab)) }, "Update agent"),
       el("button", { class: "ghost", onclick: async () => { const r = await act(() => api("POST", `/api/hosts/${enc(name)}/token`)); showEnroll(name, r.token); } }, "New enroll token"),
     ) : null);
   const info = el("div", { class: "grid" },
@@ -230,7 +230,8 @@ async function pageHost(name, tab) {
   else if (tab === "config") body = hostConfig(name, h);
   else body = hostDbs(name, h);
   show(head, info, tabs, body);
-  if (tab !== "config") autoRefresh(() => pageHost(name, tab), 10000); else clearInterval(refreshTimer);
+  // Refresh only while something runs: re-rendering swaps buttons out from under the pointer.
+  if (tab !== "config" && s.active) autoRefresh(() => pageHost(name, tab), 5000); else clearInterval(refreshTimer);
 }
 
 async function hostSnapshots(name, h) {
@@ -294,7 +295,7 @@ function hostDbs(name, h) {
   const dbs = d.dbs || [];
   return el("div", {},
     el("div", { class: "row" }, el("p", { class: "muted" }, "Databases are detected automatically before each backup and dumped consistently (pg_dumpall, mysqldump/mariadb-dump, mongodump, Redis BGSAVE, SQLite online backup)."),
-      isAdmin() ? el("button", { class: "ghost", onclick: () => act(() => api("POST", `/api/hosts/${enc(name)}/detect`), "Detection queued; reload in a few seconds") }, "Detect now") : null),
+      isAdmin() ? el("button", { class: "ghost", onclick: () => act(() => api("POST", `/api/hosts/${enc(name)}/detect`), "Detection queued").then(() => pageHost(name, "dbs")) }, "Detect now") : null),
     dbs.length ? el("table", {}, el("thead", {}, el("tr", {}, ...["Engine", "Container", "Method", "Raw data dir (excluded after dump)"].map((t) => el("th", {}, t)))),
       el("tbody", {}, dbs.map((x) => el("tr", {}, el("td", {}, x.engine), el("td", {}, x.container || "native"), el("td", {}, x.method), el("td", { class: "mono" }, x.data_dir || "–")))))
       : el("p", {}, "No databases detected (yet)."),

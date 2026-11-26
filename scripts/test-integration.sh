@@ -9,7 +9,7 @@ IMAGE=${IMAGE:-rbackup:test}
 P=rbit$$
 NET=$P-net
 cleanup() {
-  docker rm -f $P-server $P-agent $P-pg $P-mdb >/dev/null 2>&1 || true
+  docker rm -f $P-server $P-agent $P-pg $P-mdb $P-mail >/dev/null 2>&1 || true
   docker network rm $NET >/dev/null 2>&1 || true
 }
 [ "${KEEP:-}" = 1 ] || trap cleanup EXIT
@@ -18,6 +18,7 @@ cleanup
 docker network create $NET >/dev/null
 docker run -d --name $P-pg --network $NET -e POSTGRES_PASSWORD=pgpw -e POSTGRES_USER=app postgres:16-alpine >/dev/null
 docker run -d --name $P-mdb --network $NET -e MARIADB_ROOT_PASSWORD=mdbpw mariadb:11 >/dev/null
+docker run -d --name $P-mail --network $NET axllent/mailpit:latest >/dev/null
 docker run -d --name $P-server --network $NET -e RBACKUP_ADMIN_PASSWORD=admin-pass-123 -e RBACKUP_LISTEN=0.0.0.0:8470 "$IMAGE" >/dev/null
 # The agent needs the docker CLI (DB detection) and runs as root like on a real host.
 docker run -d --name $P-agent --network $NET --user 0 -v /var/run/docker.sock:/var/run/docker.sock \
@@ -171,6 +172,26 @@ CHECK
 [ "$(docker exec $P-agent sqlite3 /restore2/testdata/app.db 'select count(*) from k')" = 2 ] || { echo "FAIL: WAL write missing from incremental"; exit 1; }
 docker exec $P-agent sh -c '[ ! -e /restore2/testdata/app.db-wal ]' || { echo "FAIL: stale WAL restored"; exit 1; }
 echo "live SQLite WAL captured by incremental"
+
+# E-mail alerts through a real SMTP server (mailpit): test mail and a failed-job alert.
+docker run --rm -i --network $NET -e S=http://$P-server:8470 -e M=http://$P-mail:8025 -e MAILHOST=$P-mail alpine:3.22 sh -s <<'CHECK'
+set -eu
+apk add -q curl jq >/dev/null
+J=/tmp/jar
+api() { m=$1; u=$2; shift 2; curl -fsS -b $J -c $J -X "$m" -H 'x-rbackup: 1' -H 'Content-Type: application/json' "$S$u" "$@"; }
+api POST /api/login -d '{"user":"admin","pass":"admin-pass-123"}' >/dev/null
+api PUT /api/settings -d "{\"smtp_host\":\"$MAILHOST\",\"smtp_port\":\"1025\",\"smtp_tls\":\"none\",\"smtp_from\":\"rbackup@test.local\",\"smtp_to\":\"ops@test.local\"}" >/dev/null
+api POST /api/settings/test-mail >/dev/null
+LAST=$(api GET /api/hosts/testhost/snapshots | jq -r '.[0].id')
+DUMP=$(api GET /api/snapshots/testhost/$LAST | jq -r '.dbs[0].path')
+D=$(api POST /api/dbrestore -d "{\"host\":\"testhost\",\"snapshot\":\"$LAST\",\"path\":\"$DUMP\",\"target_host\":\"testhost\",\"container\":\"no-such-container\",\"confirm\":\"testhost/no-such-container\"}" | jq .job)
+for i in $(seq 60); do st=$(api GET /api/jobs/$D | jq -r .status); case $st in queued|running) sleep 2;; *) break;; esac; done
+[ "$st" = failed ] || { echo "FAIL: expected failed job, got $st"; exit 1; }
+for i in $(seq 30); do n=$(curl -fsS $M/api/v1/messages | jq '.total'); [ "$n" -ge 2 ] && break; sleep 1; done
+curl -fsS $M/api/v1/messages | jq -r '.messages[].Subject'
+curl -fsS $M/api/v1/messages | jq -e '[.messages[].Subject] | any(test("test mail")) and any(test("FAILED"))' >/dev/null || { echo "FAIL: alert mails missing"; exit 1; }
+CHECK
+echo "e-mail alerts delivered"
 
 # Disaster recovery: restore straight from the repo with only the key.
 docker exec $P-server sh -c '

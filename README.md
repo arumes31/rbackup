@@ -13,6 +13,8 @@ provides the server (scheduler, repository, web UI) and the agent that runs on e
   - Full (weekly, Sunday by default): every file is read and hashed again.
 
   Every restore point can be restored on its own.
+- **Includes/excludes**: an explicit include wins over a default exclude that covers it (arm-01 includes `/mnt/usb1` although `/mnt` is excluded by default). Pseudo/network filesystems and swap files are always skipped; files deleted during the walk are not reported.
+- **Resilience**: the agent retries failed requests (server restart, network blip, 503 during maintenance) for up to 5 minutes.
 - **Retention**: the 14 newest restore points per host, configurable per host. Protected restore points are never pruned. Data no longer referenced is removed by the daily maintenance GC.
 - **Schedule**: daily at 05:00 Europe/Berlin, with a 0–15 minute random offset per host and at most 3 hosts at a time. If the agent is offline, the job is retried until 09:00 and then marked *missed*.
 
@@ -22,11 +24,15 @@ Before every backup the agent detects databases running natively or in Docker an
 
 | Engine | Method |
 |---|---|
-| PostgreSQL (incl. Patroni, Immich) | `pg_dumpall --clean --if-exists`, streamed into the snapshot as `/_db/<container>/postgres.sql` |
+| PostgreSQL (incl. Immich) | `pg_dumpall --clean --if-exists`, streamed into the snapshot as `/_db/<container>/postgres.sql` |
+| PostgreSQL under Patroni | same, connecting with `connect_address`, superuser and TLS settings from the Patroni config (read at dump time, never stored) |
 | MySQL / MariaDB | `mariadb-dump`/`mysqldump --single-transaction` (`--lock-all-tables` for Aria images) |
 | MongoDB | `mongodump --archive` |
-| Redis / Valkey | `BGSAVE`, then the fresh RDB file is backed up |
-| SQLite (any file with the SQLite header) | online backup API copy; old `-wal`/`-shm` files are left out |
+| Redis / Valkey | `BGSAVE` (password from env or `--requirepass`), then the fresh RDB file is backed up |
+| SQLite (any file with the SQLite header) | online backup API copy on every run (WAL writes do not change mtime, so these are never reused by incrementals); old `-wal`/`-shm` files are left out |
+
+A container counts as a database only when a database **server process** runs in it; app or
+backup containers that merely ship `pg_dumpall` are ignored.
 
 - After a successful dump, the raw data directory of that database is excluded.
 - A dump that fails or exits non-zero is *not* stored. Instead the raw files are kept, and the run ends with a warning and an e-mail alert.
@@ -61,12 +67,21 @@ Failures show up on the dashboard and are mailed via SMTP (Settings → E-mail a
 - **Health:** maintenance runs, test restores, alerts, "verify now".
 - **Settings:** defaults, SMTP with a test mail, users (admin / viewer), repository key export (re-asks for the password), audit log.
 
+Viewers can browse everything but cannot download, restore or change anything. Sessions are stored
+(hashed) in SQLite and survive server restarts.
+
+## Backed-up hosts
+
+web-01, web-02, web-03 (Alpine/OpenRC), web-04, web-05,
+web-06, web-07, web-08 and arm-01 (aarch64; `/mnt/usb1` included, downloads excluded).
+
 ## Deployment
 
 ```sh
 # on backup-server
 mkdir -p /srv/rbackup/data /srv/rbackup/keys && chown 10001 /srv/rbackup/data /srv/rbackup/keys
-docker compose up -d          # compose.yaml from this repo
+echo RBACKUP_IMAGE=rbackup:local > .env   # or use ghcr.io/arumes31/rbackup:latest (private, needs docker login)
+docker compose build && docker compose up -d
 cat /srv/rbackup/data/initial-admin-password
 
 # from the operator machine (uses ~/.ssh/config), per host:
