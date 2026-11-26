@@ -301,8 +301,8 @@ async fn dashboard(State(app): St, _u: User) -> R<Json<Value>> {
     }
     let failures = rows(
         &c,
-        "SELECT id, host, kind, status, error, finished FROM jobs WHERE status IN ('failed','missed','warning') ORDER BY id DESC LIMIT 15",
-        [],
+        "SELECT id, host, kind, status, error, started, created, finished FROM jobs WHERE status IN ('failed','missed','warning') AND coalesce(finished, created) > ?1 AND NOT EXISTS (SELECT 1 FROM jobs j2 WHERE j2.host = jobs.host AND j2.kind = jobs.kind AND j2.status = 'success' AND j2.id > jobs.id) ORDER BY id DESC LIMIT 15",
+        [db::now() - 3 * 86400],
     )?;
     let free = app.free_bytes();
     let total = super::total_bytes(app.repo.root());
