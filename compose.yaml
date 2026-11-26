@@ -1,0 +1,19 @@
+# Production on backup-server: data in /srv/rbackup (repo + SQLite), key in a separate directory.
+services:
+  rbackup:
+    image: ${RBACKUP_IMAGE:-ghcr.io/arumes31/rbackup:latest}
+    build: .
+    container_name: rbackup
+    restart: unless-stopped
+    # Host network so the UI/API bind only to the private (VPN) address. If tailscaled is not up
+    # yet at boot the bind fails and Docker restarts the container until it is.
+    network_mode: host
+    environment:
+      RBACKUP_LISTEN: ${RBACKUP_LISTEN:-192.0.2.10:8470}
+      RBACKUP_KEY: /keys/repo.key
+      TZ: Europe/Berlin
+    volumes:
+      - /srv/rbackup/data:/data
+      - /srv/rbackup/keys:/keys
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"

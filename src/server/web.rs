@@ -1,0 +1,1157 @@
+//! Web UI: embedded static assets plus a JSON API behind session login.
+
+use super::{App, R, St, db, err, sched, select_entries};
+use crate::repo::{Entry, valid_name};
+use anyhow::Result;
+use argon2::Argon2;
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use axum::Json;
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::http::{HeaderMap, Method, StatusCode, header, request::Parts};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+const INDEX: &str = include_str!("../../web/index.html");
+const APP_JS: &str = include_str!("../../web/app.js");
+const APP_CSS: &str = include_str!("../../web/app.css");
+const SESSION_TTL: i64 = 12 * 3600;
+
+pub struct User {
+    pub name: String,
+    pub role: String,
+}
+
+impl User {
+    fn admin(&self) -> R<()> {
+        if self.role == "admin" {
+            Ok(())
+        } else {
+            Err(err(StatusCode::FORBIDDEN, "admin role required"))
+        }
+    }
+}
+
+fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|kv| {
+            let (k, v) = kv.trim().split_once('=')?;
+            (k == name).then(|| v.to_string())
+        })
+}
+
+impl FromRequestParts<Arc<App>> for User {
+    type Rejection = super::ApiError;
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Self::Rejection> {
+        // Cross-site requests cannot set custom headers without CORS: cheap CSRF guard.
+        if parts.method != Method::GET && parts.headers.get("x-rbackup").is_none() {
+            return Err(err(StatusCode::FORBIDDEN, "missing x-rbackup header"));
+        }
+        let tok = cookie(&parts.headers, "rb_session").ok_or_else(|| err(StatusCode::UNAUTHORIZED, "login required"))?;
+        // Sessions live in SQLite (token hashed) so they survive server restarts.
+        let c = app.db();
+        let now = db::now();
+        c.execute("DELETE FROM sessions WHERE expires < ?1", [now])?;
+        let th = crate::repo::hash_hex(tok.as_bytes());
+        let row: Option<(String, String)> = c
+            .query_row(
+                "SELECT s.user, u.role FROM sessions s JOIN users u ON u.name = s.user WHERE s.token_hash=?1",
+                [&th],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (name, role) = row.ok_or_else(|| err(StatusCode::UNAUTHORIZED, "login required"))?;
+        c.execute("UPDATE sessions SET expires=?1 WHERE token_hash=?2", params![now + SESSION_TTL, th])?;
+        Ok(User { name, role })
+    }
+}
+
+pub fn hash_password(p: &str) -> Result<String> {
+    let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
+    Ok(Argon2::default()
+        .hash_password(p.as_bytes(), &salt)
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .to_string())
+}
+
+fn verify_password(p: &str, h: &str) -> bool {
+    PasswordHash::new(h)
+        .map(|ph| Argon2::default().verify_password(p.as_bytes(), &ph).is_ok())
+        .unwrap_or(false)
+}
+
+/// First start: create `admin` with a random password, written to <data>/initial-admin-password.
+pub fn ensure_admin(c: &Connection, data: &std::path::Path) -> Result<()> {
+    let n: i64 = c.query_row("SELECT count(*) FROM users", [], |r| r.get(0))?;
+    if n > 0 {
+        return Ok(());
+    }
+    let pw = std::env::var("RBACKUP_ADMIN_PASSWORD").unwrap_or_else(|_| hex::encode(rand::random::<[u8; 12]>()));
+    c.execute(
+        "INSERT INTO users(name, hash, role) VALUES ('admin', ?1, 'admin')",
+        [hash_password(&pw)?],
+    )?;
+    let f = data.join("initial-admin-password");
+    std::fs::write(&f, format!("{pw}\n"))?;
+    eprintln!("created user 'admin'; password written to {}", f.display());
+    Ok(())
+}
+
+pub fn routes() -> Router<Arc<App>> {
+    Router::new()
+        .route(
+            "/",
+            get(|| async {
+                (
+                    [
+                        (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
+                    INDEX,
+                )
+            }),
+        )
+        .route(
+            "/app.js",
+            get(|| async {
+                (
+                    [
+                        (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
+                    APP_JS,
+                )
+            }),
+        )
+        .route(
+            "/app.css",
+            get(|| async {
+                (
+                    [
+                        (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
+                    APP_CSS,
+                )
+            }),
+        )
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/api/login", post(login))
+        .route("/api/logout", post(logout))
+        .route("/api/me", get(me))
+        .route("/api/dashboard", get(dashboard))
+        .route("/api/hosts", get(hosts).post(host_add))
+        .route("/api/hosts/{name}", get(host_get).put(host_put).delete(host_delete))
+        .route("/api/hosts/{name}/run", post(host_run))
+        .route("/api/hosts/{name}/detect", post(host_detect))
+        .route("/api/hosts/{name}/token", post(host_token))
+        .route("/api/hosts/{name}/update-agent", post(host_update))
+        .route("/api/hosts/{name}/snapshots", get(host_snapshots))
+        .route("/api/snapshots/{host}/{id}", get(snap_info).delete(snap_delete))
+        .route("/api/snapshots/{host}/{id}/ls", get(snap_ls))
+        .route("/api/snapshots/{host}/{id}/search", get(snap_search))
+        .route("/api/snapshots/{host}/{id}/download", get(snap_download))
+        .route("/api/snapshots/{host}/{id}/diff", get(snap_diff))
+        .route("/api/snapshots/{host}/{id}/protect", put(snap_protect))
+        .route("/api/restore", post(restore))
+        .route("/api/dbrestore", post(dbrestore))
+        .route("/api/jobs", get(jobs))
+        .route("/api/jobs/{id}", get(job_get))
+        .route("/api/jobs/{id}/cancel", post(job_cancel))
+        .route("/api/health", get(health))
+        .route("/api/health/verify", post(health_verify))
+        .route("/api/settings", get(settings_get).put(settings_put))
+        .route("/api/settings/test-mail", post(test_mail))
+        .route("/api/users", get(users).post(user_add))
+        .route("/api/users/{name}", delete(user_delete).put(user_put))
+        .route("/api/key", post(key_export))
+        .route("/api/audit", get(audit_list))
+        .route("/api/alerts", get(alerts_list))
+}
+
+fn rows(c: &Connection, sql: &str, p: impl rusqlite::Params) -> R<Vec<Value>> {
+    let mut st = c.prepare(sql)?;
+    let names: Vec<String> = st.column_names().map(|s| s.to_string()).collect();
+    let v = st
+        .query_map(p, |r| {
+            let mut m = serde_json::Map::new();
+            for (i, n) in names.iter().enumerate() {
+                let v = match r.get_ref(i)? {
+                    rusqlite::types::ValueRef::Null => Value::Null,
+                    rusqlite::types::ValueRef::Integer(x) => json!(x),
+                    rusqlite::types::ValueRef::Real(x) => json!(x),
+                    rusqlite::types::ValueRef::Text(t) => json!(String::from_utf8_lossy(t)),
+                    rusqlite::types::ValueRef::Blob(_) => Value::Null,
+                };
+                m.insert(n.clone(), v);
+            }
+            Ok(Value::Object(m))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(v)
+}
+
+// ---------- auth ----------
+
+#[derive(Deserialize)]
+struct Login {
+    user: String,
+    pass: String,
+}
+
+async fn login(State(app): St, Json(l): Json<Login>) -> R<Response> {
+    let row: Option<(String, String)> = app
+        .db()
+        .query_row("SELECT hash, role FROM users WHERE name=?1", [&l.user], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    let ok = row.as_ref().is_some_and(|(h, _)| verify_password(&l.pass, h));
+    if !ok {
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        db::audit(&app.db(), &l.user, "login-failed", "");
+        return Err(err(StatusCode::UNAUTHORIZED, "wrong user or password"));
+    }
+    let role = row.map(|r| r.1).unwrap_or_default();
+    let tok = hex::encode(rand::random::<[u8; 32]>());
+    app.db().execute(
+        "INSERT INTO sessions(token_hash, user, expires) VALUES (?1, ?2, ?3)",
+        params![crate::repo::hash_hex(tok.as_bytes()), l.user, db::now() + SESSION_TTL],
+    )?;
+    db::audit(&app.db(), &l.user, "login", "");
+    Ok((
+        [(
+            header::SET_COOKIE,
+            format!("rb_session={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL}"),
+        )],
+        Json(json!({"user": l.user, "role": role})),
+    )
+        .into_response())
+}
+
+async fn logout(State(app): St, headers: HeaderMap) -> impl IntoResponse {
+    if let Some(t) = cookie(&headers, "rb_session") {
+        let _ = app
+            .db()
+            .execute("DELETE FROM sessions WHERE token_hash=?1", [crate::repo::hash_hex(t.as_bytes())]);
+    }
+    [(header::SET_COOKIE, "rb_session=; Path=/; Max-Age=0".to_string())]
+}
+
+async fn me(u: User) -> Json<Value> {
+    Json(json!({"user": u.name, "role": u.role, "version": env!("CARGO_PKG_VERSION")}))
+}
+
+// ---------- dashboard & hosts ----------
+
+fn host_status(c: &Connection, name: &str, paused: i64, last_seen: Option<i64>) -> R<Value> {
+    let now = db::now();
+    let last_job = rows(
+        c,
+        "SELECT id, status, kind, finished, error FROM jobs WHERE host=?1 AND kind='backup' AND status NOT IN ('queued','running') ORDER BY id DESC LIMIT 1",
+        [name],
+    )?;
+    let running = rows(
+        c,
+        "SELECT id, kind, progress, started FROM jobs WHERE host=?1 AND status IN ('queued','running') ORDER BY id LIMIT 1",
+        [name],
+    )?;
+    let last_ok: Option<i64> = c
+        .query_row("SELECT max(finished) FROM snapshots WHERE host=?1", [name], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let online = last_seen.is_some_and(|t| t > now - 90);
+    let last_status = last_job.first().and_then(|j| j["status"].as_str()).unwrap_or("");
+    let state = if paused != 0 {
+        "paused"
+    } else if last_ok.is_none_or(|t| t < now - 26 * 3600) || last_status == "failed" || last_status == "missed" {
+        "red"
+    } else if last_status == "warning" || !online {
+        "yellow"
+    } else {
+        "green"
+    };
+    Ok(json!({"state": state, "online": online, "last_ok": last_ok, "last_job": last_job.first(), "active": running.first()}))
+}
+
+async fn dashboard(State(app): St, _u: User) -> R<Json<Value>> {
+    let c = app.db();
+    let mut hosts = rows(
+        &c,
+        "SELECT h.name, h.paused, h.last_seen, h.agent_version, h.schedule, h.agent_key_hash IS NOT NULL AS enrolled,
+           (SELECT count(*) FROM snapshots s WHERE s.host=h.name) AS snapshots,
+           (SELECT coalesce(sum(bytes_new),0) FROM snapshots s WHERE s.host=h.name) AS stored,
+           (SELECT size FROM snapshots s WHERE s.host=h.name ORDER BY id DESC LIMIT 1) AS size
+         FROM hosts h ORDER BY h.name",
+        [],
+    )?;
+    for h in hosts.iter_mut() {
+        let name = h["name"].as_str().unwrap_or("").to_string();
+        h["status"] = host_status(&c, &name, h["paused"].as_i64().unwrap_or(0), h["last_seen"].as_i64())?;
+    }
+    let failures = rows(
+        &c,
+        "SELECT id, host, kind, status, error, finished FROM jobs WHERE status IN ('failed','missed','warning') ORDER BY id DESC LIMIT 15",
+        [],
+    )?;
+    let free = app.free_bytes();
+    let total = super::total_bytes(app.repo.root());
+    Ok(Json(json!({
+        "hosts": hosts, "failures": failures,
+        "disk": {"free": free, "total": total, "repo": db::setting(&c, "repo_size").parse::<u64>().unwrap_or(0)},
+        "last_verify": serde_json::from_str::<Value>(&db::setting(&c, "last_verify")).unwrap_or(Value::Null),
+    })))
+}
+
+async fn hosts(State(app): St, _u: User) -> R<Json<Vec<Value>>> {
+    Ok(Json(rows(&app.db(), "SELECT name FROM hosts ORDER BY name", [])?))
+}
+
+#[derive(Deserialize)]
+struct NewHost {
+    name: String,
+}
+
+async fn host_add(State(app): St, u: User, Json(h): Json<NewHost>) -> R<Json<Value>> {
+    u.admin()?;
+    if !valid_name(&h.name) || h.name == "-" {
+        return Err(err(StatusCode::BAD_REQUEST, "host name: letters, digits, - _ . only"));
+    }
+    let tok = hex::encode(rand::random::<[u8; 24]>());
+    let c = app.db();
+    c.execute(
+        "INSERT INTO hosts(name, enroll_token, created) VALUES (?1, ?2, ?3)",
+        params![h.name, tok, db::now()],
+    )
+    .map_err(|e| err(StatusCode::CONFLICT, e.to_string()))?;
+    db::audit(&c, &u.name, "host-add", &h.name);
+    Ok(Json(json!({"name": h.name, "token": tok})))
+}
+
+async fn host_get(State(app): St, _u: User, Path(name): Path<String>) -> R<Json<Value>> {
+    let c = app.db();
+    let mut v = rows(
+        &c,
+        "SELECT name, schedule, tz, includes, excludes, stop_services, retention, full_day, paused, last_seen, agent_version, agent_hostname, detect, enroll_token IS NOT NULL AS pending_enroll, agent_key_hash IS NOT NULL AS enrolled FROM hosts WHERE name=?1",
+        [&name],
+    )?;
+    let mut h = v.pop().ok_or_else(|| err(StatusCode::NOT_FOUND, "no such host"))?;
+    for k in ["includes", "excludes", "stop_services", "detect"] {
+        if let Some(s) = h[k].as_str() {
+            h[k] = serde_json::from_str(s).unwrap_or(Value::Null);
+        }
+    }
+    h["status"] = host_status(&c, &name, h["paused"].as_i64().unwrap_or(0), h["last_seen"].as_i64())?;
+    h["default_excludes"] = serde_json::from_str(&db::setting(&c, "default_excludes")).unwrap_or(Value::Null);
+    h["default_tz"] = json!(db::setting(&c, "tz"));
+    Ok(Json(h))
+}
+
+#[derive(Deserialize)]
+struct HostCfg {
+    schedule: String,
+    #[serde(default)]
+    tz: String,
+    includes: Vec<String>,
+    excludes: Vec<String>,
+    stop_services: Vec<String>,
+    retention: i64,
+    full_day: i64,
+    paused: bool,
+}
+
+fn clean_paths(v: Vec<String>) -> R<Vec<String>> {
+    let v: Vec<String> = v.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    if v.iter().any(|p| !(p.starts_with('/') || p.starts_with('*'))) {
+        return Err(err(StatusCode::BAD_REQUEST, "paths must be absolute (or *suffix patterns)"));
+    }
+    Ok(v)
+}
+
+async fn host_put(State(app): St, u: User, Path(name): Path<String>, Json(h): Json<HostCfg>) -> R<StatusCode> {
+    u.admin()?;
+    if !h.schedule.trim().is_empty() && crate::clock::parse_hm(&h.schedule).is_none() {
+        return Err(err(StatusCode::BAD_REQUEST, "schedule must be HH:MM (or empty to disable)"));
+    }
+    if !h.tz.is_empty() && !crate::clock::valid_tz(&h.tz) {
+        return Err(err(StatusCode::BAD_REQUEST, "unknown time zone"));
+    }
+    if !(1..=365).contains(&h.retention) || !(0..=7).contains(&h.full_day) {
+        return Err(err(StatusCode::BAD_REQUEST, "retention 1-365, full day 0 (Sun) - 6, 7 = never"));
+    }
+    let includes = clean_paths(h.includes)?;
+    if includes.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "at least one include path"));
+    }
+    let stop: Vec<String> = h
+        .stop_services
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if stop.iter().any(|s| !valid_name(s) && !s.ends_with(".service")) {
+        return Err(err(StatusCode::BAD_REQUEST, "invalid service/container name"));
+    }
+    let c = app.db();
+    let n = c.execute(
+        "UPDATE hosts SET schedule=?1, tz=?2, includes=?3, excludes=?4, stop_services=?5, retention=?6, full_day=?7, paused=?8 WHERE name=?9",
+        params![
+            h.schedule.trim(),
+            h.tz,
+            json!(includes).to_string(),
+            json!(clean_paths(h.excludes)?).to_string(),
+            json!(stop).to_string(),
+            h.retention,
+            h.full_day,
+            h.paused as i64,
+            name
+        ],
+    )?;
+    if n == 0 {
+        return Err(err(StatusCode::NOT_FOUND, "no such host"));
+    }
+    db::audit(&c, &u.name, "host-edit", &name);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn host_delete(State(app): St, u: User, Path(name): Path<String>) -> R<StatusCode> {
+    u.admin()?;
+    let c = app.db();
+    let snaps: i64 = c.query_row("SELECT count(*) FROM snapshots WHERE host=?1", [&name], |r| r.get(0))?;
+    if snaps > 0 {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "delete its snapshots first (or pause the host to keep them)",
+        ));
+    }
+    c.execute("DELETE FROM hosts WHERE name=?1", [&name])?;
+    db::audit(&c, &u.name, "host-delete", &name);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct RunReq {
+    #[serde(default)]
+    full: bool,
+}
+
+fn queue(app: &App, u: &User, host: &str, kind: &str, p: Value) -> R<Json<Value>> {
+    let c = app.db();
+    let enrolled: Option<i64> = c
+        .query_row("SELECT 1 FROM hosts WHERE name=?1 AND agent_key_hash IS NOT NULL", [host], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if enrolled.is_none() {
+        return Err(err(StatusCode::BAD_REQUEST, "host has no enrolled agent"));
+    }
+    let id = db::create_job(&c, host, kind, &p, &u.name, None, None)?;
+    db::audit(&c, &u.name, kind, &format!("{host} job {id} {p}"));
+    Ok(Json(json!({"job": id})))
+}
+
+async fn host_run(State(app): St, u: User, Path(name): Path<String>, Json(r): Json<RunReq>) -> R<Json<Value>> {
+    u.admin()?;
+    queue(&app, &u, &name, "backup", json!({"full": r.full}))
+}
+
+async fn host_detect(State(app): St, u: User, Path(name): Path<String>) -> R<Json<Value>> {
+    u.admin()?;
+    queue(&app, &u, &name, "detect", json!({}))
+}
+
+async fn host_update(State(app): St, u: User, Path(name): Path<String>) -> R<Json<Value>> {
+    u.admin()?;
+    queue(&app, &u, &name, "update", json!({}))
+}
+
+async fn host_token(State(app): St, u: User, Path(name): Path<String>) -> R<Json<Value>> {
+    u.admin()?;
+    let tok = hex::encode(rand::random::<[u8; 24]>());
+    let c = app.db();
+    if c.execute("UPDATE hosts SET enroll_token=?1 WHERE name=?2", params![tok, name])? == 0 {
+        return Err(err(StatusCode::NOT_FOUND, "no such host"));
+    }
+    db::audit(&c, &u.name, "host-token", &name);
+    Ok(Json(json!({"token": tok})))
+}
+
+async fn host_snapshots(State(app): St, _u: User, Path(name): Path<String>) -> R<Json<Vec<Value>>> {
+    Ok(Json(rows(
+        &app.db(),
+        "SELECT * FROM snapshots WHERE host=?1 ORDER BY id DESC",
+        [&name],
+    )?))
+}
+
+// ---------- snapshots ----------
+
+async fn load(app: &Arc<App>, host: String, id: String) -> R<Arc<crate::repo::Snapshot>> {
+    if !valid_name(&host) || !valid_name(&id) {
+        return Err(err(StatusCode::BAD_REQUEST, "bad snapshot reference"));
+    }
+    let a = app.clone();
+    tokio::task::spawn_blocking(move || a.snapshot(&host, &id))
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?
+        .map_err(|e| err(StatusCode::NOT_FOUND, format!("{e:#}")))
+}
+
+fn entry_json(e: &Entry) -> Value {
+    json!({"path": e.path, "kind": e.kind.to_string(), "mode": e.mode, "uid": e.uid, "gid": e.gid, "size": e.size,
+           "mtime": e.mtime / 1_000_000_000, "target": e.target, "hash": e.hash})
+}
+
+async fn snap_info(State(app): St, _u: User, Path((host, id)): Path<(String, String)>) -> R<Json<Value>> {
+    let s = load(&app, host.clone(), id.clone()).await?;
+    let row = rows(&app.db(), "SELECT * FROM snapshots WHERE host=?1 AND id=?2", params![host, id])?;
+    let dbs: Vec<Value> = s
+        .entries
+        .iter()
+        .filter(|e| e.path.starts_with("/_db/") && e.kind == 'f')
+        .map(entry_json)
+        .collect();
+    Ok(Json(
+        json!({"row": row.first(), "kind": s.kind, "parent": s.parent, "warnings": s.warnings, "entries": s.entries.len(), "dbs": dbs}),
+    ))
+}
+
+fn parent_of(p: &str) -> &str {
+    match p.rfind('/') {
+        Some(0) if p.len() > 1 => "/",
+        Some(i) if i > 0 => &p[..i],
+        _ => "",
+    }
+}
+
+#[derive(Deserialize)]
+struct PathQ {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    fmt: String,
+    #[serde(default)]
+    other: String,
+}
+
+async fn snap_ls(State(app): St, _u: User, Path((host, id)): Path<(String, String)>, Query(q): Query<PathQ>) -> R<Json<Value>> {
+    let s = load(&app, host, id).await?;
+    let dir = if q.path.is_empty() { "/" } else { q.path.trim_end_matches('/') };
+    let dir = if dir.is_empty() { "/" } else { dir };
+    let mut items: Vec<Value> = s
+        .entries
+        .iter()
+        .filter(|e| e.path != "/" && parent_of(&e.path) == dir)
+        .map(entry_json)
+        .collect();
+    // The "/_db" virtual folder holds the database dumps.
+    if dir == "/" && s.entries.iter().any(|e| e.path.starts_with("/_db/")) && !s.entries.iter().any(|e| e.path == "/_db") {
+        items.push(json!({"path": "/_db", "kind": "d", "size": 0, "mode": 0o700, "mtime": s.finished}));
+    }
+    let virt: std::collections::BTreeSet<String> = if dir == "/_db" {
+        s.entries
+            .iter()
+            .filter(|e| e.path.starts_with("/_db/"))
+            .map(|e| parent_of(&e.path).to_string())
+            .filter(|p| p != "/_db")
+            .collect()
+    } else {
+        Default::default()
+    };
+    for v in virt {
+        items.push(json!({"path": v, "kind": "d", "size": 0, "mode": 0o700, "mtime": s.finished}));
+    }
+    items.sort_by(|a, b| (a["kind"] != "d", a["path"].as_str()).cmp(&(b["kind"] != "d", b["path"].as_str())));
+    Ok(Json(json!({"path": dir, "items": items})))
+}
+
+async fn snap_search(State(app): St, _u: User, Path((host, id)): Path<(String, String)>, Query(q): Query<PathQ>) -> R<Json<Value>> {
+    let s = load(&app, host, id).await?;
+    let needle = q.q.to_lowercase();
+    if needle.len() < 2 {
+        return Err(err(StatusCode::BAD_REQUEST, "search needs at least 2 characters"));
+    }
+    let hits: Vec<Value> = s
+        .entries
+        .iter()
+        .filter(|e| e.path.to_lowercase().contains(&needle))
+        .take(500)
+        .map(entry_json)
+        .collect();
+    Ok(Json(json!({"items": hits})))
+}
+
+/// Streams repo chunks of one file as a `Read`.
+struct ChunkReader {
+    repo: Arc<crate::repo::Repo>,
+    chunks: std::vec::IntoIter<String>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl std::io::Read for ChunkReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.pos >= self.buf.len() {
+            let Some(h) = self.chunks.next() else { return Ok(0) };
+            self.buf = self.repo.get_chunk(&h).map_err(std::io::Error::other)?;
+            self.pos = 0;
+        }
+        let n = out.len().min(self.buf.len() - self.pos);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+fn write_archive(repo: Arc<crate::repo::Repo>, entries: Vec<Entry>, base: String, zip: bool, w: impl std::io::Write) -> Result<()> {
+    let strip = parent_of(&base).to_string();
+    let rel = |p: &str| p.strip_prefix(&strip).unwrap_or(p).trim_start_matches('/').to_string();
+    if zip {
+        use zip::write::SimpleFileOptions;
+        let mut z = zip::ZipWriter::new_stream(w);
+        for e in &entries {
+            let name = rel(&e.path);
+            if name.is_empty() {
+                continue;
+            }
+            let opts = SimpleFileOptions::default()
+                .unix_permissions(e.mode)
+                .large_file(e.size > u32::MAX as u64);
+            match e.kind {
+                'd' => z.add_directory(format!("{name}/"), opts)?,
+                'f' => {
+                    z.start_file(name, opts.compression_method(zip::CompressionMethod::Deflated))?;
+                    let mut r = ChunkReader {
+                        repo: repo.clone(),
+                        chunks: e.chunks.clone().into_iter(),
+                        buf: vec![],
+                        pos: 0,
+                    };
+                    std::io::copy(&mut r, &mut z)?;
+                }
+                'l' => z.add_symlink(name, e.target.clone().unwrap_or_default(), opts)?,
+                _ => {}
+            }
+        }
+        z.finish()?;
+    } else {
+        let mut t = tar::Builder::new(zstd::Encoder::new(w, 3)?.auto_finish());
+        for e in &entries {
+            let name = rel(&e.path);
+            if name.is_empty() {
+                continue;
+            }
+            let mut h = tar::Header::new_gnu();
+            h.set_mode(e.mode);
+            h.set_uid(e.uid as u64);
+            h.set_gid(e.gid as u64);
+            h.set_mtime((e.mtime / 1_000_000_000).max(0) as u64);
+            match e.kind {
+                'd' => {
+                    h.set_entry_type(tar::EntryType::Directory);
+                    h.set_size(0);
+                    t.append_data(&mut h, &name, std::io::empty())?;
+                }
+                'f' => {
+                    h.set_size(e.size);
+                    let r = ChunkReader {
+                        repo: repo.clone(),
+                        chunks: e.chunks.clone().into_iter(),
+                        buf: vec![],
+                        pos: 0,
+                    };
+                    t.append_data(&mut h, &name, r)?;
+                }
+                'l' => {
+                    h.set_entry_type(tar::EntryType::Symlink);
+                    h.set_size(0);
+                    t.append_link(&mut h, &name, e.target.as_deref().unwrap_or(""))?;
+                }
+                _ => {}
+            }
+        }
+        t.into_inner()?;
+    }
+    Ok(())
+}
+
+async fn snap_download(State(app): St, u: User, Path((host, id)): Path<(String, String)>, Query(q): Query<PathQ>) -> R<Response> {
+    // Downloads hand out backup contents (incl. DB dumps and secrets): admins only.
+    u.admin()?;
+    let s = load(&app, host.clone(), id.clone()).await?;
+    let path = if q.path.is_empty() { "/".to_string() } else { q.path.clone() };
+    let sel = select_entries(&s, std::slice::from_ref(&path));
+    if sel.is_empty() && path != "/_db" {
+        return Err(err(StatusCode::NOT_FOUND, "path not in snapshot"));
+    }
+    db::audit(&app.db(), &u.name, "download", &format!("{host}/{id}:{path}"));
+    let name = path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("root").to_string();
+    let repo = app.repo.clone();
+    let (rd, wr) = tokio::io::duplex(256 * 1024);
+    let single = sel.len() == 1 && sel[0].kind == 'f';
+    let zip = q.fmt == "zip";
+    let filename = if single {
+        name.clone()
+    } else if zip {
+        format!("{host}-{id}-{name}.zip")
+    } else {
+        format!("{host}-{id}-{name}.tar.zst")
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut w = tokio_util::io::SyncIoBridge::new(wr);
+        let r = if single {
+            crate::repo::restore_file(&repo, &sel[0], &mut w)
+        } else {
+            write_archive(repo, sel, path, zip, &mut w)
+        };
+        if let Err(e) = r {
+            eprintln!("download failed: {e:#}");
+        }
+        let _ = std::io::Write::flush(&mut w);
+    });
+    let body = Body::from_stream(tokio_util::io::ReaderStream::new(rd));
+    let safe: String = filename
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' })
+        .collect();
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{safe}\"")),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+async fn snap_diff(State(app): St, _u: User, Path((host, id)): Path<(String, String)>, Query(q): Query<PathQ>) -> R<Json<Value>> {
+    let a = load(&app, host.clone(), q.other.clone()).await?;
+    let b = load(&app, host, id).await?;
+    let old: HashMap<&str, &Entry> = a.entries.iter().map(|e| (e.path.as_str(), e)).collect();
+    let new: HashMap<&str, &Entry> = b.entries.iter().map(|e| (e.path.as_str(), e)).collect();
+    let cap = 2000;
+    let mut added: Vec<Value> = b
+        .entries
+        .iter()
+        .filter(|e| !old.contains_key(e.path.as_str()))
+        .map(entry_json)
+        .collect();
+    let mut removed: Vec<Value> = a
+        .entries
+        .iter()
+        .filter(|e| !new.contains_key(e.path.as_str()))
+        .map(entry_json)
+        .collect();
+    let mut changed: Vec<Value> = b
+        .entries
+        .iter()
+        .filter(|e| {
+            old.get(e.path.as_str())
+                .is_some_and(|o| o.kind != e.kind || o.hash != e.hash || o.target != e.target || o.mode != e.mode)
+        })
+        .map(entry_json)
+        .collect();
+    let counts = json!({"added": added.len(), "removed": removed.len(), "changed": changed.len()});
+    added.truncate(cap);
+    removed.truncate(cap);
+    changed.truncate(cap);
+    Ok(Json(
+        json!({"counts": counts, "added": added, "removed": removed, "changed": changed}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct Protect {
+    protected: bool,
+}
+
+async fn snap_protect(State(app): St, u: User, Path((host, id)): Path<(String, String)>, Json(p): Json<Protect>) -> R<StatusCode> {
+    u.admin()?;
+    let c = app.db();
+    c.execute(
+        "UPDATE snapshots SET protected=?1 WHERE host=?2 AND id=?3",
+        params![p.protected as i64, host, id],
+    )?;
+    db::audit(
+        &c,
+        &u.name,
+        if p.protected { "protect" } else { "unprotect" },
+        &format!("{host}/{id}"),
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn snap_delete(State(app): St, u: User, Path((host, id)): Path<(String, String)>) -> R<StatusCode> {
+    u.admin()?;
+    app.repo.delete_snapshot(&host, &id)?;
+    app.forget_snapshot(&host, &id);
+    let c = app.db();
+    c.execute("DELETE FROM snapshots WHERE host=?1 AND id=?2", params![host, id])?;
+    db::audit(&c, &u.name, "snapshot-delete", &format!("{host}/{id}"));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------- restore ----------
+
+#[derive(Deserialize)]
+struct RestoreReq {
+    host: String,
+    snapshot: String,
+    paths: Vec<String>,
+    target_host: String,
+    #[serde(default)]
+    target_path: String,
+    #[serde(default)]
+    overwrite: String,
+}
+
+async fn restore(State(app): St, u: User, Json(r): Json<RestoreReq>) -> R<Json<Value>> {
+    u.admin()?;
+    if r.paths.is_empty() || r.paths.iter().any(|p| !p.starts_with('/') || p.contains("/../")) {
+        return Err(err(StatusCode::BAD_REQUEST, "select absolute paths to restore"));
+    }
+    if !r.target_path.is_empty() && !r.target_path.starts_with('/') {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "target path must be absolute (empty = original location)",
+        ));
+    }
+    let ow = match r.overwrite.as_str() {
+        "overwrite" | "rename" => r.overwrite.clone(),
+        _ => "skip".into(),
+    };
+    load(&app, r.host.clone(), r.snapshot.clone()).await?;
+    queue(
+        &app,
+        &u,
+        &r.target_host,
+        "restore",
+        json!({"src_host": r.host, "snapshot": r.snapshot, "paths": r.paths, "target": r.target_path, "overwrite": ow}),
+    )
+}
+
+#[derive(Deserialize)]
+struct DbRestoreReq {
+    host: String,
+    snapshot: String,
+    path: String,
+    target_host: String,
+    #[serde(default)]
+    container: String,
+    confirm: String,
+}
+
+async fn dbrestore(State(app): St, u: User, Json(r): Json<DbRestoreReq>) -> R<Json<Value>> {
+    u.admin()?;
+    let want = if r.container.is_empty() {
+        format!("{}/native", r.target_host)
+    } else {
+        format!("{}/{}", r.target_host, r.container)
+    };
+    if r.confirm != want {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("type \"{want}\" to confirm overwriting that database"),
+        ));
+    }
+    let engine = if r.path.ends_with("/postgres.sql") {
+        "postgres"
+    } else if r.path.ends_with("/mysql.sql") {
+        "mysql"
+    } else if r.path.ends_with("/mongo.archive") {
+        "mongo"
+    } else {
+        return Err(err(StatusCode::BAD_REQUEST, "not a database dump"));
+    };
+    let s = load(&app, r.host.clone(), r.snapshot.clone()).await?;
+    if !s.entries.iter().any(|e| e.path == r.path) {
+        return Err(err(StatusCode::NOT_FOUND, "dump not in snapshot"));
+    }
+    queue(
+        &app,
+        &u,
+        &r.target_host,
+        "dbrestore",
+        json!({"src_host": r.host, "snapshot": r.snapshot, "path": r.path, "engine": engine, "container": r.container}),
+    )
+}
+
+// ---------- jobs ----------
+
+#[derive(Deserialize)]
+struct JobsQ {
+    #[serde(default)]
+    host: String,
+    #[serde(default)]
+    limit: i64,
+}
+
+async fn jobs(State(app): St, _u: User, Query(q): Query<JobsQ>) -> R<Json<Vec<Value>>> {
+    let limit = if q.limit <= 0 { 100 } else { q.limit.min(1000) };
+    let sql = "SELECT id, host, kind, status, created, started, finished, progress, bytes_new, error, user, params FROM jobs WHERE (?1='' OR host=?1) ORDER BY id DESC LIMIT ?2";
+    Ok(Json(rows(&app.db(), sql, params![q.host, limit])?))
+}
+
+async fn job_get(State(app): St, _u: User, Path(id): Path<i64>) -> R<Json<Value>> {
+    let mut v = rows(&app.db(), "SELECT * FROM jobs WHERE id=?1", [id])?;
+    v.pop().map(Json).ok_or_else(|| err(StatusCode::NOT_FOUND, "no such job"))
+}
+
+async fn job_cancel(State(app): St, u: User, Path(id): Path<i64>) -> R<StatusCode> {
+    u.admin()?;
+    let c = app.db();
+    c.execute("UPDATE jobs SET cancel=1 WHERE id=?1", [id])?;
+    c.execute(
+        "UPDATE jobs SET status='cancelled', finished=?1 WHERE id=?2 AND status='queued'",
+        params![db::now(), id],
+    )?;
+    db::audit(&c, &u.name, "job-cancel", &id.to_string());
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------- health ----------
+
+async fn health(State(app): St, _u: User) -> R<Json<Value>> {
+    let c = app.db();
+    let maint = rows(
+        &c,
+        "SELECT id, status, started, finished, error, result FROM jobs WHERE kind='maintenance' ORDER BY id DESC LIMIT 20",
+        [],
+    )?;
+    let verify = rows(
+        &c,
+        "SELECT host, id, verify FROM snapshots WHERE verify != '' ORDER BY id DESC LIMIT 50",
+        [],
+    )?;
+    let alerts = rows(&c, "SELECT ts, subject, mailed FROM alerts ORDER BY id DESC LIMIT 30", [])?;
+    Ok(Json(json!({
+        "maintenance": maint, "test_restores": verify, "alerts": alerts,
+        "disk": {"free": app.free_bytes(), "total": super::total_bytes(app.repo.root()), "repo": db::setting(&c, "repo_size").parse::<u64>().unwrap_or(0)},
+        "last_verify": serde_json::from_str::<Value>(&db::setting(&c, "last_verify")).unwrap_or(Value::Null),
+    })))
+}
+
+#[derive(Deserialize)]
+struct VerifyReq {
+    #[serde(default)]
+    full: bool,
+}
+
+async fn health_verify(State(app): St, u: User, Json(v): Json<VerifyReq>) -> R<Json<Value>> {
+    u.admin()?;
+    db::audit(&app.db(), &u.name, "verify", if v.full { "full" } else { "sample" });
+    let a = app.clone();
+    let user = u.name.clone();
+    tokio::spawn(async move {
+        let a2 = a.clone();
+        if let Ok(Ok(alerts)) = tokio::task::spawn_blocking(move || sched::maintenance(&a2, v.full, true, &user)).await {
+            for (k, s, b) in alerts {
+                sched::alert(&a, &k, &s, &b).await;
+            }
+        }
+    });
+    Ok(Json(json!({"started": true})))
+}
+
+// ---------- settings, users, key, audit ----------
+
+const SETTING_KEYS: &[&str] = &[
+    "tz",
+    "max_parallel",
+    "default_excludes",
+    "retry_until",
+    "verify_percent",
+    "min_free_gb",
+    "warn_free_gb",
+    "smtp_host",
+    "smtp_port",
+    "smtp_user",
+    "smtp_pass",
+    "smtp_from",
+    "smtp_to",
+    "smtp_tls",
+];
+
+async fn settings_get(State(app): St, _u: User) -> R<Json<Value>> {
+    let c = app.db();
+    let mut m = serde_json::Map::new();
+    for k in SETTING_KEYS {
+        let v = db::setting(&c, k);
+        m.insert(
+            k.to_string(),
+            json!(if *k == "smtp_pass" && !v.is_empty() {
+                "********".to_string()
+            } else {
+                v
+            }),
+        );
+    }
+    Ok(Json(Value::Object(m)))
+}
+
+async fn settings_put(State(app): St, u: User, Json(v): Json<HashMap<String, String>>) -> R<StatusCode> {
+    u.admin()?;
+    let c = app.db();
+    for (k, val) in &v {
+        if !SETTING_KEYS.contains(&k.as_str()) {
+            return Err(err(StatusCode::BAD_REQUEST, format!("unknown setting {k}")));
+        }
+        if k == "smtp_pass" && val == "********" {
+            continue;
+        }
+        let bad = match k.as_str() {
+            "tz" => !crate::clock::valid_tz(val),
+            "retry_until" => crate::clock::parse_hm(val).is_none(),
+            "max_parallel" | "verify_percent" | "min_free_gb" | "warn_free_gb" | "smtp_port" => val.parse::<u32>().is_err(),
+            "default_excludes" => serde_json::from_str::<Vec<String>>(val).is_err(),
+            "smtp_tls" => !["starttls", "tls", "none"].contains(&val.as_str()),
+            _ => false,
+        };
+        if bad {
+            return Err(err(StatusCode::BAD_REQUEST, format!("invalid value for {k}")));
+        }
+        db::set_setting(&c, k, val)?;
+    }
+    db::audit(&c, &u.name, "settings", &v.keys().cloned().collect::<Vec<_>>().join(","));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn test_mail(State(app): St, u: User) -> R<Json<Value>> {
+    u.admin()?;
+    let a = app.clone();
+    let r = tokio::task::spawn_blocking(move || sched::send_mail(&a, "[rbackup] test mail", "SMTP settings work."))
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    match r {
+        Ok(true) => Ok(Json(json!({"ok": true}))),
+        Ok(false) => Err(err(StatusCode::BAD_REQUEST, "SMTP host, from and to must be set")),
+        Err(e) => Err(err(StatusCode::BAD_GATEWAY, format!("{e:#}"))),
+    }
+}
+
+async fn users(State(app): St, u: User) -> R<Json<Vec<Value>>> {
+    u.admin()?;
+    Ok(Json(rows(&app.db(), "SELECT name, role FROM users ORDER BY name", [])?))
+}
+
+#[derive(Deserialize)]
+struct NewUser {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    role: String,
+    password: String,
+}
+
+async fn user_add(State(app): St, u: User, Json(n): Json<NewUser>) -> R<StatusCode> {
+    u.admin()?;
+    if !valid_name(&n.name) || n.password.len() < 10 || !["admin", "viewer"].contains(&n.role.as_str()) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "name (letters/digits), password >= 10 chars, role admin|viewer",
+        ));
+    }
+    let c = app.db();
+    c.execute(
+        "INSERT INTO users(name, hash, role) VALUES (?1, ?2, ?3)",
+        params![n.name, hash_password(&n.password)?, n.role],
+    )
+    .map_err(|e| err(StatusCode::CONFLICT, e.to_string()))?;
+    db::audit(&c, &u.name, "user-add", &n.name);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn user_put(State(app): St, u: User, Path(name): Path<String>, Json(n): Json<NewUser>) -> R<StatusCode> {
+    if u.name != name {
+        u.admin()?;
+    }
+    if n.password.len() < 10 {
+        return Err(err(StatusCode::BAD_REQUEST, "password >= 10 chars"));
+    }
+    let c = app.db();
+    c.execute("UPDATE users SET hash=?1 WHERE name=?2", params![hash_password(&n.password)?, name])?;
+    db::audit(&c, &u.name, "password", &name);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn user_delete(State(app): St, u: User, Path(name): Path<String>) -> R<StatusCode> {
+    u.admin()?;
+    if u.name == name {
+        return Err(err(StatusCode::BAD_REQUEST, "cannot delete yourself"));
+    }
+    let c = app.db();
+    c.execute("DELETE FROM users WHERE name=?1", [&name])?;
+    c.execute("DELETE FROM sessions WHERE user=?1", [&name])?;
+    db::audit(&c, &u.name, "user-delete", &name);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct KeyReq {
+    password: String,
+}
+
+/// Repository key export for disaster recovery; re-asks the password.
+async fn key_export(State(app): St, u: User, Json(k): Json<KeyReq>) -> R<Json<Value>> {
+    u.admin()?;
+    let h: String = app
+        .db()
+        .query_row("SELECT hash FROM users WHERE name=?1", [&u.name], |r| r.get(0))?;
+    if !verify_password(&k.password, &h) {
+        return Err(err(StatusCode::FORBIDDEN, "wrong password"));
+    }
+    let path = std::env::var("RBACKUP_KEY")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| app.data.join("keys/repo.key"));
+    let key = std::fs::read_to_string(path).map_err(anyhow::Error::from)?;
+    db::audit(&app.db(), &u.name, "key-export", "");
+    Ok(Json(json!({"key": key.trim()})))
+}
+
+async fn audit_list(State(app): St, u: User) -> R<Json<Vec<Value>>> {
+    u.admin()?;
+    Ok(Json(rows(
+        &app.db(),
+        "SELECT ts, user, action, detail FROM audit ORDER BY id DESC LIMIT 300",
+        [],
+    )?))
+}
+
+async fn alerts_list(State(app): St, _u: User) -> R<Json<Vec<Value>>> {
+    Ok(Json(rows(
+        &app.db(),
+        "SELECT ts, key, subject, body, mailed FROM alerts ORDER BY id DESC LIMIT 100",
+        [],
+    )?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parents() {
+        assert_eq!(parent_of("/etc"), "/");
+        assert_eq!(parent_of("/etc/ssh/sshd_config"), "/etc/ssh");
+        assert_eq!(parent_of("/"), "");
+    }
+
+    #[test]
+    fn passwords() {
+        let h = hash_password("correct horse").unwrap();
+        assert!(verify_password("correct horse", &h));
+        assert!(!verify_password("wrong", &h));
+    }
+}

@@ -1,0 +1,13 @@
+#!/sbin/openrc-run
+name="rbackup-agent"
+command="/usr/local/bin/rbackup"
+command_args="agent"
+supervisor=supervise-daemon
+respawn_delay=10
+output_log="/var/log/rbackup-agent.log"
+error_log="/var/log/rbackup-agent.log"
+
+depend() {
+	need net
+	after docker tailscale
+}

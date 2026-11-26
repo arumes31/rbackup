@@ -1,0 +1,105 @@
+# rbackup
+
+Deduplicating, encrypted backup system for a fleet of Linux servers. One Rust binary
+provides the server (scheduler, repository, web UI) and the agent that runs on each host.
+
+## How it works
+
+- **Server**: a Docker container on backup-server that keeps its data in `/srv/rbackup`. The web UI and API listen on the private (VPN) address only, `http://192.0.2.10:8470`.
+- **Agent**: a static binary run by systemd or OpenRC on each host, for x86_64 and aarch64. It dials out to the server and long-polls for commands from a closed set: backup, restore, DB reload, detect, update. Hosts need no open ports.
+- **Data path**: the agent splits files into content-defined chunks (FastCDC, about 1 MiB), hashes them with BLAKE3 and uploads only chunks the server doesn't have yet, zstd-compressed. The server re-checks each hash, encrypts the chunk with XChaCha20-Poly1305 and stores it under `repo/chunks/`. Snapshot manifests are stored encrypted under `repo/snapshots/<host>/`.
+- **Backup types**:
+  - Incremental (daily): files whose size, mtime, ctime and inode are unchanged reuse their previous chunk lists.
+  - Full (weekly, Sunday by default): every file is read and hashed again.
+
+  Every restore point can be restored on its own.
+- **Retention**: the 14 newest restore points per host, configurable per host. Protected restore points are never pruned. Data no longer referenced is removed by the daily maintenance GC.
+- **Schedule**: daily at 05:00 Europe/Berlin, with a 0–15 minute random offset per host and at most 3 hosts at a time. If the agent is offline, the job is retried until 09:00 and then marked *missed*.
+
+## Database consistency
+
+Before every backup the agent detects databases running natively or in Docker and captures them consistently:
+
+| Engine | Method |
+|---|---|
+| PostgreSQL (incl. Patroni, Immich) | `pg_dumpall --clean --if-exists`, streamed into the snapshot as `/_db/<container>/postgres.sql` |
+| MySQL / MariaDB | `mariadb-dump`/`mysqldump --single-transaction` (`--lock-all-tables` for Aria images) |
+| MongoDB | `mongodump --archive` |
+| Redis / Valkey | `BGSAVE`, then the fresh RDB file is backed up |
+| SQLite (any file with the SQLite header) | online backup API copy; old `-wal`/`-shm` files are left out |
+
+- After a successful dump, the raw data directory of that database is excluded.
+- A dump that fails or exits non-zero is *not* stored. Instead the raw files are kept, and the run ends with a warning and an e-mail alert.
+- For anything without a consistent online method, list the container or systemd unit under **Stop during backup**. It is stopped for the file walk and always restarted afterwards.
+
+## Health checks
+
+1. **Each run:** every chunk referenced by the new snapshot must exist on the server before the snapshot is committed. Dump exit codes are checked, and stopped services must restart.
+2. **Daily maintenance** (after the backups):
+   - retention;
+   - GC;
+   - decrypting and re-hashing a random 5% of all chunks (100% on the 1st of the month).
+3. **Weekly test restore (Sunday):** for each host, 25 random files plus every DB dump are restored and hash-verified, and each dump's header is checked.
+4. **Continuous:** agent online status, no successful backup for more than 26 h, and free space on the backup disk. Uploads are refused below `min_free_gb` so other services on the disk are not starved.
+
+Failures show up on the dashboard and are mailed via SMTP (Settings → E-mail alerts).
+
+## Web UI
+
+- **Dashboard:** status per host, disk usage and recent problems.
+- **Host pages:**
+  - restore points, with protect, compare (diff) and delete;
+  - jobs;
+  - configuration: schedule, time zone, retention, full-backup day, includes/excludes, stop-during-backup, pause;
+  - detected databases.
+- **Restore point browser:**
+  - folders, search and per-entry metadata;
+  - download a file, or a folder as `.tar.zst` or `.zip`;
+  - restore selected paths to the original location or an alternate directory, on the same host or another one, with an overwrite policy;
+  - load a DB dump into a container or native service, after a typed confirmation.
+- **Jobs:** live log and progress, cancel.
+- **Health:** maintenance runs, test restores, alerts, "verify now".
+- **Settings:** defaults, SMTP with a test mail, users (admin / viewer), repository key export (re-asks for the password), audit log.
+
+## Deployment
+
+```sh
+# on backup-server
+mkdir -p /srv/rbackup/data /srv/rbackup/keys && chown 10001 /srv/rbackup/data /srv/rbackup/keys
+docker compose up -d          # compose.yaml from this repo
+cat /srv/rbackup/data/initial-admin-password
+
+# from the operator machine (uses ~/.ssh/config), per host:
+scripts/deploy-agent.sh web-01
+```
+
+Running `deploy-agent.sh` again on an enrolled host updates the agent binary. The UI also has
+**Update agent**, which makes the agent fetch the server's build for its own architecture and restart.
+
+## Disaster recovery
+
+Export the repository key (Settings → Repository key) and keep it offline. **Without the key the backups cannot be read.** With a copy of `/srv/rbackup/data/repo` and the key, no server or database is needed:
+
+```sh
+rbackup dr-list    <repo> <keyfile> [host]
+rbackup dr-restore <repo> <keyfile> <host> <snapshot> <path> <target-dir>
+```
+
+If only the SQLite database is lost, the server rebuilds the restore-point list from the repository at startup.
+
+## Development
+
+```sh
+# unit tests + clippy (in Docker)
+docker run --rm -v "$PWD:/src" -w /src rust:1.99.1-alpine sh -c 'apk add musl-dev && cargo clippy --all-targets -- -D warnings && cargo test'
+# image + end-to-end test (server, agent, Postgres, MariaDB, SQLite)
+docker build -t rbackup:test . && sh scripts/test-integration.sh
+```
+
+CI runs on the self-hosted `docker-x64` runners: fmt, clippy, tests, cargo-deny, image build, end-to-end test and Trivy. On `main` it also publishes `ghcr.io/arumes31/rbackup`.
+
+## Not covered (by design, for now)
+
+- Extended attributes/ACLs, device nodes, sockets and FIFOs are not backed up.
+- Hard links are stored as separate files; content is deduplicated anyway.
+- Transport is plain HTTP inside a private VPN (e.g. WireGuard), which is already encrypted and authenticated. Agents authenticate with per-host keys.

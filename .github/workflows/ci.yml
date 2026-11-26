@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check:
+    name: fmt, clippy, tests
+    runs-on: [self-hosted, docker-x64]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show active-toolchain
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --locked --no-fail-fast
+
+  supply-chain:
+    name: supply chain (cargo deny)
+    runs-on: [self-hosted, docker-x64]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: Advisories, licenses, bans, sources
+        run: cargo deny --locked check
+
+  integration:
+    name: image, end-to-end test, vulnerability scan
+    needs: check
+    runs-on: [self-hosted, docker-x64]
+    timeout-minutes: 90
+    env:
+      IMAGE: rbackup:ci-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image (x86_64 + aarch64 binaries)
+        run: docker build -t "$IMAGE" .
+      - name: End-to-end backup / restore test
+        run: sh scripts/test-integration.sh
+      - name: Trivy (fixable HIGH/CRITICAL fail the build)
+        run: |
+          docker save "$IMAGE" | docker run --rm -i -v rbackup-trivy-cache:/root/.cache \
+            --entrypoint sh aquasec/trivy:0.76.2 \
+            -c 'cat > /tmp/image.tar && trivy image --input /tmp/image.tar --scanners vuln \
+              --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress'
+      - name: Remove the run's image
+        if: always()
+        run: docker image rm -f "$IMAGE" || true
+
+  publish:
+    name: publish image to GHCR
+    needs: [integration, supply-chain]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, docker-x64]
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and push
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker build -t ghcr.io/arumes31/rbackup:latest -t ghcr.io/arumes31/rbackup:sha-${GITHUB_SHA::7} .
+          docker push ghcr.io/arumes31/rbackup:latest
+          docker push ghcr.io/arumes31/rbackup:sha-${GITHUB_SHA::7}

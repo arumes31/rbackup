@@ -1,0 +1,40 @@
+[package]
+name = "rbackup"
+version = "0.3.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "rbackup"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+argon2 = "0.5"
+axum = "0.8"
+blake3 = "1"
+chacha20poly1305 = "0.10"
+fastcdc = "3"
+hex = "0.4"
+jiff = { version = "1", features = ["tzdb-bundle-always"] }
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls-tls", "hostname"] }
+rand = "0.8"
+rusqlite = { version = "0.43", features = ["bundled", "backup"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tar = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "fs", "io-util"] }
+tokio-util = { version = "0.7", features = ["io", "io-util"] }
+libc = "0.2"
+ureq = { version = "3", default-features = false }
+walkdir = "2"
+zip = { version = "9.8", default-features = false, features = ["deflate"] }
+zstd = "0.13"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

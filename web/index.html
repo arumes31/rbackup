@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rbackup</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header id="top" hidden>
+  <a class="brand" href="#/">rbackup</a>
+  <nav>
+    <a href="#/">Dashboard</a>
+    <a href="#/jobs">Jobs</a>
+    <a href="#/health">Health</a>
+    <a href="#/settings">Settings</a>
+  </nav>
+  <span class="spacer"></span>
+  <span id="who"></span>
+  <button id="logout" class="ghost">Log out</button>
+</header>
+<main id="main"></main>
+<div id="toast" role="status" aria-live="polite"></div>
+<dialog id="dlg"><form method="dialog" id="dlgform"></form></dialog>
+<script src="/app.js"></script>
+</body>
+</html>

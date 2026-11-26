@@ -1,0 +1,14 @@
+[Unit]
+Description=rbackup agent
+After=network-online.target docker.service tailscaled.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/rbackup agent
+Restart=always
+RestartSec=10
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

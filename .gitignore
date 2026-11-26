@@ -1,0 +1,6 @@
+target/
+docs/
+*.key
+/data/
+.env
+dist/

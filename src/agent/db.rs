@@ -1,0 +1,596 @@
+//! Database detection and consistent capture (native dumps, Redis BGSAVE).
+
+use crate::proto::DbInfo;
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::process::{Command, Stdio};
+
+#[derive(Debug, Clone)]
+pub struct Ctr {
+    pub name: String,
+    pub image: String,
+    pub env: HashMap<String, String>,
+    /// (host source, container destination)
+    pub mounts: Vec<(String, String)>,
+    /// container command (e.g. redis-server --requirepass ...)
+    pub cmd: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Inspect {
+    #[serde(rename = "Name")]
+    name: String,
+    #[serde(rename = "Config")]
+    config: InspectConfig,
+    #[serde(rename = "Mounts", default)]
+    mounts: Vec<InspectMount>,
+}
+#[derive(Deserialize)]
+struct InspectConfig {
+    #[serde(rename = "Image")]
+    image: String,
+    #[serde(rename = "Env", default)]
+    env: Option<Vec<String>>,
+    #[serde(rename = "Cmd", default)]
+    cmd: Option<Vec<String>>,
+}
+#[derive(Deserialize)]
+struct InspectMount {
+    #[serde(rename = "Source", default)]
+    source: String,
+    #[serde(rename = "Destination", default)]
+    destination: String,
+}
+
+pub fn run(args: &[&str]) -> Result<String> {
+    let out = Command::new(args[0])
+        .args(&args[1..])
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("run {}", args[0]))?;
+    if !out.status.success() {
+        bail!("{} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn have(bin: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
+        .unwrap_or(false)
+}
+
+pub fn containers() -> Vec<Ctr> {
+    if !have("docker") {
+        return vec![];
+    }
+    let Ok(ids) = run(&["docker", "ps", "-q"]) else { return vec![] };
+    let ids: Vec<&str> = ids.split_whitespace().collect();
+    if ids.is_empty() {
+        return vec![];
+    }
+    let mut args = vec!["docker", "inspect"];
+    args.extend(ids);
+    let Ok(js) = run(&args) else { return vec![] };
+    let list: Vec<Inspect> = serde_json::from_str(&js).unwrap_or_default();
+    list.into_iter()
+        .map(|i| Ctr {
+            name: i.name.trim_start_matches('/').to_string(),
+            image: i.config.image.to_lowercase(),
+            env: i
+                .config
+                .env
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+                .collect(),
+            mounts: i.mounts.into_iter().map(|m| (m.source, m.destination)).collect(),
+            cmd: i.config.cmd.unwrap_or_default(),
+        })
+        .collect()
+}
+
+fn engine_by_image(image: &str) -> Option<&'static str> {
+    let img = image.rsplit('/').next().unwrap_or(image);
+    let img = img.split([':', '@']).next().unwrap_or(img);
+    if image.contains("postgres") || image.contains("postgis") || image.contains("timescale") || img.contains("patroni") {
+        Some("postgres")
+    } else if img.contains("mariadb") || img.contains("mysql") {
+        Some("mysql")
+    } else if img.starts_with("mongo") {
+        Some("mongo")
+    } else if img.starts_with("redis") || img.starts_with("valkey") || img.starts_with("keydb") {
+        Some("redis")
+    } else {
+        None
+    }
+}
+
+/// Which database server is actually running inside the container. Client tools alone
+/// (app or backup containers that ship pg_dumpall) do not count. Err when the container
+/// cannot be inspected (no shell): then the image name decides.
+fn running_server(name: &str) -> Result<Option<&'static str>> {
+    let out = run(&[
+        "timeout",
+        "10",
+        "docker",
+        "exec",
+        name,
+        "sh",
+        "-c",
+        "for p in /proc/[0-9]*/comm; do read c < $p 2>/dev/null && echo $c; done | sort -u",
+    ])?;
+    Ok(server_from_comms(&out))
+}
+
+fn server_from_comms(out: &str) -> Option<&'static str> {
+    let comms: Vec<&str> = out.split_whitespace().collect();
+    let has = |n: &[&str]| comms.iter().any(|c| n.contains(c));
+    if has(&["postgres"]) {
+        Some("postgres")
+    } else if has(&["mysqld", "mariadbd"]) {
+        Some("mysql")
+    } else if has(&["mongod"]) {
+        Some("mongo")
+    } else if has(&["redis-server", "valkey-server"]) {
+        Some("redis")
+    } else {
+        None
+    }
+}
+
+/// Connection settings of a Patroni-managed Postgres (no local socket, TLS to its own CA).
+#[derive(Debug, PartialEq)]
+pub struct Patroni {
+    pub host: String,
+    pub port: String,
+    pub user: String,
+    pub password: String,
+    pub sslmode: String,
+    pub sslrootcert: String,
+}
+
+pub fn parse_patroni(json: &str) -> Option<Patroni> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let pg = &v["postgresql"];
+    let addr = pg["connect_address"].as_str().or_else(|| pg["listen"].as_str())?;
+    let (host, port) = addr.rsplit_once(':')?;
+    let su = &pg["authentication"]["superuser"];
+    Some(Patroni {
+        host: host.split(',').next()?.trim().to_string(),
+        port: port.to_string(),
+        user: su["username"].as_str().unwrap_or("postgres").to_string(),
+        password: su["password"].as_str().unwrap_or("").to_string(),
+        sslmode: su["sslmode"].as_str().unwrap_or("").to_string(),
+        sslrootcert: su["sslrootcert"].as_str().unwrap_or("").to_string(),
+    })
+}
+
+/// Read the Patroni config named on the container's PID 1 command line, if any.
+fn patroni(name: &str) -> Option<Patroni> {
+    let cmd = run(&["timeout", "10", "docker", "exec", name, "cat", "/proc/1/cmdline"]).ok()?;
+    if !cmd.contains("patroni") {
+        return None;
+    }
+    let cfg = cmd.split('\0').rev().find(|a| a.ends_with(".json"))?;
+    parse_patroni(&run(&["timeout", "10", "docker", "exec", name, "cat", cfg]).ok()?)
+}
+
+/// Extra docker-exec env and pg arguments for a container's Postgres.
+fn pg_conn(c: &Ctr, tcp: bool) -> (Vec<String>, Vec<String>) {
+    if let Some(p) = patroni(&c.name) {
+        let mut env = vec![format!("PGPASSWORD={}", p.password)];
+        if !p.sslmode.is_empty() {
+            env.push(format!("PGSSLMODE={}", p.sslmode));
+        }
+        if !p.sslrootcert.is_empty() {
+            env.push(format!("PGSSLROOTCERT={}", p.sslrootcert));
+        }
+        return (env, vec!["-h".into(), p.host, "-p".into(), p.port, "-U".into(), p.user]);
+    }
+    let user = env_first(c, &["POSTGRES_USER", "PATRONI_SUPERUSER_USERNAME", "PGUSER", "POSTGRESQL_USERNAME"])
+        .unwrap_or_else(|| "postgres".into());
+    let mut env = vec![];
+    if let Some(pw) = env_first(
+        c,
+        &[
+            "POSTGRES_PASSWORD",
+            "PATRONI_SUPERUSER_PASSWORD",
+            "PGPASSWORD",
+            "POSTGRESQL_PASSWORD",
+        ],
+    ) {
+        env.push(format!("PGPASSWORD={pw}"));
+    }
+    let mut args = vec!["-U".into(), user];
+    if tcp {
+        args.extend(["-h".into(), "127.0.0.1".into()]);
+    }
+    (env, args)
+}
+
+/// Value of `--flag value` or `--flag=value` in a command line.
+fn cmd_arg(cmd: &[String], flag: &str) -> Option<String> {
+    cmd.iter().enumerate().find_map(|(i, a)| {
+        if a == flag {
+            cmd.get(i + 1).cloned()
+        } else {
+            a.strip_prefix(flag).and_then(|r| r.strip_prefix('=')).map(str::to_string)
+        }
+    })
+}
+
+fn env_first(c: &Ctr, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| c.env.get(*k).filter(|v| !v.is_empty()).cloned())
+}
+
+/// Map a path inside the container to the host path through its mounts.
+pub fn host_path(c: &Ctr, inner: &str) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    for (src, dst) in &c.mounts {
+        if src.is_empty() || dst.is_empty() {
+            continue;
+        }
+        let d = dst.trim_end_matches('/');
+        let cand = if inner == d || inner.starts_with(&format!("{d}/")) {
+            Some(format!("{}{}", src.trim_end_matches('/'), &inner[d.len()..]))
+        } else if d.starts_with(&format!("{inner}/")) {
+            // The volume sits below the data dir (e.g. postgres:18 mounts /var/lib/postgresql).
+            Some(src.trim_end_matches('/').to_string())
+        } else {
+            None
+        };
+        if let Some(p) = cand
+            && best.as_ref().is_none_or(|(l, _)| d.len() > *l)
+        {
+            best = Some((d.len(), p));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn data_dir(c: &Ctr, engine: &str) -> String {
+    let inner = match engine {
+        "postgres" => env_first(c, &["PGDATA"]).unwrap_or_else(|| "/var/lib/postgresql/data".into()),
+        "mysql" if c.image.contains("linuxserver") => "/config/databases".into(),
+        "mysql" => "/var/lib/mysql".into(),
+        "mongo" => "/data/db".into(),
+        _ => return String::new(),
+    };
+    host_path(c, &inner).unwrap_or_default()
+}
+
+pub fn detect(ctrs: &[Ctr]) -> Vec<DbInfo> {
+    let mut v = vec![];
+    for c in ctrs {
+        let engine = match running_server(&c.name) {
+            Ok(found) => found,
+            Err(_) => engine_by_image(&c.image),
+        };
+        let Some(engine) = engine else {
+            continue;
+        };
+        v.push(DbInfo {
+            engine: engine.into(),
+            container: c.name.clone(),
+            method: if engine == "redis" { "bgsave" } else { "dump" }.into(),
+            data_dir: data_dir(c, engine),
+        });
+    }
+    let active = |u: &str| {
+        Command::new("systemctl")
+            .args(["is-active", "--quiet", u])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    if have("systemctl") {
+        if have("pg_dumpall") && active("postgresql") {
+            v.push(DbInfo {
+                engine: "postgres".into(),
+                container: String::new(),
+                method: "dump".into(),
+                data_dir: "/var/lib/postgresql".into(),
+            });
+        }
+        if (have("mysqldump") || have("mariadb-dump")) && (active("mysql") || active("mariadb")) {
+            v.push(DbInfo {
+                engine: "mysql".into(),
+                container: String::new(),
+                method: "dump".into(),
+                data_dir: "/var/lib/mysql".into(),
+            });
+        }
+    }
+    v
+}
+
+const MYSQL_SH: &str = r#"exec "$(command -v mariadb-dump || command -v mysqldump)" "$@""#;
+const MYSQL_CLI_SH: &str = r#"exec "$(command -v mariadb || command -v mysql)" "$@""#;
+
+/// Argument vector that writes a full logical dump of the database to stdout.
+/// `tcp` retries Postgres over 127.0.0.1 when the socket is not usable.
+pub fn dump_cmd(db: &DbInfo, ctrs: &[Ctr], tcp: bool) -> Result<Vec<String>> {
+    let s = |x: &str| x.to_string();
+    if db.container.is_empty() {
+        return Ok(match db.engine.as_str() {
+            "postgres" => ["runuser", "-u", "postgres", "--", "pg_dumpall", "--clean", "--if-exists"]
+                .map(s)
+                .to_vec(),
+            "mysql" => [
+                "sh",
+                "-c",
+                MYSQL_SH,
+                "sh",
+                "--all-databases",
+                "--single-transaction",
+                "--routines",
+                "--events",
+                "--triggers",
+                "--hex-blob",
+            ]
+            .map(s)
+            .to_vec(),
+            e => bail!("no native dump for {e}"),
+        });
+    }
+    let c = ctrs.iter().find(|c| c.name == db.container).context("container vanished")?;
+    let mut a = vec![s("docker"), s("exec")];
+    match db.engine.as_str() {
+        "postgres" => {
+            let (env, conn) = pg_conn(c, tcp);
+            for e in env {
+                a.extend([s("-e"), e]);
+            }
+            a.extend([c.name.clone(), s("pg_dumpall")]);
+            a.extend(conn);
+            a.extend([s("--clean"), s("--if-exists")]);
+        }
+        "mysql" => {
+            let root_pw = env_first(c, &["MYSQL_ROOT_PASSWORD", "MARIADB_ROOT_PASSWORD"]);
+            let (user, pw, scope) = match root_pw {
+                Some(pw) => (s("root"), Some(pw), vec![s("--all-databases")]),
+                None => match (
+                    env_first(c, &["MYSQL_USER", "MARIADB_USER"]),
+                    env_first(c, &["MYSQL_DATABASE", "MARIADB_DATABASE"]),
+                ) {
+                    (Some(u), Some(d)) => (u, env_first(c, &["MYSQL_PASSWORD", "MARIADB_PASSWORD"]), vec![s("--databases"), d]),
+                    _ => (s("root"), None, vec![s("--all-databases")]),
+                },
+            };
+            if let Some(pw) = pw {
+                a.extend([s("-e"), format!("MYSQL_PWD={pw}")]);
+            }
+            // Aria/MyISAM tables are not covered by --single-transaction.
+            let consistency = if c.image.contains("aria") {
+                "--lock-all-tables"
+            } else {
+                "--single-transaction"
+            };
+            a.extend([c.name.clone(), s("sh"), s("-c"), s(MYSQL_SH), s("sh"), format!("-u{user}")]);
+            a.extend(scope);
+            a.extend([s(consistency), s("--routines"), s("--events"), s("--triggers"), s("--hex-blob")]);
+        }
+        "mongo" => {
+            a.extend([c.name.clone(), s("mongodump"), s("--archive")]);
+            if let (Some(u), Some(p)) = (
+                env_first(c, &["MONGO_INITDB_ROOT_USERNAME"]),
+                env_first(c, &["MONGO_INITDB_ROOT_PASSWORD"]),
+            ) {
+                a.extend([s("--username"), u, s("--password"), p, s("--authenticationDatabase"), s("admin")]);
+            }
+        }
+        e => bail!("no dump for {e}"),
+    }
+    Ok(a)
+}
+
+/// Argument vector that loads a dump from stdin.
+pub fn load_cmd(engine: &str, container: &str, ctrs: &[Ctr]) -> Result<Vec<String>> {
+    let s = |x: &str| x.to_string();
+    if container.is_empty() {
+        return Ok(match engine {
+            "postgres" => ["runuser", "-u", "postgres", "--", "psql", "-d", "postgres", "-q"].map(s).to_vec(),
+            "mysql" => ["sh", "-c", MYSQL_CLI_SH, "sh"].map(s).to_vec(),
+            e => bail!("cannot load {e} natively"),
+        });
+    }
+    let c = ctrs
+        .iter()
+        .find(|c| c.name == container)
+        .context("target container is not running")?;
+    let mut a = vec![s("docker"), s("exec"), s("-i")];
+    match engine {
+        "postgres" => {
+            let (env, conn) = pg_conn(c, false);
+            for e in env {
+                a.extend([s("-e"), e]);
+            }
+            a.extend([c.name.clone(), s("psql")]);
+            a.extend(conn);
+            a.extend([s("-d"), s("postgres"), s("-q")]);
+        }
+        "mysql" => {
+            let (user, pw) = match env_first(c, &["MYSQL_ROOT_PASSWORD", "MARIADB_ROOT_PASSWORD"]) {
+                Some(pw) => (s("root"), Some(pw)),
+                None => (
+                    env_first(c, &["MYSQL_USER", "MARIADB_USER"]).unwrap_or_else(|| s("root")),
+                    env_first(c, &["MYSQL_PASSWORD", "MARIADB_PASSWORD"]),
+                ),
+            };
+            if let Some(pw) = pw {
+                a.extend([s("-e"), format!("MYSQL_PWD={pw}")]);
+            }
+            a.extend([c.name.clone(), s("sh"), s("-c"), s(MYSQL_CLI_SH), s("sh"), format!("-u{user}")]);
+        }
+        "mongo" => {
+            a.extend([c.name.clone(), s("mongorestore"), s("--archive"), s("--drop")]);
+            if let (Some(u), Some(p)) = (
+                env_first(c, &["MONGO_INITDB_ROOT_USERNAME"]),
+                env_first(c, &["MONGO_INITDB_ROOT_PASSWORD"]),
+            ) {
+                a.extend([s("--username"), u, s("--password"), p, s("--authenticationDatabase"), s("admin")]);
+            }
+        }
+        e => bail!("cannot load {e}"),
+    }
+    Ok(a)
+}
+
+/// Ask Redis to write a fresh RDB file and wait until it is done; the file is then
+/// picked up by the normal file walk.
+pub fn redis_bgsave(db: &DbInfo, ctrs: &[Ctr]) -> Result<()> {
+    let c = ctrs.iter().find(|c| c.name == db.container).context("container vanished")?;
+    let mut base = vec!["timeout".to_string(), "30".into(), "docker".into(), "exec".into()];
+    if let Some(pw) = env_first(c, &["REDIS_PASSWORD", "VALKEY_PASSWORD"]).or_else(|| cmd_arg(&c.cmd, "--requirepass")) {
+        base.extend(["-e".into(), format!("REDISCLI_AUTH={pw}")]);
+    }
+    base.extend([c.name.clone(), "sh".into(), "-c".into()]);
+    let cli = r#"exec "$(command -v redis-cli || command -v valkey-cli)" "$@""#;
+    let call = |cmd: &str| -> Result<String> {
+        let mut a: Vec<&str> = base.iter().map(|s| s.as_str()).collect();
+        a.extend([cli, "sh", cmd]);
+        run(&a)
+    };
+    let before = call("LASTSAVE")?;
+    let r = call("BGSAVE")?;
+    if r.contains("ERR") && !r.contains("in progress") {
+        bail!("BGSAVE: {}", r.trim());
+    }
+    for _ in 0..120 {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if call("LASTSAVE")? != before {
+            return Ok(());
+        }
+    }
+    bail!("BGSAVE did not finish within 120s")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctr(image: &str, env: &[(&str, &str)], mounts: &[(&str, &str)]) -> Ctr {
+        Ctr {
+            name: "c1".into(),
+            image: image.into(),
+            env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            mounts: mounts.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(),
+            cmd: vec![],
+        }
+    }
+
+    #[test]
+    fn engines() {
+        assert_eq!(engine_by_image("postgres:16-alpine"), Some("postgres"));
+        assert_eq!(engine_by_image("ghcr.io/immich-app/postgres:14-vectorchord"), Some("postgres"));
+        assert_eq!(engine_by_image("jc21/mariadb-aria:latest"), Some("mysql"));
+        assert_eq!(engine_by_image("lscr.io/linuxserver/mariadb:11"), Some("mysql"));
+        assert_eq!(engine_by_image("redis:alpine"), Some("redis"));
+        assert_eq!(engine_by_image("valkey/valkey:9"), Some("redis"));
+        assert_eq!(engine_by_image("bitping/bitpingd:latest"), None);
+        assert_eq!(engine_by_image("nginx:latest"), None);
+    }
+
+    #[test]
+    fn cmd_args() {
+        let c: Vec<String> = ["redis-server", "--requirepass", "s3cret"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(cmd_arg(&c, "--requirepass").as_deref(), Some("s3cret"));
+        let c: Vec<String> = vec!["--requirepass=x".into()];
+        assert_eq!(cmd_arg(&c, "--requirepass").as_deref(), Some("x"));
+        assert_eq!(cmd_arg(&[], "--requirepass"), None);
+    }
+
+    #[test]
+    fn servers_by_process() {
+        assert_eq!(
+            server_from_comms(
+                "node
+postgres
+sh"
+            ),
+            Some("postgres")
+        );
+        assert_eq!(server_from_comms("mariadbd"), Some("mysql"));
+        assert_eq!(server_from_comms("redis-server"), Some("redis"));
+        // app/backup containers with client tools only
+        assert_eq!(
+            server_from_comms(
+                "node
+sh
+crond"
+            ),
+            None
+        );
+        assert_eq!(server_from_comms(""), None);
+    }
+
+    #[test]
+    fn patroni_config() {
+        let j = r#"{"postgresql":{"listen":"0.0.0.0:5432","connect_address":"100.1.2.3:5433",
+            "authentication":{"superuser":{"username":"postgres","password":"pw","sslmode":"verify-full","sslrootcert":"/ca.crt"}}}}"#;
+        let p = parse_patroni(j).unwrap();
+        assert_eq!(
+            (p.host.as_str(), p.port.as_str(), p.user.as_str(), p.password.as_str()),
+            ("100.1.2.3", "5433", "postgres", "pw")
+        );
+        assert_eq!(p.sslmode, "verify-full");
+        assert!(parse_patroni("{}").is_none());
+    }
+
+    #[test]
+    fn data_dirs() {
+        let pg = ctr("postgres:16", &[], &[("/srv/pg", "/var/lib/postgresql/data")]);
+        assert_eq!(data_dir(&pg, "postgres"), "/srv/pg");
+        let pg18 = ctr(
+            "postgres:18",
+            &[("PGDATA", "/var/lib/postgresql/18/docker")],
+            &[("/v/pg", "/var/lib/postgresql")],
+        );
+        assert_eq!(data_dir(&pg18, "postgres"), "/v/pg/18/docker");
+        let deep = ctr(
+            "postgres:16",
+            &[("PGDATA", "/var/lib/postgresql")],
+            &[("/v/x", "/var/lib/postgresql/data")],
+        );
+        assert_eq!(data_dir(&deep, "postgres"), "/v/x");
+        let ls = ctr("lscr.io/linuxserver/mariadb:11", &[], &[("/opt/mdb", "/config")]);
+        assert_eq!(data_dir(&ls, "mysql"), "/opt/mdb/databases");
+        let none = ctr("postgres:16", &[], &[]);
+        assert_eq!(data_dir(&none, "postgres"), "");
+    }
+
+    #[test]
+    fn dump_args() {
+        let c = Ctr {
+            name: "npm-db-1".into(),
+            ..ctr("jc21/mariadb-aria:latest", &[("MYSQL_ROOT_PASSWORD", "pw")], &[])
+        };
+        let db = DbInfo {
+            engine: "mysql".into(),
+            container: "npm-db-1".into(),
+            method: "dump".into(),
+            data_dir: String::new(),
+        };
+        let a = dump_cmd(&db, &[c], false).unwrap();
+        assert!(a.contains(&"MYSQL_PWD=pw".to_string()));
+        assert!(a.contains(&"--lock-all-tables".to_string()));
+        assert!(a.contains(&"--all-databases".to_string()));
+        let p = Ctr {
+            name: "pg".into(),
+            ..ctr("postgres:16", &[("POSTGRES_USER", "app")], &[])
+        };
+        let db = DbInfo {
+            engine: "postgres".into(),
+            container: "pg".into(),
+            method: "dump".into(),
+            data_dir: String::new(),
+        };
+        let a = dump_cmd(&db, &[p], true).unwrap();
+        assert_eq!(
+            &a[2..],
+            ["pg", "pg_dumpall", "-U", "app", "-h", "127.0.0.1", "--clean", "--if-exists"]
+        );
+    }
+}

@@ -1,0 +1,1092 @@
+//! rbackup agent: runs as root on each backed-up host, dials out to the server and
+//! executes the closed set of commands in `proto::Command`.
+
+pub mod db;
+
+use crate::proto::{Command, DbInfo, Enroll, EnrollReply, Finish, Progress, ProgressReply};
+use crate::repo::{Entry, Snapshot, hash_hex};
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+pub const CONFIG: &str = "/etc/rbackup/agent.json";
+const MIN_CHUNK: u32 = 256 * 1024;
+const AVG_CHUNK: u32 = 1024 * 1024;
+const MAX_CHUNK: u32 = 4 * 1024 * 1024;
+const IN_MEMORY: u64 = 16 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+pub struct Config {
+    pub server: String,
+    pub key: String,
+}
+
+pub struct Client {
+    base: String,
+    key: String,
+    http: ureq::Agent,
+}
+
+impl Client {
+    pub fn new(base: &str, key: &str) -> Client {
+        let http = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(600)))
+            .build()
+            .new_agent();
+        Client {
+            base: base.trim_end_matches('/').to_string(),
+            key: key.to_string(),
+            http,
+        }
+    }
+
+    fn auth(&self) -> String {
+        format!("Bearer {}", self.key)
+    }
+
+    fn read(mut r: ureq::http::Response<ureq::Body>) -> Result<Vec<u8>> {
+        let mut v = vec![];
+        r.body_mut().as_reader().read_to_end(&mut v)?;
+        Ok(v)
+    }
+
+    /// Retry transient failures (server restart, network blip, 5xx such as the 503 during
+    /// maintenance) for about five minutes; client errors (4xx) fail at once.
+    fn retry<T>(&self, what: &str, mut f: impl FnMut() -> std::result::Result<T, ureq::Error>) -> Result<T> {
+        let mut delay = Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(300);
+        loop {
+            match f() {
+                Ok(v) => return Ok(v),
+                Err(ureq::Error::StatusCode(code)) if code < 500 => bail!("{what}: HTTP {code}"),
+                Err(e) if Instant::now() < deadline => {
+                    eprintln!("{what}: {e}, retrying in {}s", delay.as_secs());
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(Duration::from_secs(30));
+                }
+                Err(e) => bail!("{what}: {e}"),
+            }
+        }
+    }
+
+    pub fn get(&self, path: &str) -> Result<Vec<u8>> {
+        let url = format!("{}{}", self.base, path);
+        self.retry(&format!("GET {path}"), || {
+            let mut r = self.http.get(&url).header("Authorization", self.auth()).call()?;
+            let mut v = vec![];
+            r.body_mut().as_reader().read_to_end(&mut v)?;
+            Ok(v)
+        })
+    }
+
+    pub fn post_json<T: Serialize, R: DeserializeOwned>(&self, path: &str, body: &T) -> Result<R> {
+        let url = format!("{}{}", self.base, path);
+        let payload = serde_json::to_vec(body)?;
+        let v = self.retry(&format!("POST {path}"), || {
+            let mut r = self
+                .http
+                .post(&url)
+                .header("Authorization", self.auth())
+                .header("Content-Type", "application/json")
+                .send(&payload[..])?;
+            let mut v = vec![];
+            r.body_mut().as_reader().read_to_end(&mut v)?;
+            Ok(v)
+        })?;
+        Ok(serde_json::from_slice(if v.is_empty() { b"null" } else { &v })?)
+    }
+
+    pub fn send_bytes(&self, method: &str, path: &str, body: &[u8]) -> Result<()> {
+        let url = format!("{}{}", self.base, path);
+        self.retry(&format!("{method} {path}"), || {
+            let req = if method == "PUT" {
+                self.http.put(&url)
+            } else {
+                self.http.post(&url)
+            };
+            req.header("Authorization", self.auth()).send(body)?;
+            Ok(())
+        })
+    }
+
+    fn poll(&self) -> Result<Option<Command>> {
+        let r = self
+            .http
+            .get(format!("{}/api/agent/poll?version={}", self.base, env!("CARGO_PKG_VERSION")))
+            .header("Authorization", self.auth())
+            .call()?;
+        if r.status() == 204 {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::from_slice(&Self::read(r)?)?))
+    }
+}
+
+pub fn enroll(server: &str, token: &str) -> Result<()> {
+    let hostname = fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
+    let c = Client::new(server, "");
+    let r: EnrollReply = c.post_json(
+        "/api/agent/enroll",
+        &Enroll {
+            token: token.into(),
+            hostname,
+        },
+    )?;
+    fs::create_dir_all("/etc/rbackup")?;
+    let cfg = serde_json::to_vec_pretty(&Config {
+        server: server.into(),
+        key: r.key,
+    })?;
+    fs::write(CONFIG, cfg)?;
+    fs::set_permissions(CONFIG, fs::Permissions::from_mode(0o600))?;
+    println!("enrolled as {}", r.host);
+    Ok(())
+}
+
+pub fn run_agent() -> Result<()> {
+    let cfg: Config = serde_json::from_slice(&fs::read(CONFIG).context("agent not enrolled (run `rbackup enroll`)")?)?;
+    let c = Client::new(&cfg.server, &cfg.key);
+    eprintln!("rbackup agent {} -> {}", env!("CARGO_PKG_VERSION"), cfg.server);
+    loop {
+        match c.poll() {
+            Ok(Some(cmd)) => {
+                let job = cmd.job();
+                eprintln!("job {job}: {cmd:?}");
+                let mut rep = Reporter::new(&c, job);
+                let res = execute(&c, &cmd, &mut rep);
+                let fin = match res {
+                    Ok(result) => Finish {
+                        ok: true,
+                        error: String::new(),
+                        result,
+                    },
+                    Err(e) => {
+                        eprintln!("job {job} failed: {e:#}");
+                        Finish {
+                            ok: false,
+                            error: format!("{e:#}"),
+                            result: serde_json::Value::Null,
+                        }
+                    }
+                };
+                rep.flush();
+                if let Err(e) = c.post_json::<_, serde_json::Value>(&format!("/api/agent/job/{job}/finish"), &fin) {
+                    eprintln!("report finish: {e:#}");
+                }
+                if matches!(cmd, Command::Update { .. }) && fin.ok {
+                    eprintln!("updated, exiting for restart");
+                    std::process::exit(0);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("poll: {e:#}");
+                std::thread::sleep(Duration::from_secs(15));
+            }
+        }
+    }
+}
+
+fn execute(c: &Client, cmd: &Command, rep: &mut Reporter) -> Result<serde_json::Value> {
+    match cmd {
+        Command::Backup {
+            job,
+            snapshot_id,
+            full,
+            includes,
+            excludes,
+            stop_services,
+        } => backup(c, *job, snapshot_id, *full, includes, excludes, stop_services, rep),
+        Command::Restore { job, target, overwrite } => restore(c, *job, target, overwrite, rep),
+        Command::DbRestore { job, engine, container } => db_restore(c, *job, engine, container, rep),
+        Command::Detect { .. } => {
+            let ctrs = db::containers();
+            Ok(serde_json::json!({
+                "dbs": db::detect(&ctrs),
+                "containers": ctrs.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+                "version": env!("CARGO_PKG_VERSION"),
+            }))
+        }
+        Command::Update { .. } => {
+            let bin = c.get(&format!("/agent/binary?arch={}", std::env::consts::ARCH))?;
+            if bin.len() < 1_000_000 {
+                bail!("downloaded binary looks wrong ({} bytes)", bin.len());
+            }
+            let exe = std::env::current_exe()?;
+            let tmp = exe.with_extension("new");
+            fs::write(&tmp, &bin)?;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+            let out = std::process::Command::new(&tmp).arg("version").output()?;
+            if !out.status.success() {
+                bail!("new binary does not run");
+            }
+            fs::rename(&tmp, &exe)?;
+            Ok(serde_json::json!({"version": String::from_utf8_lossy(&out.stdout).trim()}))
+        }
+    }
+}
+
+/// Batches log lines and progress to the server; tells the caller when the job was cancelled.
+pub struct Reporter<'a> {
+    c: &'a Client,
+    job: i64,
+    buf: Progress,
+    last: Instant,
+}
+
+impl<'a> Reporter<'a> {
+    fn new(c: &'a Client, job: i64) -> Self {
+        Reporter {
+            c,
+            job,
+            buf: Progress::default(),
+            last: Instant::now(),
+        }
+    }
+    fn log(&mut self, s: impl Into<String>) {
+        let s = s.into();
+        eprintln!("job {}: {s}", self.job);
+        self.buf.log.push(s);
+    }
+    /// Send if due; Err when the job was cancelled.
+    fn tick(&mut self, status: String, bytes_new: u64) -> Result<()> {
+        self.buf.status = status;
+        self.buf.bytes_new = bytes_new;
+        if self.last.elapsed() < Duration::from_secs(5) {
+            return Ok(());
+        }
+        if self.flush() {
+            bail!("cancelled by user");
+        }
+        Ok(())
+    }
+    fn flush(&mut self) -> bool {
+        self.last = Instant::now();
+        let p = std::mem::take(&mut self.buf.log);
+        let body = Progress {
+            log: p,
+            status: self.buf.status.clone(),
+            bytes_new: self.buf.bytes_new,
+        };
+        match self
+            .c
+            .post_json::<_, ProgressReply>(&format!("/api/agent/job/{}/progress", self.job), &body)
+        {
+            Ok(r) => r.cancel,
+            Err(e) => {
+                eprintln!("progress: {e:#}");
+                false
+            }
+        }
+    }
+}
+
+/// Uploads chunks the server does not have yet, batching the existence checks.
+struct Uploader<'a> {
+    c: &'a Client,
+    known: HashSet<String>,
+    pending: Vec<(String, Vec<u8>)>,
+    pending_bytes: usize,
+    bytes_new: u64,
+    bytes_read: u64,
+}
+
+impl<'a> Uploader<'a> {
+    fn add(&mut self, h: &str, data: Vec<u8>) -> Result<()> {
+        self.bytes_read += data.len() as u64;
+        if !self.known.insert(h.to_string()) {
+            return Ok(());
+        }
+        self.pending_bytes += data.len();
+        self.pending.push((h.to_string(), data));
+        if self.pending_bytes >= 32 << 20 || self.pending.len() >= 512 {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let hashes: Vec<&String> = self.pending.iter().map(|(h, _)| h).collect();
+        let missing: HashSet<String> = self.c.post_json("/api/agent/missing", &hashes)?;
+        // One request per batch: [64 hex hash][u32 BE length][zstd bytes]...
+        let mut batch = vec![];
+        for (h, data) in self.pending.drain(..) {
+            if missing.contains(&h) {
+                let z = zstd::encode_all(&data[..], 3)?;
+                batch.extend_from_slice(h.as_bytes());
+                batch.extend_from_slice(&(z.len() as u32).to_be_bytes());
+                batch.extend_from_slice(&z);
+                self.bytes_new += z.len() as u64;
+            }
+        }
+        if !batch.is_empty() {
+            self.c.send_bytes("POST", "/api/agent/chunks", &batch)?;
+        }
+        self.pending_bytes = 0;
+        Ok(())
+    }
+
+    /// Chunk a stream; returns (chunk hashes, whole-content hash, size).
+    fn stream(&mut self, r: impl Read) -> Result<(Vec<String>, String, u64)> {
+        let mut chunks = vec![];
+        let mut hasher = blake3::Hasher::new();
+        let mut size = 0u64;
+        for ch in fastcdc::v2020::StreamCDC::new(r, MIN_CHUNK, AVG_CHUNK, MAX_CHUNK) {
+            let ch = ch.map_err(|e| anyhow!("read: {e:?}"))?;
+            hasher.update(&ch.data);
+            size += ch.data.len() as u64;
+            let h = hash_hex(&ch.data);
+            self.add(&h, ch.data)?;
+            chunks.push(h);
+        }
+        Ok((chunks, hasher.finalize().to_hex().to_string(), size))
+    }
+
+    /// Chunk an in-memory buffer. StreamCDC allocates a zeroed max-chunk buffer per stream,
+    /// which dominates the cost of many small files, so files up to IN_MEMORY are read whole.
+    fn bytes(&mut self, data: &[u8]) -> Result<(Vec<String>, String, u64)> {
+        let mut chunks = vec![];
+        for c in fastcdc::v2020::FastCDC::new(data, MIN_CHUNK, AVG_CHUNK, MAX_CHUNK) {
+            let part = &data[c.offset..c.offset + c.length];
+            let h = hash_hex(part);
+            self.add(&h, part.to_vec())?;
+            chunks.push(h);
+        }
+        Ok((chunks, hash_hex(data), data.len() as u64))
+    }
+
+    /// Chunk a file, in memory when it is small.
+    fn file(&mut self, p: &Path) -> Result<(Vec<String>, String, u64)> {
+        let f = fs::File::open(p)?;
+        if f.metadata()?.len() <= IN_MEMORY {
+            let mut data = vec![];
+            (&f).take(IN_MEMORY + 1).read_to_end(&mut data)?;
+            if data.len() as u64 <= IN_MEMORY {
+                return self.bytes(&data);
+            }
+        }
+        self.stream(fs::File::open(p)?)
+    }
+}
+
+/// Mount points whose filesystem is not real local storage (proc, tmpfs, overlay, network, ...).
+fn pseudo_mounts() -> Vec<String> {
+    const REAL: &[&str] = &["ext2", "ext3", "ext4", "xfs", "btrfs", "vfat", "zfs", "f2fs", "jfs", "reiserfs"];
+    let mut v = vec![];
+    for line in fs::read_to_string("/proc/self/mounts").unwrap_or_default().lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() >= 3 && !REAL.contains(&f[2]) && f[1] != "/" {
+            v.push(f[1].replace("\\040", " "));
+        }
+    }
+    for line in fs::read_to_string("/proc/swaps").unwrap_or_default().lines().skip(1) {
+        if let Some(p) = line.split_whitespace().next()
+            && p.starts_with('/')
+            && !p.starts_with("/dev/")
+        {
+            v.push(p.to_string());
+        }
+    }
+    v
+}
+
+pub struct Excludes(Vec<String>);
+
+impl Excludes {
+    pub fn new(list: impl IntoIterator<Item = String>) -> Self {
+        Excludes(
+            list.into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(|s| if s.len() > 1 { s.trim_end_matches('/').to_string() } else { s })
+                .collect(),
+        )
+    }
+    /// Prefix match on whole path components; "*suffix" matches file name endings.
+    pub fn matches(&self, p: &str) -> bool {
+        self.0.iter().any(|ex| match ex.strip_prefix('*') {
+            Some(suf) => p.ends_with(suf),
+            None => p == ex || (p.starts_with(ex.as_str()) && p.as_bytes().get(ex.len()) == Some(&b'/')),
+        })
+    }
+    /// Excludes that still apply below `include`: an explicit include wins over an exclude
+    /// covering it (e.g. include /mnt/usb1 despite the default /mnt exclude).
+    pub fn for_include(&self, include: &str) -> Excludes {
+        let inc = include.trim_end_matches('/');
+        let covers = |ex: &str| !ex.starts_with('*') && (inc == ex || (inc.starts_with(ex) && inc.as_bytes().get(ex.len()) == Some(&b'/')));
+        Excludes(self.0.iter().filter(|ex| !covers(ex)).cloned().collect())
+    }
+}
+
+fn nanos(secs: i64, ns: i64) -> i64 {
+    secs.saturating_mul(1_000_000_000).saturating_add(ns)
+}
+
+fn meta_entry(path: &str, m: &fs::Metadata, kind: char) -> Entry {
+    Entry {
+        path: path.to_string(),
+        kind,
+        mode: m.mode() & 0o7777,
+        uid: m.uid(),
+        gid: m.gid(),
+        mtime: nanos(m.mtime(), m.mtime_nsec()),
+        ctime: nanos(m.ctime(), m.ctime_nsec()),
+        ino: m.ino(),
+        size: if kind == 'f' { m.len() } else { 0 },
+        target: None,
+        chunks: vec![],
+        hash: None,
+        sqlite: false,
+    }
+}
+
+fn is_sqlite(f: &fs::File, len: u64) -> bool {
+    let mut magic = [0u8; 16];
+    len >= 512 && f.read_exact_at(&mut magic, 0).is_ok() && &magic == b"SQLite format 3\0"
+}
+
+/// Consistent copy of a live SQLite database through the online backup API.
+fn sqlite_copy(src: &Path, tmpdir: &Path) -> Result<PathBuf> {
+    use rusqlite::{Connection, OpenFlags};
+    let dst = tmpdir.join(format!("sqlite-{}.db", rand::random::<u64>()));
+    let s = Connection::open_with_flags(src, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    s.busy_timeout(Duration::from_secs(30))?;
+    let mut d = Connection::open(&dst)?;
+    {
+        let b = rusqlite::backup::Backup::new(&s, &mut d)?;
+        b.run_to_completion(i32::MAX, Duration::from_millis(50), None)?;
+    }
+    drop(d);
+    Ok(dst)
+}
+
+/// Services stopped for the backup; restarted on every exit path (also on panic via Drop).
+struct Stopped(Vec<(bool, String)>);
+
+impl Stopped {
+    fn restart(&mut self) -> Vec<String> {
+        let mut log = vec![];
+        for (docker, name) in self.0.drain(..).rev() {
+            let r = if docker {
+                db::run(&["docker", "start", &name])
+            } else {
+                db::run(&["systemctl", "start", &name])
+            };
+            log.push(match r {
+                Ok(_) => format!("restarted {name}"),
+                Err(e) => format!("ERROR restarting {name}: {e:#}"),
+            });
+        }
+        log
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        for l in self.restart() {
+            eprintln!("{l}");
+        }
+    }
+}
+
+const SQLITE_MAX: u64 = 4 << 30;
+
+#[allow(clippy::too_many_arguments)]
+fn backup(
+    c: &Client,
+    job: i64,
+    snapshot_id: &str,
+    full: bool,
+    includes: &[String],
+    excludes: &[String],
+    stop: &[String],
+    rep: &mut Reporter,
+) -> Result<serde_json::Value> {
+    let started = crate::clock::now();
+    let hostname = fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
+    let parent: Option<Snapshot> = {
+        let z = c.get("/api/agent/parent")?;
+        if z.is_empty() {
+            None
+        } else {
+            serde_json::from_slice(&zstd::decode_all(&z[..])?)?
+        }
+    };
+    let prev: HashMap<String, Entry> = parent
+        .as_ref()
+        .map(|p| p.entries.iter().map(|e| (e.path.clone(), e.clone())).collect())
+        .unwrap_or_default();
+    let mut up = Uploader {
+        c,
+        known: HashSet::new(),
+        pending: vec![],
+        pending_bytes: 0,
+        bytes_new: 0,
+        bytes_read: 0,
+    };
+    // Chunks of the parent snapshot exist on the server (the server verified them at commit).
+    for e in prev.values() {
+        up.known.extend(e.chunks.iter().cloned());
+    }
+    rep.log(format!(
+        "{} backup of {hostname}, parent {}",
+        if full { "full" } else { "incremental" },
+        parent.as_ref().map(|p| p.id.as_str()).unwrap_or("none")
+    ));
+
+    let tmpdir = PathBuf::from(format!("/var/tmp/rbackup-{job}"));
+    fs::create_dir_all(&tmpdir)?;
+    let res = backup_inner(c, &mut up, &prev, full, includes, excludes, stop, &tmpdir, rep);
+    let _ = fs::remove_dir_all(&tmpdir);
+    let (entries, warnings, dbs) = res?;
+
+    let snap = Snapshot {
+        id: snapshot_id.to_string(),
+        host: String::new(), // filled in by the server from the agent identity
+        kind: if full { "full" } else { "incremental" }.into(),
+        started,
+        finished: crate::clock::now(),
+        parent: parent.map(|p| p.id),
+        entries,
+        warnings: warnings.clone(),
+    };
+    let z = zstd::encode_all(&serde_json::to_vec(&snap)?[..], 3)?;
+    c.send_bytes("POST", &format!("/api/agent/job/{job}/snapshot"), &z)?;
+    let files = snap.entries.iter().filter(|e| e.kind == 'f').count();
+    let size: u64 = snap.entries.iter().map(|e| e.size).sum();
+    rep.log(format!(
+        "done: {files} files, {size} bytes, {} new bytes uploaded, {} warnings",
+        up.bytes_new,
+        warnings.len()
+    ));
+    Ok(serde_json::json!({"files": files, "size": size, "bytes_new": up.bytes_new, "warnings": warnings, "dbs": dbs}))
+}
+
+type Inner = (Vec<Entry>, Vec<String>, Vec<DbInfo>);
+
+#[allow(clippy::too_many_arguments)]
+fn backup_inner(
+    c: &Client,
+    up: &mut Uploader,
+    prev: &HashMap<String, Entry>,
+    full: bool,
+    includes: &[String],
+    excludes: &[String],
+    stop: &[String],
+    tmpdir: &Path,
+    rep: &mut Reporter,
+) -> Result<Inner> {
+    let mut warnings: Vec<String> = vec![];
+    let mut entries: Vec<Entry> = vec![];
+    let now = crate::clock::now_nanos();
+
+    // 1. Databases: logical dumps streamed straight into the snapshot.
+    let ctrs = db::containers();
+    let dbs = db::detect(&ctrs);
+    let mut db_excludes = vec![];
+    for d in &dbs {
+        let label = if d.container.is_empty() {
+            format!("native {}", d.engine)
+        } else {
+            format!("{} ({})", d.container, d.engine)
+        };
+        if d.method == "bgsave" {
+            match db::redis_bgsave(d, &ctrs) {
+                Ok(()) => rep.log(format!("redis BGSAVE ok: {label}")),
+                Err(e) => warnings.push(format!("redis BGSAVE {label}: {e:#}")),
+            }
+            continue;
+        }
+        let mut last_err = None;
+        for tcp in [false, true] {
+            if tcp && d.engine != "postgres" {
+                break;
+            }
+            match dump_one(up, d, &ctrs, tcp, tmpdir, now) {
+                Ok(e) => {
+                    rep.log(format!("dumped {label}: {} bytes", e.size));
+                    entries.push(e);
+                    if !d.data_dir.is_empty() {
+                        db_excludes.push(d.data_dir.clone());
+                    }
+                    last_err = None;
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let Some(e) = last_err {
+            warnings.push(format!("DB DUMP FAILED {label}: {e:#} (raw files kept instead)"));
+            rep.log(format!("DB dump failed {label}: {e:#}"));
+        }
+        rep.tick(format!("dumping databases ({} done)", entries.len()), up.bytes_new)?;
+    }
+
+    // 2. Stop-fallback services (restarted by the guard no matter how we leave).
+    let mut stopped = Stopped(vec![]);
+    for s in stop {
+        let is_docker = ctrs.iter().any(|c| &c.name == s);
+        let r = if is_docker {
+            db::run(&["docker", "stop", "-t", "60", s])
+        } else {
+            db::run(&["systemctl", "stop", s])
+        };
+        match r {
+            Ok(_) => {
+                rep.log(format!("stopped {s}"));
+                stopped.0.push((is_docker, s.clone()));
+            }
+            Err(e) => warnings.push(format!("could not stop {s}: {e:#}")),
+        }
+    }
+    let stop_started = Instant::now();
+
+    // 3. File walk.
+    let mut ex: Vec<String> = excludes.to_vec();
+    ex.extend(pseudo_mounts());
+    ex.extend(db_excludes);
+    ex.push(tmpdir.to_string_lossy().into_owned());
+    ex.push("/etc/rbackup".into());
+    let ex = Excludes::new(ex);
+    let walk_res = walk(up, prev, full, includes, &ex, tmpdir, rep, &mut entries, &mut warnings);
+
+    let downtime = stop_started.elapsed().as_secs();
+    let had_stops = !stopped.0.is_empty();
+    for l in stopped.restart() {
+        if l.starts_with("ERROR") {
+            warnings.push(l.clone());
+        }
+        rep.log(l);
+    }
+    if had_stops {
+        rep.log(format!("services were stopped for {downtime}s"));
+    }
+    walk_res?;
+    up.flush()?;
+    let _ = c;
+    Ok((entries, warnings, dbs))
+}
+
+fn dump_one(up: &mut Uploader, d: &DbInfo, ctrs: &[db::Ctr], tcp: bool, tmpdir: &Path, now: i64) -> Result<Entry> {
+    let args = db::dump_cmd(d, ctrs, tcp)?;
+    let errf = tmpdir.join(format!("dump-err-{}", rand::random::<u32>()));
+    let mut child = std::process::Command::new(&args[0])
+        .args(&args[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(fs::File::create(&errf)?)
+        .spawn()?;
+    let out = child.stdout.take().context("no stdout")?;
+    let streamed = up.stream(out);
+    let status = child.wait()?;
+    let err = fs::read_to_string(&errf).unwrap_or_default();
+    let _ = fs::remove_file(&errf);
+    let (chunks, hash, size) = streamed?;
+    // A dump that fails half way must not be stored as if it were complete.
+    if !status.success() {
+        bail!("exit {status}: {}", err.lines().rev().take(3).collect::<Vec<_>>().join(" | "));
+    }
+    if size == 0 {
+        bail!("empty dump");
+    }
+    let who = if d.container.is_empty() {
+        "host".to_string()
+    } else {
+        d.container.clone()
+    };
+    let ext = if d.engine == "mongo" { "archive" } else { "sql" };
+    Ok(Entry {
+        path: format!("/_db/{who}/{}.{ext}", d.engine),
+        kind: 'f',
+        mode: 0o600,
+        uid: 0,
+        gid: 0,
+        mtime: now,
+        ctime: now,
+        ino: 0,
+        size,
+        target: None,
+        chunks,
+        hash: Some(hash),
+        sqlite: false,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk(
+    up: &mut Uploader,
+    prev: &HashMap<String, Entry>,
+    full: bool,
+    includes: &[String],
+    ex: &Excludes,
+    tmpdir: &Path,
+    rep: &mut Reporter,
+    entries: &mut Vec<Entry>,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    let mut sqlite_dbs: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let (mut nfiles, mut reused) = (0u64, 0u64);
+    for inc in includes {
+        let ex = &ex.for_include(inc);
+        let it = walkdir::WalkDir::new(inc)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| !ex.matches(&e.path().to_string_lossy()));
+        for e in it {
+            let e = match e {
+                Ok(e) => e,
+                Err(err) => {
+                    // Files deleted while we walk are normal churn, not a problem.
+                    let vanished = err.io_error().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                    if !vanished && warnings.len() < 1000 {
+                        warnings.push(format!("walk: {err}"));
+                    }
+                    continue;
+                }
+            };
+            let path = e.path().to_string_lossy().into_owned();
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let m = match e.metadata() {
+                Ok(m) => m,
+                Err(err) => {
+                    if err.io_error().is_none_or(|e| e.kind() != std::io::ErrorKind::NotFound) {
+                        warnings.push(format!("{path}: {err}"));
+                    }
+                    continue;
+                }
+            };
+            let ft = m.file_type();
+            if ft.is_dir() {
+                entries.push(meta_entry(&path, &m, 'd'));
+            } else if ft.is_symlink() {
+                let mut en = meta_entry(&path, &m, 'l');
+                en.target = fs::read_link(e.path()).ok().map(|t| t.to_string_lossy().into_owned());
+                entries.push(en);
+            } else if ft.is_file() {
+                nfiles += 1;
+                let mut en = meta_entry(&path, &m, 'f');
+                if !full
+                    && let Some(p) = prev.get(&path)
+                    && p.kind == 'f'
+                    && p.size == en.size
+                    && p.mtime == en.mtime
+                    && p.ctime == en.ctime
+                    && p.ino == en.ino
+                    && !p.sqlite
+                    && (p.size == 0 || !p.chunks.is_empty())
+                {
+                    en.chunks = p.chunks.clone();
+                    en.hash = p.hash.clone();
+                    reused += 1;
+                    entries.push(en);
+                } else {
+                    match file_content(up, e.path(), &m, tmpdir) {
+                        Ok((chunks, hash, size, was_sqlite, warn)) => {
+                            if was_sqlite {
+                                sqlite_dbs.insert(path.clone());
+                                en.sqlite = true;
+                            }
+                            if let Some(w) = warn {
+                                warnings.push(w);
+                            }
+                            en.chunks = chunks;
+                            en.hash = Some(hash);
+                            en.size = size;
+                            entries.push(en);
+                        }
+                        Err(err) => {
+                            let vanished = err
+                                .downcast_ref::<std::io::Error>()
+                                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                            if !vanished {
+                                warnings.push(format!("{path}: {err:#}"));
+                            }
+                        }
+                    }
+                }
+                if nfiles.is_multiple_of(500) {
+                    rep.tick(
+                        format!("{nfiles} files ({reused} unchanged), {} MiB read", up.bytes_read >> 20),
+                        up.bytes_new,
+                    )?;
+                }
+            }
+        }
+    }
+    // A copy made with the backup API is self-contained: restoring an old WAL/journal next
+    // to it would corrupt it, so leave those out.
+    if !sqlite_dbs.is_empty() {
+        entries.retain(|e| {
+            let base = e
+                .path
+                .strip_suffix("-wal")
+                .or_else(|| e.path.strip_suffix("-shm"))
+                .or_else(|| e.path.strip_suffix("-journal"));
+            !base.is_some_and(|b| sqlite_dbs.contains(b))
+        });
+        rep.log(format!("{} SQLite databases copied with the online backup API", sqlite_dbs.len()));
+    }
+    rep.log(format!("{nfiles} files walked, {reused} unchanged since parent"));
+    Ok(())
+}
+
+type Content = (Vec<String>, String, u64, bool, Option<String>);
+
+fn file_content(up: &mut Uploader, p: &Path, m: &fs::Metadata, tmpdir: &Path) -> Result<Content> {
+    let f = fs::File::open(p)?;
+    let mut sqlite_warn = None;
+    if m.len() <= SQLITE_MAX && is_sqlite(&f, m.len()) {
+        match sqlite_copy(p, tmpdir) {
+            Ok(copy) => {
+                let r = up.file(&copy);
+                let _ = fs::remove_file(&copy);
+                let (c, h, s) = r?;
+                return Ok((c, h, s, true, None));
+            }
+            Err(e) => {
+                sqlite_warn = Some(format!(
+                    "SQLITE COPY FAILED {}: {e:#} (raw copy kept, may be inconsistent)",
+                    p.display()
+                ))
+            }
+        }
+    }
+    drop(f);
+    let (c, h, s) = up.file(p)?;
+    Ok((c, h, s, false, sqlite_warn))
+}
+
+fn fetch_entries(c: &Client, job: i64) -> Result<Vec<Entry>> {
+    let z = c.get(&format!("/api/agent/job/{job}/entries"))?;
+    Ok(serde_json::from_slice(&zstd::decode_all(&z[..])?)?)
+}
+
+fn fetch_file(c: &Client, e: &Entry, out: &mut dyn Write) -> Result<()> {
+    let mut hasher = blake3::Hasher::new();
+    for h in &e.chunks {
+        let data = zstd::decode_all(&c.get(&format!("/api/agent/chunk/{h}"))?[..])?;
+        if hash_hex(&data) != *h {
+            bail!("chunk {h} corrupt in transit");
+        }
+        hasher.update(&data);
+        out.write_all(&data)?;
+    }
+    if let Some(h) = &e.hash
+        && hasher.finalize().to_hex().as_str() != h
+    {
+        bail!("{}: content hash mismatch", e.path);
+    }
+    Ok(())
+}
+
+/// Join a snapshot path below a restore target without letting it escape.
+pub fn target_path(target: &str, p: &str) -> Result<PathBuf> {
+    if p.split('/').any(|c| c == "..") {
+        bail!("refusing path with ..: {p}");
+    }
+    Ok(if target.is_empty() {
+        PathBuf::from(p)
+    } else {
+        Path::new(target).join(p.trim_start_matches('/'))
+    })
+}
+
+fn set_meta(path: &Path, e: &Entry, symlink: bool) {
+    let _ = std::os::unix::fs::lchown(path, Some(e.uid), Some(e.gid));
+    if symlink {
+        return;
+    }
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(e.mode));
+    let t = std::time::UNIX_EPOCH + Duration::from_nanos(e.mtime.max(0) as u64);
+    if let Ok(f) = fs::File::open(path) {
+        let _ = f.set_modified(t);
+    }
+}
+
+fn restore(c: &Client, job: i64, target: &str, overwrite: &str, rep: &mut Reporter) -> Result<serde_json::Value> {
+    let entries = fetch_entries(c, job)?;
+    rep.log(format!(
+        "restoring {} entries to {}",
+        entries.len(),
+        if target.is_empty() { "original location" } else { target }
+    ));
+    let (mut files, mut skipped, mut errors, mut bytes) = (0u64, 0u64, 0u64, 0u64);
+    let mut dirs = vec![];
+    for e in &entries {
+        let mut dst = target_path(target, &e.path)?;
+        let res: Result<bool> = (|| match e.kind {
+            'd' => {
+                fs::create_dir_all(&dst)?;
+                dirs.push((dst.clone(), e));
+                Ok(true)
+            }
+            'l' | 'f' => {
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if dst.symlink_metadata().is_ok() {
+                    match overwrite {
+                        "overwrite" => {}
+                        "rename" => dst = PathBuf::from(format!("{}.rbackup-restored", dst.display())),
+                        _ => return Ok(false),
+                    }
+                }
+                let tmp = dst.with_file_name(format!(".rbackup-tmp-{}", rand::random::<u64>()));
+                if e.kind == 'l' {
+                    std::os::unix::fs::symlink(e.target.as_deref().unwrap_or(""), &tmp)?;
+                } else {
+                    let mut f = fs::File::create(&tmp)?;
+                    if let Err(err) = fetch_file(c, e, &mut f) {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(err);
+                    }
+                    f.sync_all()?;
+                }
+                set_meta(&tmp, e, e.kind == 'l');
+                fs::rename(&tmp, &dst)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        })();
+        match res {
+            Ok(true) if e.kind == 'f' => {
+                files += 1;
+                bytes += e.size;
+            }
+            Ok(true) => {}
+            Ok(false) => skipped += 1,
+            Err(err) => {
+                errors += 1;
+                rep.log(format!("ERROR {}: {err:#}", e.path));
+            }
+        }
+        rep.tick(format!("{files} files restored, {skipped} skipped, {errors} errors"), bytes)?;
+    }
+    // Directory metadata last, deepest first, so file writes do not bump mtimes again.
+    for (d, e) in dirs.iter().rev() {
+        set_meta(d, e, false);
+    }
+    rep.log(format!(
+        "restore finished: {files} files ({bytes} bytes), {skipped} skipped, {errors} errors"
+    ));
+    if errors > 0 {
+        bail!("{errors} entries failed to restore");
+    }
+    Ok(serde_json::json!({"files": files, "skipped": skipped, "bytes": bytes}))
+}
+
+fn db_restore(c: &Client, job: i64, engine: &str, container: &str, rep: &mut Reporter) -> Result<serde_json::Value> {
+    let entries = fetch_entries(c, job)?;
+    let [e] = entries.as_slice() else {
+        bail!("expected exactly one dump file")
+    };
+    let ctrs = db::containers();
+    let args = db::load_cmd(engine, container, &ctrs)?;
+    rep.log(format!(
+        "loading {} ({} bytes) into {} {engine}",
+        e.path,
+        e.size,
+        if container.is_empty() { "native" } else { container }
+    ));
+    let mut child = std::process::Command::new(&args[0])
+        .args(&args[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("no stdin")?;
+    let fed = fetch_file(c, e, &mut stdin);
+    drop(stdin);
+    let out = child.wait_with_output()?;
+    fed?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    for l in err.lines().take(50) {
+        rep.log(l.to_string());
+    }
+    if !out.status.success() {
+        bail!("load exited with {}", out.status);
+    }
+    Ok(serde_json::json!({"loaded": e.path}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excludes() {
+        let ex = Excludes::new(["/proc".to_string(), "/var/lib/docker/overlay2/".into(), "*.tmp".into()]);
+        assert!(ex.matches("/proc"));
+        assert!(ex.matches("/proc/1/maps"));
+        assert!(!ex.matches("/processes"));
+        assert!(ex.matches("/var/lib/docker/overlay2/abc"));
+        assert!(!ex.matches("/var/lib/docker/volumes"));
+        assert!(ex.matches("/home/x/a.tmp"));
+        let ex = Excludes::new(["/mnt".to_string(), "/mnt/usb1/qbit".into(), "/proc".into()]);
+        let sub = ex.for_include("/mnt/usb1");
+        assert!(!sub.matches("/mnt/usb1"));
+        assert!(!sub.matches("/mnt/usb1/sso"));
+        assert!(sub.matches("/mnt/usb1/qbit/x"));
+        assert!(ex.for_include("/").matches("/mnt/usb1"));
+    }
+
+    #[test]
+    fn in_memory_and_streamed_chunking_agree() {
+        let c = Client::new("http://127.0.0.1:9", "");
+        let mut up = Uploader {
+            c: &c,
+            known: HashSet::new(),
+            pending: vec![],
+            pending_bytes: 0,
+            bytes_new: 0,
+            bytes_read: 0,
+        };
+        let mut data = vec![0u8; 12 << 20];
+        let mut x: u32 = 1;
+        for b in data.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = x as u8;
+        }
+        let a = up.bytes(&data).unwrap();
+        let b = up.stream(&data[..]).unwrap();
+        assert_eq!(a, b);
+        assert!(a.0.len() > 3, "expected several chunks");
+    }
+
+    #[test]
+    fn target_paths() {
+        assert_eq!(target_path("", "/etc/x").unwrap(), PathBuf::from("/etc/x"));
+        assert_eq!(target_path("/restore", "/etc/x").unwrap(), PathBuf::from("/restore/etc/x"));
+        assert!(target_path("/restore", "/etc/../../root").is_err());
+    }
+
+    #[test]
+    fn sqlite_online_copy() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("app.db");
+        let conn = rusqlite::Connection::open(&p).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES (42);")
+            .unwrap();
+        // Data is still in the WAL (connection open): the copy must contain it anyway.
+        let f = fs::File::open(&p).unwrap();
+        assert!(is_sqlite(&f, f.metadata().unwrap().len()));
+        let copy = sqlite_copy(&p, d.path()).unwrap();
+        let c2 = rusqlite::Connection::open(&copy).unwrap();
+        let v: i64 = c2.query_row("SELECT x FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 42);
+    }
+}

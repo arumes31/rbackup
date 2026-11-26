@@ -1,0 +1,456 @@
+//! Scheduler, retention, maintenance (GC + verification + test restores), health alerts, mail.
+
+use super::{App, db};
+use crate::clock;
+use anyhow::{Result, bail};
+use rand::seq::SliceRandom;
+use rusqlite::{OptionalExtension, params};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+pub async fn run(app: Arc<App>) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+    loop {
+        tick.tick().await;
+        let a = app.clone();
+        let alerts = tokio::task::spawn_blocking(move || tick_once(&a)).await;
+        match alerts {
+            Ok(Ok(list)) => {
+                for (k, s, b) in list {
+                    alert(&app, &k, &s, &b).await;
+                }
+            }
+            Ok(Err(e)) => eprintln!("scheduler: {e:#}"),
+            Err(e) => eprintln!("scheduler panicked: {e}"),
+        }
+    }
+}
+
+/// Deterministic 0..15 min start offset so hosts do not all start at once.
+fn jitter(host: &str) -> i64 {
+    (blake3::hash(host.as_bytes()).as_bytes()[0] as i64 * 900) / 256
+}
+
+type Alerts = Vec<(String, String, String)>;
+
+fn tick_once(app: &Arc<App>) -> Result<Alerts> {
+    let mut alerts = vec![];
+    let now = db::now();
+    let (maintenance_due, day_key) = {
+        let c = app.db();
+        let def_tz = db::setting(&c, "tz");
+        let retry_until = clock::parse_hm(&db::setting(&c, "retry_until")).unwrap_or((9, 0));
+        // 1. Daily schedule.
+        let hosts: Vec<(String, String, String, i64, i64)> = c
+            .prepare("SELECT name, schedule, tz, full_day, paused FROM hosts WHERE agent_key_hash IS NOT NULL")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .collect::<Result<_, _>>()?;
+        for (name, schedule, tz, full_day, paused) in &hosts {
+            if *paused != 0 || schedule.trim().is_empty() {
+                continue;
+            }
+            let local = clock::now_in(&clock::tz(tz, &def_tz));
+            let Some(t) = clock::parse_hm(schedule) else {
+                continue;
+            };
+            let Some(start) = clock::at(&local, t) else {
+                continue;
+            };
+            let start = start + jitter(name);
+            let day = local.date().to_string();
+            if now < start {
+                continue;
+            }
+            let exists: Option<i64> = c
+                .query_row(
+                    "SELECT id FROM jobs WHERE host=?1 AND kind='backup' AND sched_day=?2",
+                    params![name, day],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                continue;
+            }
+            let mut deadline = clock::at(&local, retry_until).unwrap_or(start + 4 * 3600);
+            if deadline <= start {
+                deadline = start + 4 * 3600;
+            }
+            if now > deadline {
+                continue; // schedule was changed to a time already past the retry window
+            }
+            let has_snap: i64 = c.query_row("SELECT count(*) FROM snapshots WHERE host=?1", [name], |r| r.get(0))?;
+            let full = has_snap == 0 || local.weekday().to_sunday_zero_offset() as i64 == *full_day;
+            db::create_job(
+                &c,
+                name,
+                "backup",
+                &serde_json::json!({"full": full, "scheduled": true}),
+                "scheduler",
+                Some(deadline),
+                Some(&day),
+            )?;
+        }
+        // 2. Missed: still queued after the retry window (agent offline).
+        let missed: Vec<(i64, String)> = c
+            .prepare("SELECT id, host FROM jobs WHERE status='queued' AND deadline IS NOT NULL AND deadline < ?1")?
+            .query_map([now], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (id, host) in missed {
+            c.execute(
+                "UPDATE jobs SET status='missed', error='agent did not pick up the job before the retry deadline', finished=?1 WHERE id=?2",
+                params![now, id],
+            )?;
+            alerts.push((
+                format!("job:{id}"),
+                format!("[rbackup] backup MISSED on {host}"),
+                format!("Job {id}: the agent on {host} was offline for the whole backup window."),
+            ));
+        }
+        // 3. Stale: running agent jobs without any sign of life for 30 minutes.
+        let stale: Vec<(i64, String, String)> = c
+            .prepare(
+                "SELECT id, host, kind FROM jobs WHERE status='running' AND kind NOT IN ('maintenance','verify') AND last_update < ?1",
+            )?
+            .query_map([now - 1800], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        for (id, host, kind) in stale {
+            c.execute(
+                "UPDATE jobs SET status='failed', error='no progress from agent for 30 minutes', finished=?1 WHERE id=?2",
+                params![now, id],
+            )?;
+            alerts.push((
+                format!("job:{id}"),
+                format!("[rbackup] {kind} FAILED on {host}"),
+                format!("Job {id}: agent stopped reporting progress."),
+            ));
+        }
+        // 4. Health: stale backups, offline agents, disk space.
+        for (name, _, _, _, paused) in &hosts {
+            if *paused != 0 {
+                continue;
+            }
+            let last_ok: Option<i64> = c
+                .query_row("SELECT max(finished) FROM snapshots WHERE host=?1", [name], |r| r.get(0))
+                .optional()?
+                .flatten();
+            let created: i64 = c.query_row("SELECT coalesce(created, 0) FROM hosts WHERE name=?1", [name], |r| r.get(0))?;
+            if last_ok.unwrap_or(created) < now - 26 * 3600 && created < now - 26 * 3600 {
+                alerts.push((
+                    format!("stale:{name}"),
+                    format!("[rbackup] no successful backup of {name} for over 26 hours"),
+                    "Check the dashboard and the job log.".into(),
+                ));
+            }
+        }
+        let free = app.free_bytes();
+        let warn: u64 = db::setting(&c, "warn_free_gb").parse().unwrap_or(15);
+        if free < warn << 30 {
+            alerts.push((
+                "disk".into(),
+                "[rbackup] backup disk low on space".into(),
+                format!("Only {:.1} GB free on the backup disk.", free as f64 / (1u64 << 30) as f64),
+            ));
+        }
+        // 5. Daily maintenance after today's backups are done.
+        let local = clock::now_in(&clock::tz("", &def_tz));
+        let day_key = local.date().to_string();
+        let done = db::setting(&c, "maintenance_day") == day_key;
+        let active: i64 = c.query_row(
+            "SELECT count(*) FROM jobs WHERE kind='backup' AND status IN ('queued','running')",
+            [],
+            |r| r.get(0),
+        )?;
+        let earliest = hosts.iter().filter_map(|h| clock::parse_hm(&h.1)).min().unwrap_or((5, 0));
+        let minute_of_day = local.hour() as i32 * 60 + local.minute() as i32;
+        let after = minute_of_day > earliest.0 as i32 * 60 + earliest.1 as i32 + 30;
+        (!done && active == 0 && after && local.hour() < 23, day_key)
+    };
+    if maintenance_due {
+        db::set_setting(&app.db(), "maintenance_day", &day_key)?;
+        let local = clock::now_in(&clock::tz("", &db::setting(&app.db(), "tz")));
+        let full_verify = local.day() == 1;
+        let test_restore = local.weekday() == jiff::civil::Weekday::Sunday;
+        alerts.extend(maintenance(app, full_verify, test_restore, "scheduler")?);
+    }
+    Ok(alerts)
+}
+
+/// Delete the oldest unprotected snapshots beyond the host's retention.
+pub fn prune_host(app: &Arc<App>, host: &str) -> Result<Vec<String>> {
+    let (retention, snaps): (i64, Vec<(String, i64)>) = {
+        let c = app.db();
+        let r: i64 = c
+            .query_row("SELECT retention FROM hosts WHERE name=?1", [host], |r| r.get(0))
+            .optional()?
+            .unwrap_or(14);
+        let s = c
+            .prepare("SELECT id, protected FROM snapshots WHERE host=?1 ORDER BY id")?
+            .query_map([host], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        (r.max(1), s)
+    };
+    let unprotected: Vec<&String> = snaps.iter().filter(|(_, p)| *p == 0).map(|(id, _)| id).collect();
+    let excess = (snaps.len() as i64 - retention).max(0) as usize;
+    let mut deleted = vec![];
+    for id in unprotected.into_iter().take(excess) {
+        app.repo.delete_snapshot(host, id)?;
+        app.forget_snapshot(host, id);
+        app.db()
+            .execute("DELETE FROM snapshots WHERE host=?1 AND id=?2", params![host, id])?;
+        deleted.push(id.clone());
+    }
+    Ok(deleted)
+}
+
+fn dump_header_ok(path: &str, head: &[u8]) -> bool {
+    let s = String::from_utf8_lossy(&head[..head.len().min(4096)]);
+    if path.ends_with("/postgres.sql") {
+        s.contains("PostgreSQL database")
+    } else if path.ends_with("/mysql.sql") {
+        s.contains("MySQL dump") || s.contains("MariaDB dump")
+    } else if path.ends_with(".archive") {
+        head.len() >= 4 && head[..4] == [0x6d, 0xe2, 0x99, 0x81]
+    } else {
+        !head.is_empty()
+    }
+}
+
+/// GC, chunk verification and (optionally) test restores. Runs as a "maintenance" job.
+pub fn maintenance(app: &Arc<App>, full_verify: bool, test_restore: bool, user: &str) -> Result<Alerts> {
+    let job = db::create_job(
+        &app.db(),
+        "-",
+        "maintenance",
+        &serde_json::json!({"full_verify": full_verify, "test_restore": test_restore}),
+        user,
+        None,
+        None,
+    )?;
+    app.db()
+        .execute("UPDATE jobs SET status='running', started=?1 WHERE id=?2", params![db::now(), job])?;
+    let log = |s: String| {
+        let _ = db::append_log(&app.db(), job, &[s]);
+    };
+    let mut problems: Vec<String> = vec![];
+
+    // Retention for every host (also catches retention changes made in the UI).
+    let hosts: Vec<String> = app
+        .db()
+        .prepare("SELECT name FROM hosts")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for h in &hosts {
+        match prune_host(app, h) {
+            Ok(d) if !d.is_empty() => log(format!("pruned {h}: {}", d.join(", "))),
+            Ok(_) => {}
+            Err(e) => problems.push(format!("prune {h}: {e:#}")),
+        }
+    }
+
+    // GC under the repo lock: only when no backup runs, and none starts meanwhile.
+    let locked = {
+        let c = app.db();
+        let running: i64 = c.query_row("SELECT count(*) FROM jobs WHERE kind='backup' AND status='running'", [], |r| {
+            r.get(0)
+        })?;
+        if running == 0 {
+            app.gc_running.store(true, Ordering::SeqCst);
+        }
+        running == 0
+    };
+    if locked {
+        let r = app.repo.gc();
+        app.gc_running.store(false, Ordering::SeqCst);
+        match r {
+            Ok((n, b)) => log(format!("gc: removed {n} unreferenced chunks ({} MiB)", b >> 20)),
+            Err(e) => problems.push(format!("gc: {e:#}")),
+        }
+    } else {
+        log("gc skipped: a backup is running".into());
+    }
+
+    // Chunk verification: decrypt + re-hash a random sample (all on full_verify).
+    let mut chunks = app.repo.all_chunks()?;
+    let pct: usize = if full_verify {
+        100
+    } else {
+        db::setting(&app.db(), "verify_percent").parse().unwrap_or(5)
+    };
+    chunks.shuffle(&mut rand::thread_rng());
+    let n = (chunks.len() * pct).div_ceil(100);
+    let mut bad = 0;
+    for h in chunks.iter().take(n) {
+        if let Err(e) = app.repo.get_chunk(h) {
+            bad += 1;
+            problems.push(format!("chunk {h}: {e:#}"));
+        }
+    }
+    log(format!("verify: checked {n} of {} chunks ({pct}%), {bad} bad", chunks.len()));
+    let size = app.repo.size();
+    db::set_setting(&app.db(), "repo_size", &size.to_string())?;
+    db::set_setting(
+        &app.db(),
+        "last_verify",
+        &serde_json::json!({"ts": db::now(), "checked": n, "total": chunks.len(), "bad": bad}).to_string(),
+    )?;
+
+    if test_restore {
+        for h in &hosts {
+            let last: Option<String> = app
+                .db()
+                .query_row("SELECT id FROM snapshots WHERE host=?1 ORDER BY id DESC LIMIT 1", [h], |r| r.get(0))
+                .optional()?;
+            let Some(id) = last else { continue };
+            let res = test_restore_snapshot(app, h, &id);
+            let verdict = match &res {
+                Ok(msg) => {
+                    log(format!("test restore {h}/{id}: ok ({msg})"));
+                    format!("ok {}: {msg}", clock::utc("%Y-%m-%d"))
+                }
+                Err(e) => {
+                    problems.push(format!("test restore {h}/{id}: {e:#}"));
+                    format!("FAILED {}: {e:#}", clock::utc("%Y-%m-%d"))
+                }
+            };
+            app.db()
+                .execute("UPDATE snapshots SET verify=?1 WHERE host=?2 AND id=?3", params![verdict, h, id])?;
+        }
+    }
+
+    for p in &problems {
+        log(format!("PROBLEM: {p}"));
+    }
+    let status = if problems.is_empty() { "success" } else { "failed" };
+    app.db().execute(
+        "UPDATE jobs SET status=?1, finished=?2, error=?3, result=?4 WHERE id=?5",
+        params![
+            status,
+            db::now(),
+            problems.first().cloned().unwrap_or_default(),
+            serde_json::json!({"problems": problems.len(), "verified": n, "bad": bad}).to_string(),
+            job
+        ],
+    )?;
+    Ok(if problems.is_empty() {
+        vec![]
+    } else {
+        vec![(
+            format!("job:{job}"),
+            "[rbackup] maintenance/verification found problems".into(),
+            problems.join("\n"),
+        )]
+    })
+}
+
+/// Restore a sample of files and every DB dump into memory and check them against the manifest.
+pub fn test_restore_snapshot(app: &Arc<App>, host: &str, id: &str) -> Result<String> {
+    let s = app.snapshot(host, id)?;
+    let mut files: Vec<&crate::repo::Entry> = s
+        .entries
+        .iter()
+        .filter(|e| e.kind == 'f' && e.size > 0 && !e.path.starts_with("/_db/"))
+        .collect();
+    files.shuffle(&mut rand::thread_rng());
+    let mut n = 0;
+    for e in files.iter().take(25) {
+        crate::repo::restore_file(&app.repo, e, &mut std::io::sink())?;
+        n += 1;
+    }
+    let dumps: Vec<&crate::repo::Entry> = s.entries.iter().filter(|e| e.path.starts_with("/_db/")).collect();
+    for d in &dumps {
+        let mut head = vec![];
+        if let Some(first) = d.chunks.first() {
+            head = app.repo.get_chunk(first)?;
+        }
+        crate::repo::restore_file(&app.repo, d, &mut std::io::sink())?;
+        if !dump_header_ok(&d.path, &head) {
+            bail!("{} does not look like a valid dump", d.path);
+        }
+    }
+    Ok(format!("{n} files and {} DB dumps restored and hash-verified", dumps.len()))
+}
+
+/// Record an alert (once per key and day) and mail it when SMTP is configured.
+pub async fn alert(app: &Arc<App>, key: &str, subject: &str, body: &str) {
+    let day = clock::utc("%Y-%m-%d").to_string();
+    let inserted = app
+        .db()
+        .execute(
+            "INSERT OR IGNORE INTO alerts(ts, key, day, subject, body, mailed) VALUES (?1, ?2, ?3, ?4, ?5, '')",
+            params![db::now(), key, day, subject, body],
+        )
+        .unwrap_or(0);
+    if inserted == 0 {
+        return;
+    }
+    eprintln!("ALERT {subject}");
+    let a = app.clone();
+    let (s, b, k) = (subject.to_string(), body.to_string(), key.to_string());
+    let res = tokio::task::spawn_blocking(move || send_mail(&a, &s, &b)).await;
+    let status = match res {
+        Ok(Ok(true)) => "sent".to_string(),
+        Ok(Ok(false)) => "smtp not configured".to_string(),
+        Ok(Err(e)) => format!("error: {e:#}"),
+        Err(e) => format!("error: {e}"),
+    };
+    let _ = app
+        .db()
+        .execute("UPDATE alerts SET mailed=?1 WHERE key=?2 AND day=?3", params![status, k, day]);
+}
+
+pub fn send_mail(app: &App, subject: &str, body: &str) -> Result<bool> {
+    use lettre::transport::smtp::authentication::Credentials;
+    use lettre::{Message, SmtpTransport, Transport};
+    let (host, port, user, pass, from, to, tls) = {
+        let c = app.db();
+        (
+            db::setting(&c, "smtp_host"),
+            db::setting(&c, "smtp_port").parse::<u16>().unwrap_or(587),
+            db::setting(&c, "smtp_user"),
+            db::setting(&c, "smtp_pass"),
+            db::setting(&c, "smtp_from"),
+            db::setting(&c, "smtp_to"),
+            db::setting(&c, "smtp_tls"),
+        )
+    };
+    if host.is_empty() || to.is_empty() || from.is_empty() {
+        return Ok(false);
+    }
+    let mut msg = Message::builder().from(from.parse()?).subject(subject);
+    for t in to.split([',', ';']).map(str::trim).filter(|t| !t.is_empty()) {
+        msg = msg.to(t.parse()?);
+    }
+    let msg = msg.body(body.to_string())?;
+    let mut b = match tls.as_str() {
+        "tls" => SmtpTransport::relay(&host)?,
+        "none" => SmtpTransport::builder_dangerous(&host),
+        _ => SmtpTransport::starttls_relay(&host)?,
+    }
+    .port(port)
+    .timeout(Some(std::time::Duration::from_secs(30)));
+    if !user.is_empty() {
+        b = b.credentials(Credentials::new(user, pass));
+    }
+    b.build().send(&msg)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jitter_in_range() {
+        for h in ["a", "web-01", "web-08", "x".repeat(60).as_str()] {
+            let j = jitter(h);
+            assert!((0..900).contains(&j));
+        }
+    }
+
+    #[test]
+    fn dump_headers() {
+        assert!(dump_header_ok("/_db/x/postgres.sql", b"--\n-- PostgreSQL database cluster dump\n"));
+        assert!(dump_header_ok("/_db/x/mysql.sql", b"-- MariaDB dump 10.19"));
+        assert!(!dump_header_ok("/_db/x/mysql.sql", b"ERROR 1045"));
+    }
+}

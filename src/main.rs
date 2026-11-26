@@ -1,0 +1,126 @@
+mod agent;
+mod clock;
+mod proto;
+mod repo;
+mod server;
+
+use anyhow::{Context, Result, bail};
+use std::path::{Path, PathBuf};
+
+const USAGE: &str = "rbackup <command>
+  server                         run the backup server (env RBACKUP_DATA, RBACKUP_LISTEN, RBACKUP_KEY)
+  host-add <name>                create a host on the server and print its enrollment token
+  agent                          run the agent (reads /etc/rbackup/agent.json)
+  enroll <server-url> <token>    enroll this machine with the server
+  version
+Disaster recovery (reads the repo directly, no server needed):
+  dr-list <repo> <keyfile> [host]
+  dr-restore <repo> <keyfile> <host> <snapshot> <path> <target-dir>";
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let a = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
+    match a(0) {
+        "server" => tokio::runtime::Runtime::new()?.block_on(server::run_server()),
+        "host-add" => host_add(a(1)),
+        "agent" => agent::run_agent(),
+        "enroll" => agent::enroll(a(1), a(2)),
+        "version" => {
+            println!("{}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        "dr-list" => dr_list(a(1), a(2), a(3)),
+        "dr-restore" => dr_restore(a(1), a(2), a(3), a(4), a(5), a(6)),
+        _ => {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn host_add(name: &str) -> Result<()> {
+    if !repo::valid_name(name) {
+        bail!("invalid host name");
+    }
+    let data = PathBuf::from(std::env::var("RBACKUP_DATA").unwrap_or_else(|_| "/data".into()));
+    let c = server::db::open(&data.join("db/rbackup.db"))?;
+    let tok = hex::encode(rand::random::<[u8; 24]>());
+    c.execute(
+        "INSERT INTO hosts(name, enroll_token, created) VALUES (?1, ?2, ?3) ON CONFLICT(name) DO UPDATE SET enroll_token=excluded.enroll_token",
+        rusqlite::params![name, tok, crate::clock::now()],
+    )?;
+    server::db::audit(&c, "cli", "host-add", name);
+    println!("{tok}");
+    Ok(())
+}
+
+fn open_repo(repo: &str, key: &str) -> Result<repo::Repo> {
+    let k = repo::parse_key(&std::fs::read_to_string(key).context("read key file")?)?;
+    if !Path::new(repo).join("snapshots").is_dir() {
+        bail!("{repo} is not an rbackup repository");
+    }
+    repo::Repo::open(Path::new(repo), k)
+}
+
+fn dr_list(repo: &str, key: &str, host: &str) -> Result<()> {
+    let r = open_repo(repo, key)?;
+    let hosts = if host.is_empty() { r.hosts()? } else { vec![host.to_string()] };
+    for h in hosts {
+        for id in r.list_snapshots(&h)? {
+            let s = r.load_snapshot(&h, &id)?;
+            let size: u64 = s.entries.iter().map(|e| e.size).sum();
+            println!("{h}\t{id}\t{}\t{} entries\t{size} bytes", s.kind, s.entries.len());
+        }
+    }
+    Ok(())
+}
+
+fn dr_restore(repo: &str, key: &str, host: &str, snap: &str, path: &str, target: &str) -> Result<()> {
+    if target.is_empty() || path.is_empty() {
+        bail!("{USAGE}");
+    }
+    let r = open_repo(repo, key)?;
+    let s = r.load_snapshot(host, snap)?;
+    let sel = server::select_entries(&s, &[path.to_string()]);
+    let (mut n, mut errors) = (0, 0);
+    for e in &sel {
+        let dst = agent::target_path(target, &e.path)?;
+        let res: Result<()> = (|| {
+            match e.kind {
+                'd' => std::fs::create_dir_all(&dst)?,
+                'l' => {
+                    if let Some(p) = dst.parent() {
+                        std::fs::create_dir_all(p)?;
+                    }
+                    let _ = std::fs::remove_file(&dst);
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(e.target.as_deref().unwrap_or(""), &dst)?;
+                }
+                'f' => {
+                    if let Some(p) = dst.parent() {
+                        std::fs::create_dir_all(p)?;
+                    }
+                    let mut f = std::fs::File::create(&dst)?;
+                    repo::restore_file(&r, e, &mut f)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(e.mode))?;
+                    }
+                    n += 1;
+                }
+                _ => {}
+            }
+            Ok(())
+        })();
+        if let Err(err) = res {
+            errors += 1;
+            eprintln!("{}: {err:#}", e.path);
+        }
+    }
+    println!("restored {n} files to {target}, {errors} errors");
+    if errors > 0 {
+        bail!("{errors} errors");
+    }
+    Ok(())
+}

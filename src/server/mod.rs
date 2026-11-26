@@ -1,0 +1,720 @@
+//! rbackup server: agent API, web UI API, scheduler and maintenance.
+
+pub mod db;
+mod sched;
+mod web;
+
+use crate::proto::{Command, Enroll, EnrollReply, Finish, Progress, ProgressReply};
+use crate::repo::{Repo, Snapshot, load_or_create_key, valid_hash, valid_name};
+use anyhow::{Context, Result};
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+pub struct App {
+    pub db: Mutex<Connection>,
+    pub repo: Arc<Repo>,
+    pub data: PathBuf,
+    /// Set while GC runs; no backup is dispatched and no chunk accepted meanwhile.
+    pub gc_running: AtomicBool,
+    pub snap_cache: Mutex<Vec<(String, Arc<Snapshot>)>>,
+}
+
+pub type St = State<Arc<App>>;
+
+pub struct ApiError(pub StatusCode, pub String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, self.1).into_response()
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
+    }
+}
+
+impl From<rusqlite::Error> for ApiError {
+    fn from(e: rusqlite::Error) -> Self {
+        ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    }
+}
+
+pub fn err(code: StatusCode, msg: impl Into<String>) -> ApiError {
+    ApiError(code, msg.into())
+}
+
+pub type R<T> = std::result::Result<T, ApiError>;
+
+impl App {
+    pub fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.db.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Load a snapshot manifest through a small in-memory cache.
+    pub fn snapshot(self: &Arc<Self>, host: &str, id: &str) -> Result<Arc<Snapshot>> {
+        let key = format!("{host}/{id}");
+        if let Some((_, s)) = self
+            .snap_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|(k, _)| *k == key)
+        {
+            return Ok(s.clone());
+        }
+        let s = Arc::new(self.repo.load_snapshot(host, id)?);
+        let mut c = self.snap_cache.lock().unwrap_or_else(|p| p.into_inner());
+        c.insert(0, (key, s.clone()));
+        c.truncate(4);
+        Ok(s)
+    }
+
+    pub fn forget_snapshot(&self, host: &str, id: &str) {
+        let key = format!("{host}/{id}");
+        self.snap_cache.lock().unwrap_or_else(|p| p.into_inner()).retain(|(k, _)| *k != key);
+    }
+
+    pub fn free_bytes(&self) -> u64 {
+        free_bytes(self.repo.root())
+    }
+}
+
+pub fn free_bytes(p: &std::path::Path) -> u64 {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
+        return 0;
+    };
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: valid NUL-terminated path and a zeroed out-struct.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+        return 0;
+    }
+    s.f_bavail as u64 * s.f_frsize as u64
+}
+
+pub fn total_bytes(p: &std::path::Path) -> u64 {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
+        return 0;
+    };
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+        return 0;
+    }
+    s.f_blocks as u64 * s.f_frsize as u64
+}
+
+pub async fn run_server() -> Result<()> {
+    let data = PathBuf::from(std::env::var("RBACKUP_DATA").unwrap_or_else(|_| "/data".into()));
+    let listen = std::env::var("RBACKUP_LISTEN").unwrap_or_else(|_| "0.0.0.0:8470".into());
+    let key_path = std::env::var("RBACKUP_KEY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| data.join("keys/repo.key"));
+    std::fs::create_dir_all(data.join("db"))?;
+    let key = load_or_create_key(&key_path)?;
+    let repo = Arc::new(Repo::open(&data.join("repo"), key)?);
+    let conn = db::open(&data.join("db/rbackup.db"))?;
+    web::ensure_admin(&conn, &data)?;
+    reindex(&conn, &repo)?;
+    // Jobs that were running when the server stopped will never report back.
+    conn.execute(
+        "UPDATE jobs SET status='failed', error='server restarted while job was running', finished=?1 WHERE status='running' AND kind IN ('maintenance','verify')",
+        [db::now()],
+    )?;
+    let app = Arc::new(App {
+        db: Mutex::new(conn),
+        repo,
+        data,
+        gc_running: AtomicBool::new(false),
+        snap_cache: Mutex::new(vec![]),
+    });
+    let a = app.clone();
+    tokio::task::spawn_blocking(move || match a.repo.check_recent(std::time::Duration::from_secs(24 * 3600)) {
+        Ok((n, bad)) => eprintln!("startup check: {n} recent chunks verified, {bad} damaged removed"),
+        Err(e) => eprintln!("startup check failed: {e:#}"),
+    });
+    let a = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let size = a.repo.size();
+        let _ = db::set_setting(&a.db(), "repo_size", &size.to_string());
+    });
+    tokio::spawn(sched::run(app.clone()));
+    let router = Router::new()
+        .route("/api/agent/enroll", post(agent_enroll))
+        .route("/api/agent/poll", get(agent_poll))
+        .route("/api/agent/parent", get(agent_parent))
+        .route("/api/agent/missing", post(agent_missing))
+        .route("/api/agent/chunks", post(agent_put_chunks))
+        .route("/api/agent/chunk/{hash}", put(agent_put_chunk).get(agent_get_chunk))
+        .route("/api/agent/job/{id}/progress", post(agent_progress))
+        .route("/api/agent/job/{id}/snapshot", post(agent_snapshot))
+        .route("/api/agent/job/{id}/entries", get(agent_entries))
+        .route("/api/agent/job/{id}/finish", post(agent_finish))
+        .route("/agent/binary", get(agent_binary))
+        .merge(web::routes())
+        .layer(DefaultBodyLimit::max(512 << 20))
+        .with_state(app);
+    let l = tokio::net::TcpListener::bind(&listen)
+        .await
+        .with_context(|| format!("bind {listen}"))?;
+    eprintln!("rbackup server {} listening on {listen}", env!("CARGO_PKG_VERSION"));
+    axum::serve(l, router)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}
+
+/// Rebuild snapshot rows from the repo (e.g. after the database was lost).
+fn reindex(c: &Connection, repo: &Repo) -> Result<()> {
+    let mut n = 0;
+    for host in repo.hosts()? {
+        c.execute(
+            "INSERT OR IGNORE INTO hosts(name, paused, created) VALUES (?1, 1, ?2)",
+            params![host, db::now()],
+        )?;
+        for id in repo.list_snapshots(&host)? {
+            let known: Option<i64> = c
+                .query_row("SELECT 1 FROM snapshots WHERE host=?1 AND id=?2", params![host, id], |r| r.get(0))
+                .optional()?;
+            if known.is_none() {
+                let s = repo.load_snapshot(&host, &id)?;
+                insert_snapshot_row(c, &s, 0, 0)?;
+                n += 1;
+            }
+        }
+    }
+    // Rows whose manifest is gone.
+    let rows: Vec<(String, String)> = c
+        .prepare("SELECT host, id FROM snapshots")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (h, id) in rows {
+        if !repo.list_snapshots(&h)?.contains(&id) {
+            c.execute("DELETE FROM snapshots WHERE host=?1 AND id=?2", params![h, id])?;
+        }
+    }
+    if n > 0 {
+        eprintln!("reindexed {n} snapshots from the repo");
+    }
+    Ok(())
+}
+
+fn insert_snapshot_row(c: &Connection, s: &Snapshot, job: i64, bytes_new: u64) -> Result<()> {
+    let files = s.entries.iter().filter(|e| e.kind == 'f').count() as i64;
+    let size: u64 = s.entries.iter().map(|e| e.size).sum();
+    let dbs = s.entries.iter().filter(|e| e.path.starts_with("/_db/")).count() as i64;
+    c.execute(
+        "INSERT OR REPLACE INTO snapshots(host, id, kind, started, finished, files, size, bytes_new, warnings, dbs, job)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            s.host,
+            s.id,
+            s.kind,
+            s.started,
+            s.finished,
+            files,
+            size as i64,
+            bytes_new as i64,
+            s.warnings.len() as i64,
+            dbs,
+            job
+        ],
+    )?;
+    Ok(())
+}
+
+// ---------- agent API ----------
+
+fn agent_host(app: &App, headers: &HeaderMap) -> R<String> {
+    let key = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "missing agent key"))?;
+    let h = crate::repo::hash_hex(key.as_bytes());
+    let c = app.db();
+    let name: Option<String> = c
+        .query_row("SELECT name FROM hosts WHERE agent_key_hash=?1", [h], |r| r.get(0))
+        .optional()?;
+    let name = name.ok_or_else(|| err(StatusCode::UNAUTHORIZED, "unknown agent"))?;
+    c.execute("UPDATE hosts SET last_seen=?1 WHERE name=?2", params![db::now(), name])?;
+    Ok(name)
+}
+
+async fn agent_enroll(State(app): St, axum::Json(e): axum::Json<Enroll>) -> R<axum::Json<EnrollReply>> {
+    if e.token.len() < 16 {
+        return Err(err(StatusCode::FORBIDDEN, "invalid token"));
+    }
+    let c = app.db();
+    let host: Option<String> = c
+        .query_row("SELECT name FROM hosts WHERE enroll_token=?1", [&e.token], |r| r.get(0))
+        .optional()?;
+    let host = host.ok_or_else(|| err(StatusCode::FORBIDDEN, "invalid or used token"))?;
+    let key = hex::encode(rand::random::<[u8; 32]>());
+    c.execute(
+        "UPDATE hosts SET enroll_token=NULL, agent_key_hash=?1, agent_hostname=?2, last_seen=?3 WHERE name=?4",
+        params![crate::repo::hash_hex(key.as_bytes()), e.hostname, db::now(), host],
+    )?;
+    db::audit(&c, "agent", "enroll", &format!("{host} ({})", e.hostname));
+    Ok(axum::Json(EnrollReply { host, key }))
+}
+
+#[derive(serde::Deserialize)]
+struct PollQ {
+    #[serde(default)]
+    version: String,
+}
+
+async fn agent_poll(State(app): St, headers: HeaderMap, Query(q): Query<PollQ>) -> R<Response> {
+    let host = agent_host(&app, &headers)?;
+    app.db()
+        .execute("UPDATE hosts SET agent_version=?1 WHERE name=?2", params![q.version, host])?;
+    for _ in 0..25 {
+        if let Some(cmd) = dispatch(&app, &host)? {
+            return Ok(axum::Json(cmd).into_response());
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        app.db()
+            .execute("UPDATE hosts SET last_seen=?1 WHERE name=?2", params![db::now(), host])?;
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+fn json_list(s: &str) -> Vec<String> {
+    serde_json::from_str(s).unwrap_or_default()
+}
+
+/// Hand the oldest queued job of this host to its agent, honouring the parallel limit.
+fn dispatch(app: &App, host: &str) -> R<Option<Command>> {
+    let c = app.db();
+    // An agent runs one job at a time.
+    let busy: i64 = c.query_row("SELECT count(*) FROM jobs WHERE host=?1 AND status='running'", [host], |r| r.get(0))?;
+    if busy > 0 {
+        return Ok(None);
+    }
+    let job: Option<(i64, String, String)> = c
+        .query_row(
+            "SELECT id, kind, params FROM jobs WHERE host=?1 AND status='queued' ORDER BY id LIMIT 1",
+            [host],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((id, kind, p)) = job else { return Ok(None) };
+    let p: serde_json::Value = serde_json::from_str(&p).unwrap_or_default();
+    let cmd = match kind.as_str() {
+        "backup" => {
+            if app.gc_running.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            let max: i64 = db::setting(&c, "max_parallel").parse().unwrap_or(3);
+            let running: i64 = c.query_row("SELECT count(*) FROM jobs WHERE kind='backup' AND status='running'", [], |r| {
+                r.get(0)
+            })?;
+            if running >= max {
+                return Ok(None);
+            }
+            let (includes, excludes, stop): (String, String, String) =
+                c.query_row("SELECT includes, excludes, stop_services FROM hosts WHERE name=?1", [host], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+            let mut ex = json_list(&db::setting(&c, "default_excludes"));
+            ex.extend(json_list(&excludes));
+            let snapshot_id = crate::clock::utc("%Y%m%dT%H%M%SZ");
+            Command::Backup {
+                job: id,
+                snapshot_id,
+                full: p["full"].as_bool().unwrap_or(false),
+                includes: json_list(&includes),
+                excludes: ex,
+                stop_services: json_list(&stop),
+            }
+        }
+        "restore" => Command::Restore {
+            job: id,
+            target: p["target"].as_str().unwrap_or("").into(),
+            overwrite: p["overwrite"].as_str().unwrap_or("skip").into(),
+        },
+        "dbrestore" => Command::DbRestore {
+            job: id,
+            engine: p["engine"].as_str().unwrap_or("").into(),
+            container: p["container"].as_str().unwrap_or("").into(),
+        },
+        "detect" => Command::Detect { job: id },
+        "update" => Command::Update { job: id },
+        _ => return Ok(None),
+    };
+    c.execute(
+        "UPDATE jobs SET status='running', started=?1, last_update=?1 WHERE id=?2",
+        params![db::now(), id],
+    )?;
+    Ok(Some(cmd))
+}
+
+fn running_job(app: &App, host: &str, id: i64) -> R<(String, serde_json::Value)> {
+    let c = app.db();
+    let row: Option<(String, String)> = c
+        .query_row(
+            "SELECT kind, params FROM jobs WHERE id=?1 AND host=?2 AND status='running'",
+            params![id, host],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (kind, p) = row.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such running job for this agent"))?;
+    Ok((kind, serde_json::from_str(&p).unwrap_or_default()))
+}
+
+async fn agent_parent(State(app): St, headers: HeaderMap) -> R<Vec<u8>> {
+    let host = agent_host(&app, &headers)?;
+    let last: Option<String> = app
+        .db()
+        .query_row("SELECT id FROM snapshots WHERE host=?1 ORDER BY id DESC LIMIT 1", [&host], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let Some(id) = last else { return Ok(vec![]) };
+    let app2 = app.clone();
+    Ok(tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let s = app2.snapshot(&host, &id)?;
+        Ok(zstd::encode_all(&serde_json::to_vec(&*s)?[..], 3)?)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!(e))??)
+}
+
+async fn agent_missing(State(app): St, headers: HeaderMap, axum::Json(hashes): axum::Json<Vec<String>>) -> R<axum::Json<Vec<String>>> {
+    agent_host(&app, &headers)?;
+    let repo = app.repo.clone();
+    let v = tokio::task::spawn_blocking(move || {
+        hashes
+            .into_iter()
+            .filter(|h| valid_hash(h) && !repo.has_chunk(h))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!(e))?;
+    Ok(axum::Json(v))
+}
+
+async fn agent_put_chunk(State(app): St, headers: HeaderMap, Path(hash): Path<String>, body: Bytes) -> R<StatusCode> {
+    agent_host(&app, &headers)?;
+    if app.gc_running.load(Ordering::SeqCst) {
+        return Err(err(StatusCode::SERVICE_UNAVAILABLE, "maintenance running"));
+    }
+    let min_free: u64 = db::setting(&app.db(), "min_free_gb").parse().unwrap_or(5);
+    if app.free_bytes() < min_free << 30 {
+        return Err(err(
+            StatusCode::INSUFFICIENT_STORAGE,
+            format!("backup disk has less than {min_free} GB free, refusing data"),
+        ));
+    }
+    let repo = app.repo.clone();
+    tokio::task::spawn_blocking(move || repo.put_chunk(&hash, &body))
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Split a batch upload body into (hash, zstd bytes) pairs.
+pub fn parse_batch(body: &[u8]) -> Result<Vec<(String, &[u8])>> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < body.len() {
+        anyhow::ensure!(body.len() >= i + 68, "truncated batch header");
+        let h = std::str::from_utf8(&body[i..i + 64])?.to_string();
+        anyhow::ensure!(valid_hash(&h), "invalid hash in batch");
+        let n = u32::from_be_bytes(body[i + 64..i + 68].try_into()?) as usize;
+        anyhow::ensure!(body.len() >= i + 68 + n, "truncated batch chunk");
+        out.push((h, &body[i + 68..i + 68 + n]));
+        i += 68 + n;
+    }
+    Ok(out)
+}
+
+async fn agent_put_chunks(State(app): St, headers: HeaderMap, body: Bytes) -> R<StatusCode> {
+    let host = agent_host(&app, &headers)?;
+    // Uploads are a sign of life: one huge file can take longer than the stale-job limit.
+    app.db().execute(
+        "UPDATE jobs SET last_update=?1 WHERE host=?2 AND status='running'",
+        params![db::now(), host],
+    )?;
+    if app.gc_running.load(Ordering::SeqCst) {
+        return Err(err(StatusCode::SERVICE_UNAVAILABLE, "maintenance running"));
+    }
+    let min_free: u64 = db::setting(&app.db(), "min_free_gb").parse().unwrap_or(5);
+    if app.free_bytes() < min_free << 30 {
+        return Err(err(
+            StatusCode::INSUFFICIENT_STORAGE,
+            format!("backup disk has less than {min_free} GB free, refusing data"),
+        ));
+    }
+    let repo = app.repo.clone();
+    let written = tokio::task::spawn_blocking(move || -> Result<u64> {
+        let mut n = 0;
+        for (h, z) in parse_batch(&body)? {
+            n += repo.put_chunk(&h, z)?;
+        }
+        Ok(n)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!(e))?
+    .map_err(|e| err(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    // Running total between maintenance runs (which recompute the exact size).
+    app.db().execute(
+        "INSERT INTO settings(key, value) VALUES ('repo_size', ?1) ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + ?1 AS TEXT)",
+        [written as i64],
+    )?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn agent_get_chunk(State(app): St, headers: HeaderMap, Path(hash): Path<String>) -> R<Vec<u8>> {
+    agent_host(&app, &headers)?;
+    let repo = app.repo.clone();
+    Ok(tokio::task::spawn_blocking(move || repo.get_chunk_compressed(&hash))
+        .await
+        .map_err(|e| anyhow::anyhow!(e))??)
+}
+
+async fn agent_progress(
+    State(app): St,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    axum::Json(p): axum::Json<Progress>,
+) -> R<axum::Json<ProgressReply>> {
+    let host = agent_host(&app, &headers)?;
+    running_job(&app, &host, id)?;
+    let c = app.db();
+    db::append_log(&c, id, &p.log)?;
+    c.execute(
+        "UPDATE jobs SET progress=?1, bytes_new=?2, last_update=?3 WHERE id=?4",
+        params![p.status, p.bytes_new as i64, db::now(), id],
+    )?;
+    let cancel: i64 = c.query_row("SELECT cancel FROM jobs WHERE id=?1", [id], |r| r.get(0))?;
+    Ok(axum::Json(ProgressReply { cancel: cancel != 0 }))
+}
+
+async fn agent_snapshot(State(app): St, headers: HeaderMap, Path(id): Path<i64>, body: Bytes) -> R<StatusCode> {
+    let host = agent_host(&app, &headers)?;
+    let (kind, _) = running_job(&app, &host, id)?;
+    if kind != "backup" {
+        return Err(err(StatusCode::BAD_REQUEST, "not a backup job"));
+    }
+    let host2 = host.clone();
+    let app2 = app.clone();
+    tokio::task::spawn_blocking(move || -> R<()> {
+        let mut s: Snapshot = serde_json::from_slice(&zstd::decode_all(&body[..]).map_err(anyhow::Error::from)?)
+            .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        s.host = host.clone();
+        if !valid_name(&s.id) {
+            return Err(err(StatusCode::BAD_REQUEST, "bad snapshot id"));
+        }
+        // Per-run health check: every referenced chunk must be present before we commit.
+        let mut uniq = HashSet::new();
+        for e in &s.entries {
+            for ch in &e.chunks {
+                uniq.insert(ch.as_str());
+            }
+        }
+        let missing = uniq.iter().filter(|h| !app2.repo.has_chunk(h)).count();
+        if missing > 0 {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!("{missing} referenced chunks are missing, snapshot rejected"),
+            ));
+        }
+        // Make all uploaded chunks durable before the snapshot that references them.
+        app2.repo.sync()?;
+        app2.repo.save_snapshot(&s)?;
+        let c = app2.db();
+        let bytes_new: i64 = c.query_row("SELECT bytes_new FROM jobs WHERE id=?1", [id], |r| r.get(0))?;
+        insert_snapshot_row(&c, &s, id, bytes_new as u64)?;
+        db::append_log(
+            &c,
+            id,
+            &[format!(
+                "snapshot {} committed: {} unique chunks verified present",
+                s.id,
+                uniq.len()
+            )],
+        )?;
+        c.execute(
+            "UPDATE jobs SET result=json_set(CASE WHEN result='' THEN '{}' ELSE result END, '$.snapshot', ?1) WHERE id=?2",
+            params![s.id, id],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!(e))??;
+    let a = app.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = sched::prune_host(&a, &host2) {
+            eprintln!("prune {host2}: {e:#}");
+        }
+    });
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Entries a restore job needs: everything at or below the selected paths.
+pub fn select_entries(s: &Snapshot, paths: &[String]) -> Vec<crate::repo::Entry> {
+    s.entries
+        .iter()
+        .filter(|e| {
+            paths.iter().any(|p| {
+                let p = if p.len() > 1 { p.trim_end_matches('/') } else { p.as_str() };
+                p == "/" || e.path == p || (e.path.starts_with(p) && e.path.as_bytes().get(p.len()) == Some(&b'/'))
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+async fn agent_entries(State(app): St, headers: HeaderMap, Path(id): Path<i64>) -> R<Vec<u8>> {
+    let host = agent_host(&app, &headers)?;
+    let (kind, p) = running_job(&app, &host, id)?;
+    let src_host = p["src_host"].as_str().unwrap_or("").to_string();
+    let snap = p["snapshot"].as_str().unwrap_or("").to_string();
+    let paths: Vec<String> = match kind.as_str() {
+        "restore" => serde_json::from_value(p["paths"].clone()).unwrap_or_default(),
+        "dbrestore" => vec![p["path"].as_str().unwrap_or("").to_string()],
+        _ => return Err(err(StatusCode::BAD_REQUEST, "job has no entries")),
+    };
+    let app2 = app.clone();
+    Ok(tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let s = app2.snapshot(&src_host, &snap)?;
+        let mut sel = select_entries(&s, &paths);
+        if kind == "dbrestore" {
+            sel.retain(|e| e.kind == 'f');
+        }
+        Ok(zstd::encode_all(&serde_json::to_vec(&sel)?[..], 3)?)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!(e))??)
+}
+
+async fn agent_finish(State(app): St, headers: HeaderMap, Path(id): Path<i64>, axum::Json(f): axum::Json<Finish>) -> R<StatusCode> {
+    let host = agent_host(&app, &headers)?;
+    let (kind, _) = running_job(&app, &host, id)?;
+    let (status, subject) = {
+        let c = app.db();
+        let (cancel, prev): (i64, String) =
+            c.query_row("SELECT cancel, result FROM jobs WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut result: serde_json::Value = serde_json::from_str(&prev).unwrap_or(serde_json::json!({}));
+        if let (Some(obj), Some(new)) = (result.as_object_mut(), f.result.as_object()) {
+            for (k, v) in new {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        let committed = result.get("snapshot").is_some();
+        let warnings = result["warnings"].as_array().map(|a| a.len()).unwrap_or(0);
+        let mut error = f.error.clone();
+        let status = if cancel != 0 && !f.ok {
+            "cancelled"
+        } else if !f.ok {
+            "failed"
+        } else if kind == "backup" && !committed {
+            error = "agent finished without committing a snapshot".into();
+            "failed"
+        } else if warnings > 0 {
+            "warning"
+        } else {
+            "success"
+        };
+        c.execute(
+            "UPDATE jobs SET status=?1, error=?2, result=?3, finished=?4, last_update=?4 WHERE id=?5",
+            params![status, error, result.to_string(), db::now(), id],
+        )?;
+        if kind == "detect" && f.ok {
+            c.execute("UPDATE hosts SET detect=?1 WHERE name=?2", params![f.result.to_string(), host])?;
+        }
+        if kind == "backup" && f.ok && f.result.get("dbs").is_some() {
+            let det = serde_json::json!({"dbs": f.result["dbs"], "containers": serde_json::Value::Null});
+            let old: Option<String> = c
+                .query_row("SELECT detect FROM hosts WHERE name=?1", [&host], |r| r.get(0))
+                .optional()?
+                .flatten();
+            let mut merged: serde_json::Value = old.and_then(|o| serde_json::from_str(&o).ok()).unwrap_or(det.clone());
+            merged["dbs"] = det["dbs"].clone();
+            c.execute("UPDATE hosts SET detect=?1 WHERE name=?2", params![merged.to_string(), host])?;
+        }
+        let subject = match status {
+            "failed" => Some(format!("[rbackup] {kind} FAILED on {host}")),
+            "warning" => Some(format!("[rbackup] {kind} on {host} finished with {warnings} warnings")),
+            _ => None,
+        };
+        let body = format!(
+            "Job {id} ({kind}) on {host}: {status}\n{error}\n\nWarnings:\n{}",
+            result["warnings"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str()).take(50).collect::<Vec<_>>().join("\n"))
+                .unwrap_or_default()
+        );
+        (status, subject.map(|s| (s, body)))
+    };
+    let _ = status;
+    if let Some((s, b)) = subject {
+        sched::alert(&app, &format!("job:{id}"), &s, &b).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(serde::Deserialize)]
+struct ArchQ {
+    #[serde(default)]
+    arch: String,
+}
+
+/// Agent binary for deployment/self-update. Other architectures are shipped next to the
+/// server binary as /usr/local/share/rbackup/rbackup-<arch>.
+async fn agent_binary(Query(q): Query<ArchQ>) -> R<Vec<u8>> {
+    let arch = if q.arch.is_empty() {
+        std::env::consts::ARCH
+    } else {
+        q.arch.as_str()
+    };
+    let path = match arch {
+        "x86_64" | "aarch64" => {
+            let p = PathBuf::from(format!("/usr/local/share/rbackup/rbackup-{arch}"));
+            if p.exists() {
+                p
+            } else if arch == std::env::consts::ARCH {
+                std::env::current_exe().map_err(anyhow::Error::from)?
+            } else {
+                return Err(err(StatusCode::NOT_FOUND, format!("no agent build for {arch}")));
+            }
+        }
+        _ => return Err(err(StatusCode::BAD_REQUEST, "unsupported architecture")),
+    };
+    Ok(tokio::fs::read(path).await.map_err(anyhow::Error::from)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_parse() {
+        let h = crate::repo::hash_hex(b"x");
+        let mut b = h.as_bytes().to_vec();
+        b.extend_from_slice(&3u32.to_be_bytes());
+        b.extend_from_slice(b"abc");
+        let v = parse_batch(&b).unwrap();
+        assert_eq!(v, vec![(h.clone(), &b"abc"[..])]);
+        assert!(parse_batch(&b[..b.len() - 1]).is_err());
+        assert!(parse_batch(b"zz").is_err());
+    }
+}
