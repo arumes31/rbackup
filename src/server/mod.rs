@@ -424,10 +424,11 @@ fn dispatch(app: &App, host: &str) -> R<Option<Command>> {
             if running >= max {
                 return Ok(None);
             }
-            let (includes, excludes, stop): (String, String, String) =
-                c.query_row("SELECT includes, excludes, stop_services FROM hosts WHERE name=?1", [host], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })?;
+            let (includes, excludes, stop, bwlimit, one_fs, fs_snapshot): (String, String, String, i64, bool, bool) = c.query_row(
+                "SELECT includes, excludes, stop_services, bwlimit_kbit, one_fs, fs_snapshot FROM hosts WHERE name=?1",
+                [host],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )?;
             let mut ex = json_list(&db::setting(&c, "default_excludes"));
             ex.extend(json_list(&excludes));
             let snapshot_id = crate::clock::utc("%Y%m%dT%H%M%SZ");
@@ -438,12 +439,20 @@ fn dispatch(app: &App, host: &str) -> R<Option<Command>> {
                 includes: json_list(&includes),
                 excludes: ex,
                 stop_services: json_list(&stop),
+                bwlimit_kbit: bwlimit.max(0) as u64,
+                one_fs,
+                fs_snapshot,
             }
         }
         "restore" => Command::Restore {
             job: id,
             target: p["target"].as_str().unwrap_or("").into(),
             overwrite: p["overwrite"].as_str().unwrap_or("skip").into(),
+            bwlimit_kbit: c
+                .query_row("SELECT bwlimit_kbit FROM hosts WHERE name=?1", [host], |r| r.get::<_, i64>(0))?
+                .max(0) as u64,
+            dry_run: p["dry_run"].as_bool().unwrap_or(false),
+            no_meta: p["no_meta"].as_bool().unwrap_or(false),
         },
         "dbrestore" => Command::DbRestore {
             job: id,
@@ -483,7 +492,14 @@ fn running_job(app: &App, host: &str, id: i64) -> R<(String, serde_json::Value)>
     Ok((kind, serde_json::from_str(&p).unwrap_or_default()))
 }
 
-async fn agent_parent(State(app): St, headers: HeaderMap) -> R<Vec<u8>> {
+#[derive(serde::Deserialize)]
+struct ParentQ {
+    /// snapshot id of the manifest the agent has cached
+    #[serde(default)]
+    have: String,
+}
+
+async fn agent_parent(State(app): St, headers: HeaderMap, Query(q): Query<ParentQ>) -> R<Response> {
     let host = agent_host(&app, &headers)?;
     let last: Option<String> = app
         .db()
@@ -491,14 +507,20 @@ async fn agent_parent(State(app): St, headers: HeaderMap) -> R<Vec<u8>> {
             r.get(0)
         })
         .optional()?;
-    let Some(id) = last else { return Ok(vec![]) };
+    let Some(id) = last else {
+        return Ok(Vec::<u8>::new().into_response());
+    };
+    if !q.have.is_empty() && q.have == id {
+        return Ok(StatusCode::NO_CONTENT.into_response()); // the agent's cached copy is current
+    }
     let app2 = app.clone();
     Ok(tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
         let s = app2.snapshot(&host, &id)?;
         Ok(zstd::encode_all(&serde_json::to_vec(&*s)?[..], 3)?)
     })
     .await
-    .map_err(|e| anyhow::anyhow!(e))??)
+    .map_err(|e| anyhow::anyhow!(e))??
+    .into_response())
 }
 
 async fn agent_missing(State(app): St, headers: HeaderMap, axum::Json(hashes): axum::Json<Vec<String>>) -> R<axum::Json<Vec<String>>> {
@@ -606,8 +628,8 @@ async fn agent_progress(
     let c = app.db();
     db::append_log(&c, id, &p.log)?;
     c.execute(
-        "UPDATE jobs SET progress=?1, bytes_new=?2, last_update=?3 WHERE id=?4",
-        params![p.status, p.bytes_new as i64, db::now(), id],
+        "UPDATE jobs SET progress=?1, bytes_new=?2, bytes_read=?3, last_update=?4 WHERE id=?5",
+        params![p.status, p.bytes_new as i64, p.bytes_read as i64, db::now(), id],
     )?;
     let cancel: i64 = c.query_row("SELECT cancel FROM jobs WHERE id=?1", [id], |r| r.get(0))?;
     Ok(axum::Json(ProgressReply { cancel: cancel != 0 }))

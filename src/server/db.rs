@@ -42,6 +42,13 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("hosts", "health", "TEXT"),
     // pending agent key during a rotation; both keys work until the agent uses the new one
     ("hosts", "agent_key_hash_new", "TEXT"),
+    // upload/download limit in kbit/s (0 = unlimited)
+    ("hosts", "bwlimit_kbit", "INTEGER NOT NULL DEFAULT 0"),
+    // stay on the filesystem of each include
+    ("hosts", "one_fs", "INTEGER NOT NULL DEFAULT 0"),
+    // read from btrfs/ZFS/LVM snapshots where possible
+    ("hosts", "fs_snapshot", "INTEGER NOT NULL DEFAULT 0"),
+    ("jobs", "bytes_read", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 fn add_column(c: &Connection, table: &str, col: &str, decl: &str) -> Result<()> {
