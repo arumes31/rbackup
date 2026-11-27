@@ -75,7 +75,9 @@ export function renderNav() {
 }
 
 // ---------- banners (disk forecast, key export, versions, live connection) ----------
-const dismissed = new Set(JSON.parse(sessionStorage.getItem("rb.dismissed") || "[]"));
+// Storage may be blocked by browser policy (SecurityError): banners then just stay dismissible per page.
+const dismissed = (() => { try { return new Set(JSON.parse(sessionStorage.getItem("rb.dismissed") || "[]")); } catch (_) { return new Set(); } })();
+const saveDismissed = () => { try { sessionStorage.setItem("rb.dismissed", JSON.stringify([...dismissed])); } catch (_) { /* storage blocked */ } };
 export function renderBanners() {
   const list = banners(S.DASH, { uiVersion: S.uiVersion, outdated: ((S.DASH && S.DASH.hosts) || []).filter(outdated).length, liveDown: S.liveDown })
     .filter((b) => !dismissed.has(b.id));
@@ -84,7 +86,7 @@ export function renderBanners() {
     b.action === "reload" ? el("button", { type: "button", class: "ghost", onclick: () => location.reload() }, "Reload") : null,
     b.action === "key" ? el("a", { class: "btn ghost", href: "#/settings/key" }, "Export the key") : null,
     b.id === "live" ? null : el("button", { type: "button", class: "icon", title: "Hide until the next login", "aria-label": "Dismiss",
-      onclick: () => { dismissed.add(b.id); sessionStorage.setItem("rb.dismissed", JSON.stringify([...dismissed])); renderBanners(); } }, "×"))));
+      onclick: () => { dismissed.add(b.id); saveDismissed(); renderBanners(); } }, "×"))));
 }
 
 // ---------- breadcrumbs ----------

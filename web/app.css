@@ -194,7 +194,7 @@ pre.log { background: #11161a; color: #d6dae3; padding: 10px; max-height: 40vh; 
 .preview-img { max-width: 100%; max-height: 60vh; display: block; margin: auto; }
 .preview-text { max-height: 60vh; }
 /* charts */
-.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 12px; margin-bottom: 12px; }
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: 12px; margin-bottom: 12px; }
 figure.chart { margin: 0; padding: 8px 10px; border: 1px solid var(--line); background: var(--panel); }
 figure.chart figcaption { font-weight: 600; font-size: 12px; margin-bottom: 4px; }
 figure.chart svg { width: 100%; height: 140px; display: block; }

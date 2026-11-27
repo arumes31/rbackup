@@ -18,6 +18,7 @@ const previewUrl = (host, id, path) => `/api/snapshots/${enc(host)}/${enc(id)}/p
 // Look at a file without restoring it: text (first 512 KiB) and images in a dialog, PDFs in a
 // new tab. The server never serves HTML or SVG as such.
 async function preview(host, id, path) {
+  const g = S.GEN; // no dialog over another view when the request finishes after navigation
   const url = previewUrl(host, id, path);
   if (PDF.test(path)) { window.open(url, "_blank", "noopener"); return; }
   let body;
@@ -25,6 +26,7 @@ async function preview(host, id, path) {
   else {
     const r = await fetch(url, { headers: { "x-rbackup": "1" } });
     const text = await r.text();
+    if (g !== S.GEN) return;
     if (!r.ok) { act(async () => { throw new Error(text || r.statusText); }).catch(() => {}); return; }
     body = el("pre", { class: "log preview-text" }, text);
   }
@@ -33,7 +35,9 @@ async function preview(host, id, path) {
 
 // Every version of one path across the host's restore points (newest first).
 async function versions(host, path) {
+  const g = S.GEN;
   const list = await act(() => api("GET", `/api/hosts/${enc(host)}/history?path=${enc(path)}`));
+  if (g !== S.GEN) return;
   const a = isAdmin();
   const rows = list.map((v, i) => {
     const older = list.slice(i + 1).find((x) => x.exists);
@@ -94,14 +98,16 @@ export async function pageSnap(host, id, path) {
   const ctrs = info.containers || [];
   // Selection bar: what is picked across folders, with its size.
   const basketBar = el("div", { class: "basket", "aria-live": "polite" });
+  let basketRev = 0; // an estimate for an older selection must not overwrite the current one
   const drawBasket = async () => {
+    const rev = ++basketRev;
     if (!selected.size) { basketBar.replaceChildren(el("span", { class: "muted" }, "Tick entries (in any folder) to restore only those; otherwise the current folder is restored.")); return; }
     const items = [...selected];
     basketBar.replaceChildren(icon("basket"), el("b", {}, `${items.length} selected`), el("span", { class: "muted est" }, "…"),
       el("details", {}, el("summary", {}, "show"), el("div", { class: "mono warnlist" }, items.map((p) => el("div", {}, p)))),
       a ? el("button", { type: "button", onclick: () => restoreWizard(host, id, items) }, "Restore selected…") : null,
       el("button", { type: "button", class: "ghost", onclick: () => { selected.clear(); pageSnap(host, id, path); } }, "Clear"));
-    try { const e = await estimate(host, id, items); const s = basketBar.querySelector(".est"); if (s) s.textContent = estimateText(e); } catch (_) { /* toast shown */ }
+    try { const e = await estimate(host, id, items); const s = basketBar.querySelector(".est"); if (s && rev === basketRev) s.textContent = estimateText(e); } catch (_) { /* toast shown */ }
   };
   const table = grid(ls.items, [
     ["", (e) => el("input", { type: "checkbox", "aria-label": "Select " + e.path, checked: selected.has(e.path), onclick: (ev) => ev.stopPropagation(),

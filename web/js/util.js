@@ -25,9 +25,15 @@ export function compare(a, b) {
   if (typeof a === "number" && typeof b === "number") return a - b;
   return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: "base" });
 }
+const isEmpty = (v) => v === null || v === undefined || v === "" || v === "–";
+// Empty values stay last in both directions; the direction applies to the others.
 export function sortRows(rows, value, dir) {
   const k = rows.map((r, i) => [value(r), i, r]);
-  k.sort((x, y) => compare(x[0], y[0]) * (dir === "desc" ? -1 : 1) || x[1] - y[1]);
+  k.sort((x, y) => {
+    const ex = isEmpty(x[0]), ey = isEmpty(y[0]);
+    if (ex || ey) return ex === ey ? x[1] - y[1] : ex ? 1 : -1;
+    return compare(x[0], y[0]) * (dir === "desc" ? -1 : 1) || x[1] - y[1];
+  });
   return k.map((x) => x[2]);
 }
 

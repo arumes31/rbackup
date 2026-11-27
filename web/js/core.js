@@ -182,7 +182,7 @@ export function dashboard(maxAge = 2000) {
     const gen = S.dashGen;
     const req = api("GET", "/api/dashboard")
       // a change made while the request ran makes its answer stale: show it, but do not cache it
-      .then((d) => { S.DASH = d; if (gen === S.dashGen) S.dashAt = Date.now(); return d; })
+      .then((d) => { if (gen === S.dashGen) { S.DASH = d; S.dashAt = Date.now(); } return d; })
       .finally(() => { if (S.dashReq === req) S.dashReq = null; });
     S.dashReq = req;
   }

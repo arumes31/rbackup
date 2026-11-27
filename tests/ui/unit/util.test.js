@@ -27,6 +27,10 @@ test("sorting: numbers, text with numbers, empty values last, stable", () => {
   const rows = [{ n: "b", v: 2 }, { n: "a", v: 1 }, { n: "c", v: 2 }];
   assert.deepEqual(sortRows(rows, (r) => r.v, "asc").map((r) => r.n), ["a", "b", "c"]);
   assert.deepEqual(sortRows(rows, (r) => r.v, "desc").map((r) => r.n), ["b", "c", "a"]);
+  // empty values last in both directions
+  const withEmpty = [{ n: "x", v: null }, { n: "y", v: 20 }, { n: "z", v: 5 }];
+  assert.deepEqual(sortRows(withEmpty, (r) => r.v, "asc").map((r) => r.n), ["z", "y", "x"]);
+  assert.deepEqual(sortRows(withEmpty, (r) => r.v, "desc").map((r) => r.n), ["y", "z", "x"]);
 });
 
 test("log parsing and filtering", () => {
