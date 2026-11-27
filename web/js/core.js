@@ -103,10 +103,11 @@ export function toast(msg, isErr) {
 }
 
 // act() already showed the error as a toast; keep the rejection out of the console.
-window.addEventListener("unhandledrejection", (e) => e.preventDefault());
+// Errors act() already showed as a toast stay out of the console; anything else is reported.
+window.addEventListener("unhandledrejection", (e) => { if (e.reason && e.reason.toasted) e.preventDefault(); });
 
 export async function act(fn, okMsg) {
-  try { const r = await fn(); if (okMsg) toast(okMsg); return r; } catch (e) { toast(e.message, true); throw e; }
+  try { const r = await fn(); if (okMsg) toast(okMsg); return r; } catch (e) { toast(e.message, true); if (e instanceof Error) e.toasted = true; throw e; }
 }
 
 export const fmtBytes = (n) => {
@@ -160,4 +161,4 @@ export const field = (label, input) => el("label", {}, el("span", {}, label), in
 export const card = (k, v, extra) => el("div", { class: "card" }, el("div", { class: "k" }, k), el("div", { class: "v" }, v), extra);
 export const lines = (v) => (v || []).join("\n");
 export const unlines = (s) => s.split("\n").map((x) => x.trim()).filter(Boolean);
-export async function hostNames() { return (await api("GET", "/api/hosts")).map((h) => h.name); }
+export async function hostNames() { return (await act(() => api("GET", "/api/hosts"))).map((h) => h.name); }

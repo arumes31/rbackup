@@ -195,7 +195,7 @@ async fn watch_changes(app: Arc<App>) {
         let fp = tokio::task::spawn_blocking(move || {
             a.db()
                 .query_row(
-                    "SELECT coalesce(max(last_update),0) || ':' || count(*) || ':' || (SELECT count(*) FROM snapshots) FROM jobs",
+                    "SELECT coalesce(max(last_update),0) || ':' || count(*) || ':' || total(finished) || ':' || (SELECT count(*) FROM snapshots) FROM jobs",
                     [],
                     |r| r.get::<_, String>(0),
                 )

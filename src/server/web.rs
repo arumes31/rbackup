@@ -295,8 +295,15 @@ data: {}
 
 ",
             };
-            // Fails once the browser went away.
-            if wr.write_all(msg).await.is_err() || wr.flush().await.is_err() {
+            // Ends when the browser went away, stops reading for 30 s, or the server shuts down.
+            let sent = tokio::select! {
+                r = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    wr.write_all(msg).await?;
+                    wr.flush().await
+                }) => matches!(r, Ok(Ok(()))),
+                _ = stop.wait_for(|s| *s) => false,
+            };
+            if !sent {
                 break;
             }
         }
@@ -982,7 +989,7 @@ async fn job_get(State(app): St, _u: User, Path(id): Path<i64>) -> R<Json<Value>
 async fn job_cancel(State(app): St, u: User, Path(id): Path<i64>) -> R<StatusCode> {
     u.admin()?;
     let c = app.db();
-    c.execute("UPDATE jobs SET cancel=1 WHERE id=?1", [id])?;
+    c.execute("UPDATE jobs SET cancel=1, last_update=?1 WHERE id=?2", params![db::now(), id])?;
     c.execute(
         "UPDATE jobs SET status='cancelled', finished=?1 WHERE id=?2 AND status='queued'",
         params![db::now(), id],

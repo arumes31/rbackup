@@ -25,7 +25,7 @@ export async function pageHealth() {
     { key: (m) => m.id, open: (m) => (location.hash = "#/job/" + m.id), onSelect: () => {}, empty: "No maintenance runs yet." }),
     el("h2", {}, "Test restores"),
     grid(h.test_restores, [["Host", (t) => el("span", { class: "nm" }, icon("host"), t.host)], ["Restore point", (t) => el("a", { href: `#/snap/${enc(t.host)}/${enc(t.id)}?/` }, snapId(t.id))],
-      ["Result", (t) => st(/ok/i.test(t.verify) ? "success" : "failed", t.verify)]], { empty: "None yet (weekly on Sundays, or press Verify now)." }),
+      ["Result", (t) => st(/^ok/i.test(t.verify) ? "success" : "failed", t.verify)]], { empty: "None yet (weekly on Sundays, or press Verify now)." }),
     el("h2", {}, "Alerts"),
     grid(h.alerts, [["Time", (x) => fmtTime(x.ts)], ["Alert", (x) => st("warning", x.subject)], ["Mail", (x) => el("span", { class: "muted" }, x.mailed || "–")]], { empty: "No alerts." })));
   autoRefresh(pageHealth, 15000, g);

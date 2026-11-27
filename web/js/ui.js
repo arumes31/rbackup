@@ -86,9 +86,22 @@ export function dialog(title, fields, submitLabel, onSubmit) {
       el("button", { type: "button", class: "ghost", onclick: () => d.close() }, submitLabel ? "Cancel" : "Close")));
   f.onsubmit = async (ev) => {
     ev.preventDefault();
-    try { await onSubmit(f); d.close(); } catch (e) { toast(e.message, true); }
+    await once(f, async () => { await onSubmit(f); d.close(); });
   };
   d.showModal();
+}
+
+// Run a dialog's submit action once at a time: a double click or a second Enter must not
+// send the request twice (duplicate restore jobs). Failures stay retryable.
+async function once(f, fn) {
+  if (f.dataset.busy) return;
+  f.dataset.busy = "1";
+  const btn = f.querySelector('button[type="submit"]');
+  if (btn) btn.disabled = true;
+  try { await fn(); } catch (e) { toast(e.message, true); } finally {
+    delete f.dataset.busy;
+    if (btn) btn.disabled = false;
+  }
 }
 
 // Multi-step wizard. steps: [{name, title, lead, body: Node, check?: () => void (throw to stay)}]; summary(): Node
@@ -113,7 +126,7 @@ export function wizard(title, steps, summary, finishLabel, onFinish) {
   f.onsubmit = async (ev) => {
     ev.preventDefault();
     if (i < all.length - 1) { next(); return; } // implicit submit (Enter) on a step
-    try { await onFinish(); d.close(); } catch (e) { toast(e.message, true); }
+    await once(f, async () => { await onFinish(); d.close(); });
   };
   draw();
   d.showModal();
@@ -137,7 +150,7 @@ export function showLogin() {
 }
 
 hooks.unauthorized = showLogin;
-$("#logout").onclick = async () => { await api("POST", "/api/logout"); S.ME = null; showLogin(); };
+$("#logout").onclick = async () => { await act(() => api("POST", "/api/logout")); S.ME = null; showLogin(); };
 $("#navtoggle").onclick = () => $("#app").classList.toggle("navopen");
 
 // ---------- grid helper ----------
