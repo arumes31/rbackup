@@ -19,7 +19,7 @@ async function latest(page) {
   return (await r.json())[0].id;
 }
 
-const wizardStep = (page) => page.locator("#dlg .wbody h3");
+const wizardStep = (page) => page.locator("#dlg .wbody > h3");
 
 test("home grid, ribbon and session details", async ({ page }) => {
   await login(page);
@@ -85,19 +85,20 @@ test("database restore wizard requires the typed confirmation", async ({ page })
 });
 
 test("add host wizard shows the enroll command, delete removes the job", async ({ page }) => {
+  const host = "ui-host-" + Date.now();
   await login(page);
   await page.getByRole("button", { name: "Add host" }).click();
-  await page.getByLabel("Host name").fill("ui-host");
+  await page.getByLabel("Host name").fill(host);
   await page.getByRole("button", { name: "Next >" }).click();
-  await expect(page.locator("#dlg .summary")).toContainText("ui-host");
+  await expect(page.locator("#dlg .summary")).toContainText(host);
   await page.getByRole("button", { name: "Create" }).click();
   await expect(page.locator("#dlg textarea")).toContainText("rbackup enroll");
   await page.getByRole("button", { name: "Close" }).click();
 
-  await page.getByRole("row", { name: /ui-host/ }).click();
+  await page.getByRole("row", { name: new RegExp(host) }).click();
   await page.getByRole("button", { name: "Delete" }).click();
   await page.locator("#dlg").getByRole("button", { name: "Delete" }).click();
-  await expect(page.getByRole("row", { name: /ui-host/ })).toHaveCount(0);
+  await expect(page.getByRole("row", { name: new RegExp(host) })).toHaveCount(0);
 });
 
 test("history filters and a read-only viewer", async ({ page }) => {
@@ -106,13 +107,14 @@ test("history filters and a read-only viewer", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Jobs · Restore" })).toBeVisible();
   await expect(page.getByRole("row", { name: /File restore/ }).first()).toBeVisible();
 
+  const viewer = "viewer" + Date.now(); // unique: the test may run again against the same server
   const r = await page.request.post("/api/users", {
     headers: { "x-rbackup": "1" },
-    data: { name: "viewer1", password: "viewer-pass-123", role: "viewer" },
+    data: { name: viewer, password: "viewer-pass-123", role: "viewer" },
   });
   expect(r.status()).toBeLessThan(300);
   await page.getByRole("button", { name: "Log out" }).click();
-  await login(page, { user: "viewer1", pass: "viewer-pass-123" });
+  await login(page, { user: viewer, pass: "viewer-pass-123" });
   await page.getByRole("row", { name: /testhost/ }).click();
   await expect(page.getByRole("button", { name: "Start", exact: true })).toBeDisabled();
   await expect(page.getByRole("button", { name: "Add host" })).toHaveCount(0);
