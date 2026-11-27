@@ -249,7 +249,16 @@ async fn logout(State(app): St, headers: HeaderMap) -> impl IntoResponse {
 }
 
 async fn me(u: User) -> Json<Value> {
-    Json(json!({"user": u.name, "role": u.role, "version": env!("CARGO_PKG_VERSION")}))
+    Json(json!({"user": u.name, "role": u.role, "version": env!("CARGO_PKG_VERSION"), "agent_url": agent_url()}))
+}
+
+/// URL agents use to reach the server: the UI may be opened through a reverse proxy
+/// (with SSO in front) that agents cannot pass, so the enroll command must not use it.
+fn agent_url() -> Option<String> {
+    std::env::var("RBACKUP_AGENT_URL").ok().filter(|s| !s.is_empty()).or_else(|| {
+        let l = std::env::var("RBACKUP_LISTEN").ok()?;
+        (!l.starts_with("0.0.0.0") && !l.starts_with("[::]")).then(|| format!("http://{l}"))
+    })
 }
 
 // ---------- dashboard & hosts ----------
@@ -288,7 +297,7 @@ async fn dashboard(State(app): St, _u: User) -> R<Json<Value>> {
     let c = app.db();
     let mut hosts = rows(
         &c,
-        "SELECT h.name, h.paused, h.last_seen, h.agent_version, h.schedule, h.agent_key_hash IS NOT NULL AS enrolled,
+        "SELECT h.name, h.paused, h.last_seen, h.agent_version, h.schedule, h.tz, h.agent_key_hash IS NOT NULL AS enrolled,
            (SELECT count(*) FROM snapshots s WHERE s.host=h.name) AS snapshots,
            (SELECT coalesce(sum(bytes_new),0) FROM snapshots s WHERE s.host=h.name) AS stored,
            (SELECT size FROM snapshots s WHERE s.host=h.name ORDER BY id DESC LIMIT 1) AS size
@@ -307,7 +316,7 @@ async fn dashboard(State(app): St, _u: User) -> R<Json<Value>> {
     let free = app.free_bytes();
     let total = super::total_bytes(app.repo.root());
     Ok(Json(json!({
-        "hosts": hosts, "failures": failures,
+        "hosts": hosts, "failures": failures, "default_tz": db::setting(&c, "tz"),
         "disk": {"free": free, "total": total, "repo": db::setting(&c, "repo_size").parse::<u64>().unwrap_or(0)},
         "last_verify": serde_json::from_str::<Value>(&db::setting(&c, "last_verify")).unwrap_or(Value::Null),
     })))
