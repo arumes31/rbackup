@@ -52,7 +52,13 @@ Failures show up on the dashboard and are mailed via SMTP (Settings → E-mail a
 
 ## Web UI
 
-- **Dashboard:** status per host, disk usage and recent problems.
+The UI is laid out like a backup console. Across the top is a ribbon of actions that apply to the selected item. On the left is a navigation tree with four workspaces (Home, History, Health, Settings). Most views split into a grid on top and a details pane below for the selected session, with a status bar at the bottom.
+
+- **Home → Jobs · Backup:** one backup job per host, showing status, last result, next run, restore points and sizes. The ribbon has Start, Active Full, Stop, Retry, Edit, Disable/Enable, Delete, Update agent, Detect DBs, Enroll token and Add host. The details pane shows the selected host's last or current session: a progress bar, summary, data and status, and the action log.
+- **Home → Backups · Disk:** restore points per host. **Last 24 hours:** running, successful, warning and failed sessions.
+- **History:** all sessions, filterable by type (backup, restore, maintenance, other) and by text.
+- **Restore wizards:** file restore goes through restore point → target → options → summary. Database restore goes through dump → target → typed confirmation → summary.
+- **Enroll command:** uses `RBACKUP_AGENT_URL`, or `http://$RBACKUP_LISTEN` when that is not a wildcard address. Agents can then enroll even when the UI is opened through a reverse proxy with SSO in front (`https://rbackup.example.com`, behind sso on the proxy-host Nginx Proxy Manager).
 - **Host pages:**
   - restore points, with protect, compare (diff) and delete;
   - jobs;
@@ -63,7 +69,7 @@ Failures show up on the dashboard and are mailed via SMTP (Settings → E-mail a
   - download a file, or a folder as `.tar.zst` or `.zip`;
   - restore selected paths to the original location or an alternate directory, on the same host or another one, with an overwrite policy;
   - load a DB dump into a container or native service, after a typed confirmation.
-- **Jobs:** live log and progress, cancel.
+- **Sessions:** live log and progress, stop.
 - **Health:** maintenance runs, test restores, alerts, "verify now".
 - **Settings:** defaults, SMTP with a test mail, users (admin / viewer), repository key export (re-asks for the password), audit log.
 
