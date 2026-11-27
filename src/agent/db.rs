@@ -460,8 +460,11 @@ pub fn load_cmd(engine: &str, container: &str, ctrs: &[Ctr], database: &str, tab
         let (mut a, conn) = pg_tool(&info, ctrs, false, "pg_restore", true)?;
         a.extend(conn);
         a.extend(["-d", database, "--clean", "--if-exists", "--exit-on-error"].map(s));
-        if !table.is_empty() {
-            a.extend([s("-t"), s(table)]);
+        // pg_restore -t takes a bare table name; a schema goes to -n.
+        match table.split_once('.') {
+            Some((schema, t)) => a.extend([s("-n"), s(schema), s("-t"), s(t)]),
+            None if !table.is_empty() => a.extend([s("-t"), s(table)]),
+            None => {}
         }
         return Ok(a);
     }
@@ -658,8 +661,8 @@ crond"
         assert_eq!(&l[..3], ["docker", "exec", "-i"]);
         assert!(l.contains(&"PGPASSWORD=pw".to_string()));
         assert_eq!(
-            &l[l.len() - 7..],
-            ["-d", "app", "--clean", "--if-exists", "--exit-on-error", "-t", "public.t"]
+            &l[l.len() - 9..],
+            ["-d", "app", "--clean", "--if-exists", "--exit-on-error", "-n", "public", "-t", "t"]
         );
         assert!(load_cmd("pgrestore", "pg", &[p], "app", "x;drop").is_err());
     }
