@@ -201,4 +201,10 @@ docker exec $P-server sh -c '
   rbackup dr-restore /data/repo /data/keys/repo.key testhost "$id" /testdata/sub /tmp/dr
   grep -q hello /tmp/dr/testdata/sub/hello.txt'
 echo "DR restore ok"
+
+# Browser tests of the web UI (wizards, grid, roles) against this environment.
+here=$(cd "$(dirname "$0")/.." && (pwd -W 2>/dev/null || pwd))
+MSYS_NO_PATHCONV=1 docker run --rm --network $NET --ipc=host -v "$here/tests/ui:/src:ro" -e BASE_URL=http://$P-server:8470 \
+  mcr.microsoft.com/playwright:v1.64.1-noble sh -c 'cp -r /src /ui && cd /ui && npm ci --silent --no-audit --no-fund && npx playwright test'
+echo "UI tests passed"
 echo "ALL INTEGRATION TESTS PASSED"
