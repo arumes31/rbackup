@@ -370,15 +370,15 @@ async fn agent_poll(State(app): St, headers: HeaderMap, Query(q): Query<PollQ>) 
             // An update that restarted the agent before its finish report arrived: the new
             // version polling is the proof it worked.
             c.execute(
-                "UPDATE jobs SET status='success', finished=?1, last_update=?1, result=json_object('version', ?3) WHERE host=?2 AND status='running' AND kind='update' AND ?3 != ?4",
-                params![db::now(), host, q.version, prev_version],
+                "UPDATE jobs SET status='success', finished=?1, last_update=?1, result=json_object('version', ?3) WHERE host=?2 AND status='running' AND kind='update' AND ?3 != ?4 AND coalesce(started, 0) < ?5",
+                params![db::now(), host, q.version, prev_version, began],
             )?;
             // This poll authenticated, so a rotation in flight is over (promoted or lost).
             c.execute("UPDATE hosts SET agent_key_hash_new=NULL WHERE name=?1", [&host])?;
             // A restarted agent has forgotten whatever it was doing: do not wait 30 minutes for it.
             let n = c.execute(
-                "UPDATE jobs SET status='failed', error='agent restarted while the job was running', finished=?1, last_update=?1 WHERE host=?2 AND status='running'",
-                params![db::now(), host],
+                "UPDATE jobs SET status='failed', error='agent restarted while the job was running', finished=?1, last_update=?1 WHERE host=?2 AND status='running' AND coalesce(started, 0) < ?3",
+                params![db::now(), host, began],
             )?;
             if n > 0 {
                 eprintln!("{host}: agent restarted, {n} running jobs marked failed");

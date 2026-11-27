@@ -118,9 +118,6 @@ fn tick_once(app: &Arc<App>) -> Result<Alerts> {
                 "UPDATE jobs SET status='failed', error='no progress from agent for 30 minutes', finished=?1 WHERE id=?2",
                 params![now, id],
             )?;
-            if kind == "rotate" {
-                c.execute("UPDATE hosts SET agent_key_hash_new=NULL WHERE name=?1", [&host])?;
-            }
             alerts.push((
                 format!("job:{id}"),
                 format!("[rbackup] {kind} FAILED on {host}"),

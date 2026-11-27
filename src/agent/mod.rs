@@ -422,7 +422,7 @@ fn self_update(c: &Client, rep: &mut Reporter) -> Result<serde_json::Value> {
     let res = (|| -> Result<String> {
         fs::write(&tmp, &bin)?;
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
-        let out = std::process::Command::new(&tmp).arg("version").output()?;
+        let out = run_bounded(&tmp, "version", Duration::from_secs(30))?;
         if !out.status.success() {
             bail!("new binary does not run");
         }
@@ -433,30 +433,9 @@ fn self_update(c: &Client, rep: &mut Reporter) -> Result<serde_json::Value> {
             bail!("refusing to downgrade from {} to {new_v}", env!("CARGO_PKG_VERSION"));
         }
         // The new binary must read the config and authenticate before it may replace us.
-        let mut child = std::process::Command::new(&tmp)
-            .arg("check")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let status = loop {
-            if let Some(s) = child.try_wait()? {
-                break s;
-            }
-            if Instant::now() > deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!("new binary failed its start check: no answer within 60 s");
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        };
-        if !status.success() {
-            let mut err = String::new();
-            if let Some(mut e) = child.stderr.take() {
-                let _ = e.read_to_string(&mut err);
-            }
-            bail!("new binary failed its start check: {}", err.trim());
+        let chk = run_bounded(&tmp, "check", Duration::from_secs(60)).map_err(|e| anyhow!("new binary failed its start check: {e:#}"))?;
+        if !chk.status.success() {
+            bail!("new binary failed its start check: {}", String::from_utf8_lossy(&chk.stderr).trim());
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     })();
@@ -473,6 +452,28 @@ fn self_update(c: &Client, rep: &mut Reporter) -> Result<serde_json::Value> {
     fs::write(UPDATE_STATE, "0")?;
     fs::rename(&tmp, &exe)?;
     Ok(serde_json::json!({"version": version}))
+}
+
+/// Run `bin arg` with a deadline (a hanging candidate must not block the agent forever).
+fn run_bounded(bin: &Path, arg: &str, limit: Duration) -> Result<std::process::Output> {
+    let mut child = std::process::Command::new(bin)
+        .arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + limit;
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(child.wait_with_output()?);
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("`{arg}` did not finish within {} s", limit.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 pub fn verify_binary(pub_hex: &str, bin: &[u8], sig_hex: &str) -> Result<()> {
@@ -504,10 +505,12 @@ fn update_probation(exe: &Path) {
     let old = exe.with_extension("old");
     if attempts > 3 && old.exists() {
         eprintln!("updated agent failed to start {} times, rolling back", attempts - 1);
-        let _ = fs::remove_file(UPDATE_STATE);
+        // The marker goes only once the old binary is back, so a failed rename is retried.
         if fs::rename(&old, exe).is_ok() {
+            let _ = fs::remove_file(UPDATE_STATE);
             std::process::exit(1);
         }
+        let _ = fs::write(UPDATE_STATE, format!("{attempts} {now}"));
         return;
     }
     let _ = fs::write(UPDATE_STATE, format!("{attempts} {now}"));
