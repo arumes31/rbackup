@@ -516,6 +516,14 @@ impl<'a> Reporter<'a> {
         eprintln!("job {}: {s}", self.job);
         self.buf.log.push(s);
     }
+    fn due(&self) -> bool {
+        self.last.elapsed() >= Duration::from_secs(5)
+    }
+    /// Final byte counts for the last report (sent when the job finishes).
+    fn totals(&mut self, bytes_new: u64, bytes_read: u64) {
+        self.buf.bytes_new = bytes_new;
+        self.buf.bytes_read = bytes_read;
+    }
     /// Send if due; Err when the job was cancelled.
     fn tick(&mut self, status: String, bytes_new: u64, bytes_read: u64) -> Result<()> {
         self.buf.status = status;
@@ -865,6 +873,7 @@ fn backup(
     let _ = fs::remove_file(CHECKPOINT);
     let files = snap.entries.iter().filter(|e| e.kind == 'f').count();
     let size: u64 = snap.entries.iter().map(|e| e.size).sum();
+    rep.totals(up.bytes_new(), up.bytes_read);
     rep.log(format!(
         "done: {files} files, {size} bytes, {} bytes read, {} new bytes uploaded, {} warnings",
         up.bytes_read,
@@ -1209,7 +1218,11 @@ fn walk(
                         }
                     }
                 }
-                if stats.files.is_multiple_of(500) {
+                // Time-based: few large files must report progress as well as many small ones.
+                if rep.due() {
+                    if ck.due() {
+                        ck.save(up, entries)?;
+                    }
                     rep.tick(
                         format!(
                             "{} files ({} unchanged), {} MiB read",
@@ -1220,9 +1233,6 @@ fn walk(
                         up.bytes_new(),
                         up.bytes_read,
                     )?;
-                    if ck.due() {
-                        ck.save(up, entries)?;
-                    }
                 }
             }
         }
@@ -1465,6 +1475,7 @@ fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter) -> Result<
             "{xattr_failed} extended attributes could not be set (e.g. SELinux labels on a host without SELinux)"
         ));
     }
+    rep.totals(0, done);
     rep.log(format!(
         "restore finished: {files} files ({done} bytes), {skipped} skipped, {errors} errors"
     ));
