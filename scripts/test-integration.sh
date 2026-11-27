@@ -52,7 +52,7 @@ docker exec $P-agent rbackup enroll http://$P-server:8470 "$TOKEN"
 # Restart loop like systemd (Restart=always): self-update and rollback rely on it.
 docker exec -d $P-agent sh -c 'while true; do RBACKUP_CHECKPOINT_SECS=2 rbackup agent >>/var/log/agent.log 2>&1; sleep 1; done'
 
-docker run --rm -i --network $NET -e S=http://$P-server:8470 alpine:3.22 sh -s <<'CHECK'
+docker run --rm -i --network $NET -e S=http://$P-server:8470 -e P=$P alpine:3.22 sh -s <<'CHECK'
 set -eu
 apk add -q curl jq >/dev/null
 J=/tmp/jar
@@ -87,8 +87,8 @@ api GET /api/jobs/$J1 | jq -r .log | grep -q "SQLite databases copied" || fail "
 api GET /api/jobs/$J1 | jq -e '(.result | fromjson | .stats.files > 0 and .stats.new_files > 0) and .bytes_read > 0' >/dev/null || fail "file counts / bytes read missing"
 INFO=$(api GET /api/snapshots/testhost/$SNAP)
 [ "$(echo "$INFO" | jq '.containers | length')" -ge 2 ] || fail "docker containers not recorded"
-echo "$INFO" | jq -e '.dbs | map(.path) | any(test("/postgres/app\\.dump$"))' >/dev/null || { echo "$INFO" | jq .dbs; fail "per-database dump missing"; }
-PGC=$(echo "$INFO" | jq -r '.dbs[] | select(.path | endswith("/postgres/app.dump")) | .path' | cut -d/ -f3)
+echo "$INFO" | jq -e --arg p "/_db/$P-pg/postgres/app.dump" '.dbs | map(.path) | index($p)' >/dev/null || { echo "$INFO" | jq .dbs; fail "per-database dump missing"; }
+PGC="$P-pg"
 api GET "/api/snapshots/testhost/$SNAP/ls?path=/_db/$PGC" | jq -e '.items | map(.path) | index("/_db/'"$PGC"'/postgres")' >/dev/null || fail "dump folder not listed"
 echo "$INFO" | jq -e '[.containers[] | tostring] | all(test("PASSWORD") | not)' >/dev/null || fail "container env leaked into the manifest"
 [ "$(echo "$INFO" | jq '.dbs | length')" -ge 2 ] || fail "expected >=2 db dumps"
@@ -186,14 +186,14 @@ echo "database reload ok"
 
 # One table from the per-database dump (pg_dump -Fc), the rest of the database untouched.
 docker exec $P-pg psql -U app -d app -c "DROP TABLE t; CREATE TABLE keep_me(x int);" >/dev/null
-docker run --rm -i --network $NET -e S=http://$P-server:8470 alpine:3.22 sh -s <<'CHECK'
+docker run --rm -i --network $NET -e S=http://$P-server:8470 -e P=$P alpine:3.22 sh -s <<'CHECK'
 set -eu
 apk add -q curl jq >/dev/null
 J=/tmp/jar
 api() { m=$1; u=$2; shift 2; curl -fsS -b $J -c $J -X "$m" -H 'x-rbackup: 1' -H 'Content-Type: application/json' "$S$u" "$@"; }
 api POST /api/login -d '{"user":"admin","pass":"admin-pass-123"}' >/dev/null
 LAST=$(api GET /api/hosts/testhost/snapshots | jq -r '.[0].id')
-DUMP=$(api GET /api/snapshots/testhost/$LAST | jq -r '.dbs[] | select(.path | endswith("/postgres/app.dump")) | .path')
+DUMP="/_db/$P-pg/postgres/app.dump"
 CT=$(echo "$DUMP" | cut -d/ -f3)
 D=$(api POST /api/dbrestore -d "{\"host\":\"testhost\",\"snapshot\":\"$LAST\",\"path\":\"$DUMP\",\"target_host\":\"testhost\",\"container\":\"$CT\",\"database\":\"app\",\"table\":\"public.t\",\"confirm\":\"testhost/$CT/app\"}" | jq .job)
 for i in $(seq 120); do st=$(api GET /api/jobs/$D | jq -r .status); case $st in queued|running) sleep 2;; *) break;; esac; done
