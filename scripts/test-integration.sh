@@ -348,7 +348,7 @@ capi PUT /api/hosts/testhost -d '{"schedule":"","tz":"","includes":["/testdata"]
 echo "killed agent: job failed at once, next run resumed from the checkpoint"
 
 # Filesystem snapshots: a btrfs filesystem is read from a snapshot that is removed afterwards.
-docker exec $P-agent sh -c 'truncate -s 300M /btr.img && mkfs.btrfs -q /btr.img && mkdir -p /btr && mount -o loop /btr.img /btr && mkdir -p /btr/data && head -c 300000 /dev/urandom > /btr/data/blob && echo snap > /btr/data/note.txt'
+if docker exec $P-agent sh -c 'truncate -s 300M /btr.img && mkfs.btrfs -q /btr.img && mkdir -p /btr && mount -o loop /btr.img /btr && mkdir -p /btr/data && head -c 300000 /dev/urandom > /btr/data/blob && echo snap > /btr/data/note.txt'; then
 capi PUT /api/hosts/testhost -d '{"schedule":"","tz":"","includes":["/testdata","/btr"],"excludes":[],"stop_services":[],"retention":14,"full_day":0,"paused":false,"fs_snapshot":true}' >/dev/null
 B=$(capi POST /api/hosts/testhost/run -d '{"full":false}' | docker exec -i $P-cli jq .job)
 [ "$(wait_done $B)" = success ] || { job_field $B '.error, .log' | tail -20; echo "FAIL: backup with btrfs snapshot"; exit 1; }
@@ -359,6 +359,10 @@ capi GET "/api/snapshots/testhost/$SN/ls?path=/btr/data" | docker exec -i $P-cli
 capi PUT /api/hosts/testhost -d '{"schedule":"","tz":"","includes":["/testdata"],"excludes":[],"stop_services":[],"retention":14,"full_day":0,"paused":false,"fs_snapshot":false}' >/dev/null
 docker exec $P-agent sh -c 'umount /btr && rm -f /btr.img'
 echo "btrfs filesystem backed up from a snapshot, snapshot removed"
+else
+  docker exec $P-agent rm -f /btr.img
+  echo "btrfs not available on this Docker host (no kernel support): snapshot stage skipped"
+fi
 
 # Self-heal: a damaged chunk is removed by verification and uploaded again by the next backup.
 H=$(docker exec $P-agent sh -c 'apk add -q b3sum >/dev/null && b3sum /testdata/heal.bin' | cut -d' ' -f1)
