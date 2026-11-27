@@ -6,7 +6,7 @@ provides the server (scheduler, repository, web UI) and the agent that runs on e
 ## How it works
 
 - **Server**: a Docker container on backup-server that keeps its data in `/srv/rbackup`. The web UI and API listen on the private (VPN) address only, `http://192.0.2.10:8470`.
-- **Agent**: a static binary run by systemd or OpenRC on each host, for x86_64 and aarch64. It dials out to the server and long-polls for commands from a closed set: backup, restore, DB reload, detect, update. Hosts need no open ports.
+- **Agent**: a static binary run by systemd or OpenRC on each host, for x86_64 and aarch64. It dials out to the server and long-polls for commands from a closed set: backup, restore, DB reload, detect, update, key rotation. Hosts need no open ports. It runs at the lowest CPU and idle I/O priority (set by the agent itself, so OpenRC hosts get it too).
 - **Data path**: the agent splits files into content-defined chunks (FastCDC, about 1 MiB), hashes them with BLAKE3 and uploads only chunks the server doesn't have yet, zstd-compressed. The server re-checks each hash, encrypts the chunk with XChaCha20-Poly1305 and stores it under `repo/chunks/`. Snapshot manifests are stored encrypted under `repo/snapshots/<host>/`.
 - **Backup types**:
   - Incremental (daily): files whose size, mtime, ctime and inode are unchanged reuse their previous chunk lists.
@@ -37,6 +37,16 @@ backup containers that merely ship `pg_dumpall` are ignored.
 - After a successful dump, the raw data directory of that database is excluded.
 - A dump that fails or exits non-zero is *not* stored. Instead the raw files are kept, and the run ends with a warning and an e-mail alert.
 - For anything without a consistent online method, list the container or systemd unit under **Stop during backup**. It is stopped for the file walk and always restarted afterwards.
+
+## Agent lifecycle
+
+- **Health:** with every poll the agent reports load, memory, root disk, uptime, OS, kernel, architecture and its clock. The host page shows them; a clock more than 30 s off and agents whose version differs from the server are flagged in the job grid and the status bar.
+- **Update agent:** the server signs the agent binaries it hands out (Ed25519, key in `<data>/keys/agent-sign.key`). Agents pin the public key at enrollment; agents enrolled before 0.5.0 pin it at their first update, so that one update is not verified. The signature protects the binary between server and agent; it does not protect against a compromised server.
+- Before the new binary replaces the running agent it must run `version` and `rbackup check` (reads the config and authenticates one poll). The old binary is kept as `rbackup.old` until the new one has polled; if the new binary fails to start three times before that, the old one is put back.
+- **Rotate key:** the new agent key travels with the command and is stored only as a hash. The old key keeps working until the agent uses the new one.
+- A restarted agent's running jobs are marked failed at once instead of after 30 minutes without progress.
+- Jobs an old agent would misread (unknown commands, options it would ignore) are refused with a message to update the agent first.
+- **Uninstall:** `scripts/uninstall-agent.sh <ssh-alias>` removes the service, binary, config and state. The host's restore points stay on the server.
 
 ## Health checks
 
