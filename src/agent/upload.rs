@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,11 +17,44 @@ pub const MIN_CHUNK: u32 = 256 * 1024;
 pub const AVG_CHUNK: u32 = 1024 * 1024;
 pub const MAX_CHUNK: u32 = 4 * 1024 * 1024;
 const IN_MEMORY: u64 = 16 * 1024 * 1024;
-const WORKERS: usize = 3;
-/// A batch is one existence check plus one upload request. Memory in flight stays below
-/// about (WORKERS + 2) batches.
-const BATCH_BYTES: usize = 16 << 20;
 const BATCH_CHUNKS: usize = 512;
+
+/// Byte counters and the cancel flag of a running job, shared by the walk, the upload workers
+/// and the reporter thread (which reports progress even while one huge file is being read).
+#[derive(Default)]
+pub struct Live {
+    pub read: AtomicU64,
+    pub new: AtomicU64,
+    pub cancel: AtomicBool,
+}
+
+impl Live {
+    pub fn cancelled(&self) -> Result<()> {
+        if self.cancel.load(Ordering::Relaxed) {
+            anyhow::bail!("cancelled by user");
+        }
+        Ok(())
+    }
+}
+
+/// MemAvailable in bytes (0 when unknown).
+fn mem_available() -> u64 {
+    fs::read_to_string("/proc/meminfo")
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:"))
+        .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
+        .map(|kib| kib * 1024)
+        .unwrap_or(0)
+}
+
+/// (workers, batch bytes) for the memory this host has free: memory in flight stays below
+/// about (workers + 2) batches. Small VPSes (under 1 GiB) otherwise swap during backups.
+pub fn sizing(avail: u64) -> (usize, usize) {
+    let batch = ((avail / 40) as usize).clamp(2 << 20, 16 << 20);
+    let workers = if avail != 0 && avail < 768 << 20 { 1 } else { 3 };
+    (workers, batch)
+}
 
 type Batch = Vec<(String, Vec<u8>)>;
 
@@ -75,7 +108,8 @@ pub struct Uploader {
     pending: Batch,
     pending_bytes: usize,
     pub bytes_read: u64,
-    bytes_new: Arc<AtomicU64>,
+    live: Arc<Live>,
+    batch_bytes: usize,
     tx: Option<SyncSender<Batch>>,
     done: Receiver<Result<()>>,
     sent: usize,
@@ -86,19 +120,19 @@ pub struct Uploader {
 }
 
 impl Uploader {
-    pub fn new(c: &Client, limit: Option<Arc<Limiter>>) -> Uploader {
+    pub fn new(c: &Client, limit: Option<Arc<Limiter>>, live: Arc<Live>) -> Uploader {
+        let (nworkers, batch_bytes) = sizing(mem_available());
         let (tx, rx) = sync_channel::<Batch>(1);
         let rx = Arc::new(Mutex::new(rx));
         let (dtx, done) = channel();
-        let bytes_new = Arc::new(AtomicU64::new(0));
-        let workers = (0..WORKERS)
+        let workers = (0..nworkers)
             .map(|_| {
-                let (c, rx, dtx, bn, lim) = (c.clone(), rx.clone(), dtx.clone(), bytes_new.clone(), limit.clone());
+                let (c, rx, dtx, lv, lim) = (c.clone(), rx.clone(), dtx.clone(), live.clone(), limit.clone());
                 std::thread::spawn(move || {
                     loop {
                         let next = rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
                         let Ok(batch) = next else { break };
-                        if dtx.send(upload_batch(&c, batch, &bn, lim.as_deref())).is_err() {
+                        if dtx.send(upload_batch(&c, batch, &lv.new, lim.as_deref())).is_err() {
                             break;
                         }
                     }
@@ -110,7 +144,8 @@ impl Uploader {
             pending: vec![],
             pending_bytes: 0,
             bytes_read: 0,
-            bytes_new,
+            live,
+            batch_bytes,
             tx: Some(tx),
             done,
             sent: 0,
@@ -121,20 +156,22 @@ impl Uploader {
     }
 
     pub fn bytes_new(&self) -> u64 {
-        self.bytes_new.load(Ordering::Relaxed)
+        self.live.new.load(Ordering::Relaxed)
     }
 
     pub fn add(&mut self, h: &str, data: Vec<u8>) -> Result<()> {
         if let Some(e) = &self.failed {
             return Err(anyhow!("upload failed earlier: {e}"));
         }
+        self.live.cancelled()?;
         self.bytes_read += data.len() as u64;
+        self.live.read.store(self.bytes_read, Ordering::Relaxed);
         if !self.known.insert(h.to_string()) {
             return Ok(());
         }
         self.pending_bytes += data.len();
         self.pending.push((h.to_string(), data));
-        if self.pending_bytes >= BATCH_BYTES || self.pending.len() >= BATCH_CHUNKS {
+        if self.pending_bytes >= self.batch_bytes || self.pending.len() >= BATCH_CHUNKS {
             self.send_batch()?;
         }
         Ok(())
@@ -282,12 +319,29 @@ mod tests {
     #[test]
     fn in_memory_and_streamed_chunking_agree() {
         let c = Client::new("http://127.0.0.1:9", "");
-        let mut up = Uploader::new(&c, None);
+        let mut up = Uploader::new(&c, None, Arc::default());
         let data = noise(12 << 20);
         let a = up.bytes(&data).unwrap();
         let b = up.stream(&data[..]).unwrap();
         assert_eq!(a, b);
         assert!(a.0.len() > 3, "expected several chunks");
+    }
+
+    #[test]
+    fn memory_sizing() {
+        assert_eq!(sizing(120 << 20), (1, 3 << 20)); // 838 MB VPS with little free memory
+        assert_eq!(sizing(8 << 30), (3, 16 << 20));
+        assert_eq!(sizing(0), (3, 2 << 20)); // unknown: small batches, normal workers
+    }
+
+    #[test]
+    fn cancel_stops_the_walk() {
+        let c = Client::new("http://127.0.0.1:9", "");
+        let live: Arc<Live> = Arc::default();
+        let mut up = Uploader::new(&c, None, live.clone());
+        up.add(&hash_hex(b"a"), b"a".to_vec()).unwrap();
+        live.cancel.store(true, Ordering::Relaxed);
+        assert!(up.add(&hash_hex(b"b"), b"b".to_vec()).is_err());
     }
 
     #[test]

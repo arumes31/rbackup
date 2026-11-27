@@ -53,6 +53,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("jobs", "bytes_read", "INTEGER NOT NULL DEFAULT 0"),
     // pg_dump -Fc per database next to pg_dumpall (selective restores)
     ("hosts", "per_db_dumps", "INTEGER NOT NULL DEFAULT 1"),
+    // when the agent process last started (its first poll); older long polls dispatch nothing
+    ("hosts", "agent_start", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// Chunks found damaged and removed: agents re-read the files that used them.

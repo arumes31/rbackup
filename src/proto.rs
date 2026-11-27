@@ -42,6 +42,9 @@ pub enum Command {
         /// do not restore owner, permissions and extended attributes
         #[serde(default)]
         no_meta: bool,
+        /// the backup recorded ACLs: remove ACLs a restored file inherits that it did not have
+        #[serde(default)]
+        strip_acls: bool,
     },
     /// Load a database dump (entries endpoint returns exactly one file) into a container
     /// ("" = native service on the host).

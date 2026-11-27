@@ -15,6 +15,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use upload::Uploader;
 
@@ -350,6 +351,7 @@ fn execute(c: &Client, cmd: &Command, rep: &mut Reporter) -> Result<serde_json::
             bwlimit_kbit,
             dry_run,
             no_meta,
+            strip_acls,
         } => restore(
             c,
             *job,
@@ -359,6 +361,7 @@ fn execute(c: &Client, cmd: &Command, rep: &mut Reporter) -> Result<serde_json::
                 bwlimit_kbit: *bwlimit_kbit,
                 dry_run: *dry_run,
                 no_meta: *no_meta,
+                strip_acls: *strip_acls,
             },
             rep,
         ),
@@ -423,6 +426,12 @@ fn self_update(c: &Client, rep: &mut Reporter) -> Result<serde_json::Value> {
         if !out.status.success() {
             bail!("new binary does not run");
         }
+        // An old signed binary replayed by someone in the network path must not downgrade us
+        // (deliberate downgrades: scripts/deploy-agent.sh).
+        let new_v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if crate::proto::version(&new_v) < crate::proto::version(env!("CARGO_PKG_VERSION")) {
+            bail!("refusing to downgrade from {} to {new_v}", env!("CARGO_PKG_VERSION"));
+        }
         // The new binary must read the config and authenticate before it may replace us.
         let mut child = std::process::Command::new(&tmp)
             .arg("check")
@@ -480,9 +489,18 @@ pub fn verify_binary(pub_hex: &str, bin: &[u8], sig_hex: &str) -> Result<()> {
 
 /// Starts of a freshly updated binary that never reached a successful poll. After three, the
 /// previous binary is put back and the service manager restarts it.
+/// Starts of a freshly updated binary that never reached a successful poll, counted only when
+/// they come in a quick restart loop (a crash), not hours apart (reboots, server offline).
+/// After three, the previous binary is put back and the service manager restarts it.
 fn update_probation(exe: &Path) {
     let Ok(s) = fs::read_to_string(UPDATE_STATE) else { return };
-    let attempts = s.trim().parse::<u32>().unwrap_or(0) + 1;
+    let mut it = s.split_whitespace();
+    let (n, last) = (
+        it.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0),
+        it.next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0),
+    );
+    let now = crate::clock::now();
+    let attempts = if now - last < 120 { n + 1 } else { 1 };
     let old = exe.with_extension("old");
     if attempts > 3 && old.exists() {
         eprintln!("updated agent failed to start {} times, rolling back", attempts - 1);
@@ -492,7 +510,7 @@ fn update_probation(exe: &Path) {
         }
         return;
     }
-    let _ = fs::write(UPDATE_STATE, attempts.to_string());
+    let _ = fs::write(UPDATE_STATE, format!("{attempts} {now}"));
 }
 
 fn confirm_update(exe: &Path) {
@@ -502,68 +520,107 @@ fn confirm_update(exe: &Path) {
     }
 }
 
-/// Batches log lines and progress to the server; tells the caller when the job was cancelled.
-pub struct Reporter<'a> {
-    c: &'a Client,
+/// Log lines and status waiting for the reporter thread.
+#[derive(Default)]
+struct Pending {
+    log: Vec<String>,
+    status: String,
+}
+
+/// Sends log lines and progress every 5 s from its own thread, so a job that spends minutes in
+/// one huge file still reports progress and notices a cancel (via `live.cancel`).
+pub struct Reporter {
     job: i64,
-    buf: Progress,
+    pub live: Arc<upload::Live>,
+    pending: Arc<std::sync::Mutex<Pending>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    c: Client,
     last: Instant,
 }
 
-impl<'a> Reporter<'a> {
-    fn new(c: &'a Client, job: i64) -> Self {
+fn send_progress(c: &Client, job: i64, live: &upload::Live, pending: &std::sync::Mutex<Pending>) {
+    use std::sync::atomic::Ordering;
+    let body = {
+        let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
+        Progress {
+            log: std::mem::take(&mut p.log),
+            status: p.status.clone(),
+            bytes_new: live.new.load(Ordering::Relaxed),
+            bytes_read: live.read.load(Ordering::Relaxed),
+        }
+    };
+    match c.post_json::<_, ProgressReply>(&format!("/api/agent/job/{job}/progress"), &body) {
+        Ok(r) if r.cancel => live.cancel.store(true, Ordering::Relaxed),
+        Ok(_) => {}
+        Err(e) => eprintln!("progress: {e:#}"),
+    }
+}
+
+impl Reporter {
+    fn new(c: &Client, job: i64) -> Self {
+        let live: Arc<upload::Live> = Arc::default();
+        let pending: Arc<std::sync::Mutex<Pending>> = Arc::default();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (c2, l2, p2, s2) = (c.clone(), live.clone(), pending.clone(), stop.clone());
+        let thread = std::thread::spawn(move || {
+            use std::sync::atomic::Ordering;
+            loop {
+                for _ in 0..20 {
+                    if s2.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                send_progress(&c2, job, &l2, &p2);
+            }
+        });
         Reporter {
-            c,
             job,
-            buf: Progress::default(),
+            live,
+            pending,
+            stop,
+            thread: Some(thread),
+            c: c.clone(),
             last: Instant::now(),
         }
     }
     fn log(&mut self, s: impl Into<String>) {
         let s = s.into();
         eprintln!("job {}: {s}", self.job);
-        self.buf.log.push(s);
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).log.push(s);
     }
+    /// Time to refresh the status text (formatting it for every file would be wasted work).
     fn due(&self) -> bool {
-        self.last.elapsed() >= Duration::from_secs(5)
+        self.last.elapsed() >= Duration::from_secs(2)
     }
     /// Final byte counts for the last report (sent when the job finishes).
     fn totals(&mut self, bytes_new: u64, bytes_read: u64) {
-        self.buf.bytes_new = bytes_new;
-        self.buf.bytes_read = bytes_read;
+        use std::sync::atomic::Ordering;
+        self.live.new.store(bytes_new, Ordering::Relaxed);
+        self.live.read.store(bytes_read, Ordering::Relaxed);
     }
-    /// Send if due; Err when the job was cancelled.
+    /// Update status and counters; Err when the job was cancelled.
     fn tick(&mut self, status: String, bytes_new: u64, bytes_read: u64) -> Result<()> {
-        self.buf.status = status;
-        self.buf.bytes_new = bytes_new;
-        self.buf.bytes_read = bytes_read;
-        if self.last.elapsed() < Duration::from_secs(5) {
-            return Ok(());
-        }
-        if self.flush() {
-            bail!("cancelled by user");
-        }
-        Ok(())
-    }
-    fn flush(&mut self) -> bool {
         self.last = Instant::now();
-        let p = std::mem::take(&mut self.buf.log);
-        let body = Progress {
-            log: p,
-            status: self.buf.status.clone(),
-            bytes_new: self.buf.bytes_new,
-            bytes_read: self.buf.bytes_read,
-        };
-        match self
-            .c
-            .post_json::<_, ProgressReply>(&format!("/api/agent/job/{}/progress", self.job), &body)
-        {
-            Ok(r) => r.cancel,
-            Err(e) => {
-                eprintln!("progress: {e:#}");
-                false
-            }
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).status = status;
+        self.totals(bytes_new, bytes_read);
+        self.live.cancelled()
+    }
+    /// Stop the thread and send what is left; true when the job was cancelled.
+    fn flush(&mut self) -> bool {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
         }
+        send_progress(&self.c, self.job, &self.live, &self.pending);
+        self.live.cancel.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Drop for Reporter {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -634,6 +691,7 @@ fn meta_entry(path: &str, m: &fs::Metadata, kind: char) -> Entry {
         sqlite: false,
         xattrs: vec![],
         sparse: kind == 'f' && m.blocks().saturating_mul(512) < m.len(),
+        wal: None,
     }
 }
 
@@ -840,7 +898,7 @@ struct Opts<'a> {
     one_fs: bool,
     fs_snapshot: bool,
     tag: String,
-    prev: &'a HashMap<String, Entry>,
+    prev: &'a HashMap<&'a str, &'a Entry>,
     resume: &'a HashMap<String, Entry>,
 }
 
@@ -862,15 +920,16 @@ fn backup(
     let started = crate::clock::now();
     let hostname = fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
     let parent = fetch_parent(c)?;
-    let prev: HashMap<String, Entry> = parent
+    // Borrowed, not copied: on small hosts a second copy of a large manifest means swapping.
+    let prev: HashMap<&str, &Entry> = parent
         .as_ref()
-        .map(|p| p.entries.iter().map(|e| (e.path.clone(), e.clone())).collect())
+        .map(|p| p.entries.iter().map(|e| (e.path.as_str(), e)).collect())
         .unwrap_or_default();
     let resume = load_checkpoint(c, full);
-    let mut up = Uploader::new(c, upload::Limiter::new(bwlimit_kbit));
+    let mut up = Uploader::new(c, upload::Limiter::new(bwlimit_kbit), rep.live.clone());
     // Chunks of the parent snapshot exist on the server (the server verified them at commit
     // and drops entries with chunks it lost from the parent it sends).
-    for e in prev.values().chain(resume.values()) {
+    for e in prev.values().copied().chain(resume.values()) {
         up.known.extend(e.chunks.iter().cloned());
     }
     rep.log(format!(
@@ -902,6 +961,10 @@ fn backup(
         resume: &resume,
     };
     let res = backup_inner(&mut up, &o, includes, excludes, stop, &tmpdir, rep);
+    let parent_id = parent.as_ref().map(|p| p.id.clone());
+    drop(o);
+    drop(prev);
+    drop(parent); // free the old manifest before the new one is serialised
     let _ = fs::remove_dir_all(&tmpdir);
     let (entries, warnings, dbs, containers, stats) = res?;
 
@@ -911,10 +974,11 @@ fn backup(
         kind: if full { "full" } else { "incremental" }.into(),
         started,
         finished: crate::clock::now(),
-        parent: parent.map(|p| p.id),
+        parent: parent_id,
         entries,
         warnings: warnings.clone(),
         containers,
+        xattrs: true,
     };
     let json = serde_json::to_vec(&snap)?;
     let z = zstd::encode_all(&json[..], 3)?;
@@ -1097,6 +1161,7 @@ fn dump_one(up: &mut Uploader, d: &DbInfo, ctrs: &[db::Ctr], tcp: bool, tmpdir: 
         sqlite: false,
         xattrs: vec![],
         sparse: false,
+        wal: None,
     })
 }
 
@@ -1149,6 +1214,7 @@ fn dump_each_db(
                     sqlite: false,
                     xattrs: vec![],
                     sparse: false,
+                    wal: None,
                 });
             }
             Err(e) => warnings.push(format!("pg_dump {name} in {who}: {e:#} (still in the full dump)")),
@@ -1175,6 +1241,43 @@ fn stream_cmd(up: &mut Uploader, args: &[String], tmpdir: &Path) -> Result<(Vec<
         bail!("exit {status}: {}", err.lines().rev().take(3).collect::<Vec<_>>().join(" | "));
     }
     Ok(r)
+}
+
+/// Size and mtime of the database's -wal file ("-" when there is none), recorded only when
+/// neither file changed in the last 2 s (a write in the same timestamp tick could go unseen).
+fn wal_signature(db: &Path, db_mtime: i64) -> Option<String> {
+    let wal = PathBuf::from(format!("{}-wal", db.display()));
+    let now = crate::clock::now_nanos();
+    let fresh = |t: i64| now - t < 2_000_000_000;
+    if fresh(db_mtime) {
+        return None;
+    }
+    match fs::metadata(&wal) {
+        Ok(m) => {
+            let t = nanos(m.mtime(), m.mtime_nsec());
+            (!fresh(t)).then(|| format!("{}:{t}", m.len()))
+        }
+        Err(_) => Some("-".into()),
+    }
+}
+
+/// A SQLite database whose file and -wal are unchanged since its online copy was taken.
+fn reusable_sqlite(p: &Entry, en: &Entry, path: &Path) -> bool {
+    p.sqlite
+        && p.wal.is_some()
+        && p.size == en.size
+        && p.mtime == en.mtime
+        && p.ctime == en.ctime
+        && p.ino == en.ino
+        && !p.chunks.is_empty()
+        && wal_now(path) == p.wal
+}
+
+fn wal_now(db: &Path) -> Option<String> {
+    match fs::metadata(format!("{}-wal", db.display())) {
+        Ok(m) => Some(format!("{}:{}", m.len(), nanos(m.mtime(), m.mtime_nsec()))),
+        Err(_) => Some("-".into()),
+    }
 }
 
 /// Unchanged since `p` was captured (same size, times and inode): its chunks can be reused.
@@ -1322,7 +1425,10 @@ fn walk(
                 let from_parent = if o.full {
                     None
                 } else {
-                    o.prev.get(&path).filter(|p| reusable(p, &en))
+                    o.prev
+                        .get(path.as_str())
+                        .copied()
+                        .filter(|p| reusable(p, &en) || reusable_sqlite(p, &en, e.path()))
                 };
                 let from_resume = || o.resume.get(&path).filter(|p| reusable(p, &en));
                 if let Some(p) = from_parent.or_else(from_resume) {
@@ -1333,6 +1439,12 @@ fn walk(
                     }
                     en.chunks = p.chunks.clone();
                     en.hash = p.hash.clone();
+                    if p.sqlite {
+                        // unchanged database: the earlier online copy is still current
+                        en.sqlite = true;
+                        en.wal = p.wal.clone();
+                        sqlite_dbs.insert(path.clone());
+                    }
                     entries.push(en);
                 } else {
                     match file_content(up, e.path(), &m, tmpdir) {
@@ -1342,11 +1454,12 @@ fn walk(
                             en.sqlite = sqlite;
                             if copied {
                                 sqlite_dbs.insert(path.clone());
+                                en.wal = wal_signature(e.path(), en.mtime);
                             }
                             if let Some(w) = warn {
                                 warnings.push(w);
                             }
-                            if o.prev.get(&path).is_some_and(|p| p.kind == 'f') {
+                            if o.prev.get(path.as_str()).is_some_and(|p| p.kind == 'f') {
                                 stats.changed += 1;
                             } else {
                                 stats.new_files += 1;
@@ -1402,7 +1515,10 @@ fn walk(
                 .or_else(|| e.path.strip_suffix("-journal"));
             !base.is_some_and(|b| sqlite_dbs.contains(b))
         });
-        rep.log(format!("{} SQLite databases copied with the online backup API", sqlite_dbs.len()));
+        rep.log(format!(
+            "{} SQLite databases copied with the online backup API (or unchanged since)",
+            sqlite_dbs.len()
+        ));
     }
     rep.log(format!(
         "{} files walked: {} unchanged, {} resumed, {} new, {} changed, {} deleted since parent",
@@ -1445,7 +1561,14 @@ fn fetch_entries(c: &Client, job: i64) -> Result<Vec<Entry>> {
 }
 
 /// Download a file's chunks into `out`; `done` counts restored bytes for the progress.
-fn fetch_file(c: &Client, e: &Entry, out: &mut dyn Write, limit: Option<&upload::Limiter>, done: &mut u64) -> Result<()> {
+fn fetch_file(
+    c: &Client,
+    e: &Entry,
+    out: &mut dyn Write,
+    limit: Option<&upload::Limiter>,
+    done: &mut u64,
+    live: Option<&upload::Live>,
+) -> Result<()> {
     let mut hasher = blake3::Hasher::new();
     for h in &e.chunks {
         let z = c.get(&format!("/api/agent/chunk/{h}"))?;
@@ -1459,6 +1582,10 @@ fn fetch_file(c: &Client, e: &Entry, out: &mut dyn Write, limit: Option<&upload:
         hasher.update(&data);
         out.write_all(&data)?;
         *done += data.len() as u64;
+        if let Some(l) = live {
+            l.read.store(*done, std::sync::atomic::Ordering::Relaxed);
+            l.cancelled()?;
+        }
     }
     if let Some(h) = &e.hash
         && hasher.finalize().to_hex().as_str() != h
@@ -1482,12 +1609,21 @@ pub fn target_path(target: &str, p: &str) -> Result<PathBuf> {
 
 /// Owner, mode, extended attributes and mtime (in that order: chown clears capabilities).
 /// Returns the number of extended attributes that could not be set.
-fn set_meta(path: &Path, e: &Entry, symlink: bool, keep_owner: bool) -> usize {
+fn set_meta(path: &Path, e: &Entry, symlink: bool, keep_owner: bool, strip_acls: bool) -> usize {
     let mut failed = 0;
     if keep_owner {
         let _ = std::os::unix::fs::lchown(path, Some(e.uid), Some(e.gid));
         if !symlink {
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(e.mode));
+            // A default ACL of the target directory is inherited by new files; the backup
+            // recorded the real ACLs, so drop any the original did not have.
+            if strip_acls {
+                for acl in ["system.posix_acl_access", "system.posix_acl_default"] {
+                    if !e.xattrs.iter().any(|(n, _)| n == acl) {
+                        fsx::remove_xattr(path, acl);
+                    }
+                }
+            }
         }
         failed = fsx::write_xattrs(path, &e.xattrs);
     }
@@ -1525,6 +1661,7 @@ pub struct RestoreOpts<'a> {
     pub bwlimit_kbit: u64,
     pub dry_run: bool,
     pub no_meta: bool,
+    pub strip_acls: bool,
 }
 
 fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter) -> Result<serde_json::Value> {
@@ -1542,6 +1679,7 @@ fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter) -> Result<
         return restore_plan(&entries, o, rep);
     }
     let limit = upload::Limiter::new(o.bwlimit_kbit);
+    let live = rep.live.clone();
     let started = Instant::now();
     let (mut files, mut skipped, mut errors, mut done, mut xattr_failed) = (0u64, 0u64, 0u64, 0u64, 0usize);
     let mut dirs = vec![];
@@ -1572,10 +1710,10 @@ fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter) -> Result<
                     let f = fs::File::create(&tmp)?;
                     let written = if e.sparse {
                         let mut w = fsx::SparseWriter::new(f);
-                        fetch_file(c, e, &mut w, limit.as_deref(), &mut done).and_then(|_| Ok(w.finish()?))
+                        fetch_file(c, e, &mut w, limit.as_deref(), &mut done, Some(&*live)).and_then(|_| Ok(w.finish()?))
                     } else {
                         let mut f = f;
-                        fetch_file(c, e, &mut f, limit.as_deref(), &mut done).map(|_| f)
+                        fetch_file(c, e, &mut f, limit.as_deref(), &mut done, Some(&*live)).map(|_| f)
                     };
                     match written {
                         Ok(f) => f.sync_all()?,
@@ -1585,7 +1723,7 @@ fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter) -> Result<
                         }
                     }
                 }
-                xattr_failed += set_meta(&tmp, e, e.kind == 'l', !o.no_meta);
+                xattr_failed += set_meta(&tmp, e, e.kind == 'l', !o.no_meta, o.strip_acls);
                 fs::rename(&tmp, &dst)?;
                 Ok(true)
             }
@@ -1618,7 +1756,7 @@ fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter) -> Result<
     }
     // Directory metadata last, deepest first, so file writes do not bump mtimes again.
     for (d, e) in dirs.iter().rev() {
-        xattr_failed += set_meta(d, e, false, !o.no_meta);
+        xattr_failed += set_meta(d, e, false, !o.no_meta, o.strip_acls);
     }
     if xattr_failed > 0 {
         rep.log(format!(
@@ -1712,7 +1850,7 @@ fn db_restore(
         .stderr(Stdio::piped())
         .spawn()?;
     let mut stdin = child.stdin.take().context("no stdin")?;
-    let fed = fetch_file(c, e, &mut stdin, None, &mut 0);
+    let fed = fetch_file(c, e, &mut stdin, None, &mut 0, Some(rep.live.as_ref()));
     drop(stdin);
     let out = child.wait_with_output()?;
     fed?;
@@ -1761,6 +1899,33 @@ mod tests {
         let other = hex::encode(ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]).verifying_key().as_bytes());
         assert!(verify_binary(&other, &bin, &sig).is_err());
         assert!(verify_binary(&pk, &bin, "zz").is_err());
+    }
+
+    #[test]
+    fn unchanged_sqlite_is_reused_until_its_wal_changes() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("app.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+            .unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(60);
+        for p in [db.clone(), d.path().join("app.db-wal")] {
+            fs::File::options().write(true).open(&p).unwrap().set_modified(old).unwrap();
+        }
+        let m = fs::metadata(&db).unwrap();
+        let mut prev = meta_entry("/app.db", &m, 'f');
+        prev.sqlite = true;
+        prev.chunks = vec!["x".repeat(64)];
+        prev.wal = wal_signature(&db, prev.mtime);
+        assert!(prev.wal.is_some());
+        let now = meta_entry("/app.db", &fs::metadata(&db).unwrap(), 'f');
+        assert!(reusable_sqlite(&prev, &now, &db));
+        // a write that only reaches the WAL changes the WAL signature, not the database file
+        conn.execute("INSERT INTO t VALUES (2)", []).unwrap();
+        let now = meta_entry("/app.db", &fs::metadata(&db).unwrap(), 'f');
+        assert!(!reusable_sqlite(&prev, &now, &db));
+        // a file changed within the last 2 s gets no signature (same-tick writes could hide)
+        assert!(wal_signature(&db, crate::clock::now_nanos()).is_none());
     }
 
     #[test]

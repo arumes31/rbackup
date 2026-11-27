@@ -1031,14 +1031,14 @@ async fn restore(State(app): St, u: User, Json(r): Json<RestoreReq>) -> R<Json<V
         "overwrite" | "rename" => r.overwrite.clone(),
         _ => "skip".into(),
     };
-    load(&app, r.host.clone(), r.snapshot.clone()).await?;
+    let snap = load(&app, r.host.clone(), r.snapshot.clone()).await?;
     queue(
         &app,
         &u,
         &r.target_host,
         "restore",
         json!({"src_host": r.host, "snapshot": r.snapshot, "paths": r.paths, "target": r.target_path, "overwrite": ow,
-               "dry_run": r.dry_run, "no_meta": r.no_meta}),
+               "dry_run": r.dry_run, "no_meta": r.no_meta, "strip_acls": snap.xattrs}),
     )
 }
 

@@ -351,6 +351,7 @@ struct PollQ {
 
 async fn agent_poll(State(app): St, headers: HeaderMap, Query(q): Query<PollQ>) -> R<Response> {
     let host = agent_host(&app, &headers)?;
+    let began = db::now();
     if q.probation {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
@@ -365,6 +366,7 @@ async fn agent_poll(State(app): St, headers: HeaderMap, Query(q): Query<PollQ>) 
             c.execute("UPDATE hosts SET health=?1 WHERE name=?2", params![v.to_string(), host])?;
         }
         if q.start {
+            c.execute("UPDATE hosts SET agent_start=?1 WHERE name=?2", params![began, host])?;
             // An update that restarted the agent before its finish report arrived: the new
             // version polling is the proof it worked.
             c.execute(
@@ -384,7 +386,7 @@ async fn agent_poll(State(app): St, headers: HeaderMap, Query(q): Query<PollQ>) 
         }
     }
     for _ in 0..25 {
-        if let Some(cmd) = dispatch(&app, &host)? {
+        if let Some(cmd) = dispatch(&app, &host, began)? {
             return Ok(axum::Json(cmd).into_response());
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -399,8 +401,13 @@ fn json_list(s: &str) -> Vec<String> {
 }
 
 /// Hand the oldest queued job of this host to its agent, honouring the parallel limit.
-fn dispatch(app: &App, host: &str) -> R<Option<Command>> {
+fn dispatch(app: &App, host: &str, poll_began: i64) -> R<Option<Command>> {
     let c = app.db();
+    // A long poll of an agent process that has since restarted: its socket is dead.
+    let started: i64 = c.query_row("SELECT agent_start FROM hosts WHERE name=?1", [host], |r| r.get(0))?;
+    if started > poll_began {
+        return Ok(None);
+    }
     // An agent runs one job at a time.
     let busy: i64 = c.query_row("SELECT count(*) FROM jobs WHERE host=?1 AND status='running'", [host], |r| r.get(0))?;
     if busy > 0 {
@@ -455,6 +462,16 @@ fn dispatch(app: &App, host: &str) -> R<Option<Command>> {
             let mut ex = json_list(&db::setting(&c, "default_excludes"));
             ex.extend(json_list(&excludes));
             let snapshot_id = crate::clock::utc("%Y%m%dT%H%M%SZ");
+            let agent: String = c.query_row("SELECT coalesce(agent_version,'') FROM hosts WHERE name=?1", [host], |r| r.get(0))?;
+            if crate::proto::version(&agent) < (0, 5, 0) && (bwlimit > 0 || one_fs || fs_snapshot || per_db) {
+                db::append_log(
+                    &c,
+                    id,
+                    &[format!(
+                        "WARNING: agent {agent} ignores the bandwidth limit, one-filesystem, snapshot and per-database options; update the agent"
+                    )],
+                )?;
+            }
             Command::Backup {
                 job: id,
                 snapshot_id,
@@ -477,6 +494,7 @@ fn dispatch(app: &App, host: &str) -> R<Option<Command>> {
                 .max(0) as u64,
             dry_run: p["dry_run"].as_bool().unwrap_or(false),
             no_meta: p["no_meta"].as_bool().unwrap_or(false),
+            strip_acls: p["strip_acls"].as_bool().unwrap_or(false),
         },
         "dbrestore" => Command::DbRestore {
             job: id,

@@ -74,7 +74,11 @@ pub fn containers() -> Vec<Ctr> {
     args.extend(ids);
     let Ok(js) = run(&args) else { return vec![] };
     let list: Vec<Inspect> = serde_json::from_str(&js).unwrap_or_default();
+    // Only containers whose name starts with this prefix (used where several projects share
+    // one Docker host, e.g. the integration test).
+    let only = std::env::var("RBACKUP_CONTAINER_PREFIX").unwrap_or_default();
     list.into_iter()
+        .filter(|i| i.name.trim_start_matches('/').starts_with(&only))
         .map(|i| Ctr {
             name: i.name.trim_start_matches('/').to_string(),
             image: i.config.image.to_lowercase(),

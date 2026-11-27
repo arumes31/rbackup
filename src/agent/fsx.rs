@@ -66,6 +66,14 @@ pub fn write_xattrs(p: &Path, attrs: &[(String, String)]) -> usize {
     failed
 }
 
+/// Remove one extended attribute (ignored when it is not set).
+pub fn remove_xattr(p: &Path, name: &str) {
+    if let (Ok(c), Ok(n)) = (cpath(p), CString::new(name)) {
+        // SAFETY: valid C strings.
+        unsafe { libc::lremovexattr(c.as_ptr(), n.as_ptr()) };
+    }
+}
+
 /// Writes a file, leaving holes for runs of zero blocks (files that were sparse when backed up).
 pub struct SparseWriter {
     f: fs::File,

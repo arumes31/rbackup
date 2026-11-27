@@ -79,6 +79,10 @@ pub struct Entry {
     /// Fewer blocks allocated than the size: restored with holes instead of written zeros.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sparse: bool,
+    /// SQLite only: size and mtime of the -wal file next to it at capture time. While the
+    /// database and its WAL are unchanged, the copy is reused instead of copied again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal: Option<String>,
 }
 
 /// A Docker container running at backup time and its mounts (host source, container path).
@@ -103,6 +107,9 @@ pub struct Snapshot {
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub containers: Vec<Container>,
+    /// Extended attributes were captured (0.5.0+): an entry without ACLs really had none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub xattrs: bool,
 }
 
 pub fn hash_hex(data: &[u8]) -> String {
@@ -761,6 +768,7 @@ mod tests {
             sqlite: false,
             xattrs: vec![],
             sparse: false,
+            wal: None,
         };
         for (a, b) in [(0, 0), (99_990, 100_010), (150_000, 299_999), (0, 299_999), (250_000, 250_001)] {
             let mut out = vec![];
@@ -870,6 +878,7 @@ mod tests {
             sqlite: false,
             xattrs: vec![],
             sparse: false,
+            wal: None,
         };
         r.save_snapshot(&Snapshot {
             id: "20260101T000000Z".into(),
@@ -937,6 +946,7 @@ mod tests {
             sqlite: false,
             xattrs: vec![],
             sparse: false,
+            wal: None,
         };
         let s1 = Snapshot {
             id: "20260101T000000Z".into(),

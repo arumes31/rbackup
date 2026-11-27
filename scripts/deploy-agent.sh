@@ -31,6 +31,8 @@ if command -v curl >/dev/null; then curl -fsS "$url" -o "$tmp"; else wget -qO "$
 chmod 755 "$tmp"
 "$tmp" version >/dev/null
 mv "$tmp" /usr/local/bin/rbackup
+# a manual deploy replaces any self-update in progress (no rollback to an older binary later)
+rm -f /var/lib/rbackup/update.json /usr/local/bin/rbackup.old
 if [ -n "$TOKEN" ]; then /usr/local/bin/rbackup enroll "$SERVER_URL" "$TOKEN"; fi
 if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
   printf '%s\n' "$SYSTEMD_UNIT" > /etc/systemd/system/rbackup-agent.service
