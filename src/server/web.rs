@@ -544,10 +544,11 @@ struct RunReq {
 
 /// Oldest agent that understands a job. Older agents ignore unknown fields (a dry-run restore
 /// would really restore) and cannot parse unknown commands, so such jobs are refused up front.
-fn min_agent_version(kind: &str, p: &Value) -> Option<&'static str> {
+pub(super) fn min_agent_version(kind: &str, p: &Value) -> Option<&'static str> {
     match kind {
         "rotate" => Some("0.5.0"),
-        "restore" if p["dry_run"].as_bool() == Some(true) => Some("0.5.0"),
+        // older agents ignore both: a dry run would restore, no_meta would set owners anyway
+        "restore" if p["dry_run"].as_bool() == Some(true) || p["no_meta"].as_bool() == Some(true) => Some("0.5.0"),
         _ => None,
     }
 }

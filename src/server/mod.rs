@@ -412,6 +412,17 @@ fn dispatch(app: &App, host: &str) -> R<Option<Command>> {
         .optional()?;
     let Some((id, kind, p)) = job else { return Ok(None) };
     let p: serde_json::Value = serde_json::from_str(&p).unwrap_or_default();
+    // Checked again here: the agent may be an older version than when the job was queued.
+    if let Some(min) = web::min_agent_version(&kind, &p) {
+        let have: String = c.query_row("SELECT coalesce(agent_version,'') FROM hosts WHERE name=?1", [host], |r| r.get(0))?;
+        if crate::proto::version(&have) < crate::proto::version(min) {
+            c.execute(
+                "UPDATE jobs SET status='failed', error=?1, finished=?2, last_update=?2 WHERE id=?3",
+                params![format!("agent {have} is too old for this job (needs {min})"), db::now(), id],
+            )?;
+            return Ok(None);
+        }
+    }
     let cmd = match kind.as_str() {
         "backup" => {
             if app.gc_running.load(Ordering::SeqCst) {

@@ -267,13 +267,13 @@ exec curl -fsS -b /tmp/j -c /tmp/j -X "\$m" -H "x-rbackup: 1" -H "Content-Type: 
 EOF
 chmod 755 /usr/local/bin/api && api POST /api/login -d "{\"user\":\"admin\",\"pass\":\"admin-pass-123\"}" >/dev/null'
 capi() { docker exec $P-cli api "$@"; }
-job_field() { capi GET /api/jobs/$1 | docker exec -i $P-cli jq -r "$2"; }
+job_field() { (capi GET /api/jobs/$1 2>/dev/null || echo '{}') | docker exec -i $P-cli jq -r "$2 // empty"; }
 wait_read() { # wait until job $1 has read more than $2 MiB
   for i in $(seq 300); do
-    [ "$(job_field $1 .status)" = running ] && [ "$(job_field $1 .bytes_read)" -gt $(( $2 << 20 )) ] && return 0
+    [ "$(job_field $1 .status)" = running ] && [ "$(job_field $1 .bytes_read)" -gt $(( $2 << 20 )) ] 2>/dev/null && return 0
     sleep 0.5
   done; echo "FAIL: job $1 never got going"; exit 1; }
-wait_done() { for i in $(seq 300); do s=$(job_field $1 .status); case $s in queued|running) sleep 1;; *) echo $s; return;; esac; done; echo timeout; }
+wait_done() { for i in $(seq 300); do s=$(job_field $1 .status); case $s in queued|running|"") sleep 1;; *) echo $s; return;; esac; done; echo timeout; }
 chaos_files() { docker exec $P-agent sh -c "mkdir -p /testdata/$1 && for i in \$(seq 300); do head -c 1048576 /dev/urandom > /testdata/$1/f\$i; done"; }
 # 160 Mbit/s keeps each run long enough to interfere with
 capi PUT /api/hosts/testhost -d '{"schedule":"","tz":"","includes":["/testdata"],"excludes":[],"stop_services":[],"retention":14,"full_day":0,"paused":false,"bwlimit_kbit":160000}' >/dev/null

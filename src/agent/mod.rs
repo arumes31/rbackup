@@ -682,10 +682,20 @@ const SQLITE_MAX: u64 = 4 << 30;
 const PARENT_CACHE: &str = "/var/lib/rbackup/parent.json.zst";
 const CHECKPOINT: &str = "/var/lib/rbackup/checkpoint.json.zst";
 
+/// Agent state holds file lists of the host: root-only directory and files.
 fn write_state(path: &str, data: &[u8]) -> Result<()> {
     fs::create_dir_all(STATE_DIR)?;
+    fs::set_permissions(STATE_DIR, fs::Permissions::from_mode(0o700))?;
     let tmp = format!("{path}.tmp");
-    fs::write(&tmp, data)?;
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(data)?;
+    }
     fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -710,7 +720,14 @@ fn fetch_parent(c: &Client) -> Result<Option<Snapshot>> {
 
 /// Entries of an interrupted backup whose chunks the server still has: files with unchanged
 /// metadata are not read again when the backup is retried.
-fn load_checkpoint(c: &Client) -> HashMap<String, Entry> {
+#[derive(Serialize, Deserialize, Default)]
+struct CheckpointFile {
+    /// written by a full backup (whose entries were all read, not reused)
+    full: bool,
+    entries: Vec<Entry>,
+}
+
+fn load_checkpoint(c: &Client, full: bool) -> HashMap<String, Entry> {
     let fresh = fs::metadata(CHECKPOINT)
         .and_then(|m| m.modified())
         .is_ok_and(|t| t.elapsed().unwrap_or_default() < Duration::from_secs(48 * 3600));
@@ -718,11 +735,16 @@ fn load_checkpoint(c: &Client) -> HashMap<String, Entry> {
         let _ = fs::remove_file(CHECKPOINT);
         return HashMap::new();
     }
-    let entries: Vec<Entry> = fs::read(CHECKPOINT)
+    let cp: CheckpointFile = fs::read(CHECKPOINT)
         .ok()
         .and_then(|z| zstd::decode_all(&z[..]).ok())
         .and_then(|j| serde_json::from_slice(&j).ok())
         .unwrap_or_default();
+    // A full backup reads every file: only resume one from an interrupted full backup.
+    if full && !cp.full {
+        return HashMap::new();
+    }
+    let entries = cp.entries;
     // Chunks of an unfinished run are unreferenced, so maintenance may have removed them.
     let uniq: Vec<String> = entries
         .iter()
@@ -748,10 +770,13 @@ fn load_checkpoint(c: &Client) -> HashMap<String, Entry> {
 struct Checkpoint {
     every: Duration,
     last: Instant,
+    full: bool,
+    /// a local write failed: no more checkpoints this run (the backup itself goes on)
+    off: bool,
 }
 
 impl Checkpoint {
-    fn new() -> Checkpoint {
+    fn new(full: bool) -> Checkpoint {
         let secs = std::env::var("RBACKUP_CHECKPOINT_SECS")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -759,15 +784,32 @@ impl Checkpoint {
         Checkpoint {
             every: Duration::from_secs(secs),
             last: Instant::now(),
+            full,
+            off: false,
         }
     }
     fn due(&self) -> bool {
-        self.last.elapsed() >= self.every
+        !self.off && self.last.elapsed() >= self.every
     }
-    fn save(&mut self, up: &mut Uploader, entries: &[Entry]) -> Result<()> {
+    /// Upload failures are fatal; a failing local write only disables checkpoints.
+    fn save(&mut self, up: &mut Uploader, entries: &[Entry], rep: &mut Reporter) -> Result<()> {
         up.flush()?;
-        let done: Vec<&Entry> = entries.iter().filter(|e| e.kind == 'f' && !e.path.starts_with("/_db/")).collect();
-        write_state(CHECKPOINT, &zstd::encode_all(&serde_json::to_vec(&done)?[..], 3)?)?;
+        let cp = CheckpointFile {
+            full: self.full,
+            entries: entries
+                .iter()
+                .filter(|e| e.kind == 'f' && !e.path.starts_with("/_db/"))
+                .cloned()
+                .collect(),
+        };
+        let written = serde_json::to_vec(&cp)
+            .map_err(anyhow::Error::from)
+            .and_then(|j| Ok(zstd::encode_all(&j[..], 3)?))
+            .and_then(|z| write_state(CHECKPOINT, &z));
+        if let Err(e) = written {
+            rep.log(format!("checkpoint not written ({e:#}); this run cannot be resumed"));
+            self.off = true;
+        }
         self.last = Instant::now();
         Ok(())
     }
@@ -814,7 +856,7 @@ fn backup(
         .as_ref()
         .map(|p| p.entries.iter().map(|e| (e.path.clone(), e.clone())).collect())
         .unwrap_or_default();
-    let resume = load_checkpoint(c);
+    let resume = load_checkpoint(c, full);
     let mut up = Uploader::new(c, upload::Limiter::new(bwlimit_kbit));
     // Chunks of the parent snapshot exist on the server (the server verified them at commit
     // and drops entries with chunks it lost from the parent it sends).
@@ -1071,6 +1113,12 @@ fn walk_roots(
         return vec![(PathBuf::from(inc), inc.to_string(), o.one_fs)];
     }
     let ms = fsx::mounts();
+    if snaps.is_empty() {
+        // Snapshots left behind by an agent that was killed mid-backup.
+        for l in fsx::cleanup_stale(&ms) {
+            rep.log(l);
+        }
+    }
     let inc_t = if inc.len() > 1 { inc.trim_end_matches('/') } else { inc };
     let segs = if o.one_fs {
         vec![inc_t.to_string()]
@@ -1116,17 +1164,24 @@ fn walk(
 ) -> Result<()> {
     let mut sqlite_dbs: HashSet<String> = HashSet::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut ck = Checkpoint::new();
+    let mut ck = Checkpoint::new(o.full);
     // Snapshots are removed (dropped) when the walk ends, however it ends.
     let mut snaps: Vec<fsx::FsSnapshot> = vec![];
     for inc in includes {
         let ex = &ex.for_include(inc);
-        for (root, logical_root, same_fs) in walk_roots(o, inc, ex, tmpdir, &mut snaps, rep, warnings) {
+        let roots = walk_roots(o, inc, ex, tmpdir, &mut snaps, rep, warnings);
+        // Mount points walked as their own root: a snapshot of the parent filesystem would show
+        // what is hidden under them on the parent volume.
+        let mount_roots: Vec<String> = roots.iter().map(|r| r.1.clone()).collect();
+        for (root, logical_root, same_fs) in roots {
             let it = walkdir::WalkDir::new(&root)
                 .follow_links(false)
                 .same_file_system(same_fs)
                 .into_iter()
-                .filter_entry(|e| !ex.matches(&fsx::logical(&root, &logical_root, e.path())));
+                .filter_entry(|e| {
+                    let lp = fsx::logical(&root, &logical_root, e.path());
+                    !ex.matches(&lp) && (lp == logical_root || !mount_roots.contains(&lp))
+                });
             for e in it {
                 let e = match e {
                     Ok(e) => e,
@@ -1190,10 +1245,12 @@ fn walk(
                     entries.push(en);
                 } else {
                     match file_content(up, e.path(), &m, tmpdir) {
-                        Ok((chunks, hash, size, was_sqlite, warn)) => {
-                            if was_sqlite {
+                        Ok((chunks, hash, size, sqlite, copied, warn)) => {
+                            // A database is never reused by incrementals (WAL writes keep the
+                            // mtime); its -wal/-shm are only dropped when the online copy worked.
+                            en.sqlite = sqlite;
+                            if copied {
                                 sqlite_dbs.insert(path.clone());
-                                en.sqlite = true;
                             }
                             if let Some(w) = warn {
                                 warnings.push(w);
@@ -1221,7 +1278,7 @@ fn walk(
                 // Time-based: few large files must report progress as well as many small ones.
                 if rep.due() {
                     if ck.due() {
-                        ck.save(up, entries)?;
+                        ck.save(up, entries, rep)?;
                     }
                     rep.tick(
                         format!(
@@ -1263,18 +1320,20 @@ fn walk(
     Ok(())
 }
 
-type Content = (Vec<String>, String, u64, bool, Option<String>);
+/// (chunks, hash, size, is a SQLite database, captured with the online backup API, warning)
+type Content = (Vec<String>, String, u64, bool, bool, Option<String>);
 
 fn file_content(up: &mut Uploader, p: &Path, m: &fs::Metadata, tmpdir: &Path) -> Result<Content> {
     let f = fs::File::open(p)?;
     let mut sqlite_warn = None;
-    if m.len() <= SQLITE_MAX && is_sqlite(&f, m.len()) {
+    let sqlite = m.len() <= SQLITE_MAX && is_sqlite(&f, m.len());
+    if sqlite {
         match sqlite_copy(p, tmpdir) {
             Ok(copy) => {
                 let r = up.file(&copy);
                 let _ = fs::remove_file(&copy);
                 let (c, h, s) = r?;
-                return Ok((c, h, s, true, None));
+                return Ok((c, h, s, true, true, None));
             }
             Err(e) => {
                 sqlite_warn = Some(format!(
@@ -1286,7 +1345,7 @@ fn file_content(up: &mut Uploader, p: &Path, m: &fs::Metadata, tmpdir: &Path) ->
     }
     drop(f);
     let (c, h, s) = up.file(p)?;
-    Ok((c, h, s, false, sqlite_warn))
+    Ok((c, h, s, sqlite, false, sqlite_warn))
 }
 
 fn fetch_entries(c: &Client, job: i64) -> Result<Vec<Entry>> {

@@ -41,14 +41,15 @@ impl Limiter {
         })
     }
 
-    /// Reserve `bytes` of the budget; sleeps until the reservation starts.
+    /// Reserve `bytes` of the budget and sleep until the reservation has been "paid", so even a
+    /// single transfer cannot exceed the limit on average.
     pub fn take(&self, bytes: usize) {
         let wait = {
             let mut next = self.next.lock().unwrap_or_else(|p| p.into_inner());
             let now = Instant::now();
             let start = (*next).max(now);
             *next = start + Duration::from_secs_f64(bytes as f64 / self.bytes_per_sec);
-            start.saturating_duration_since(now)
+            next.saturating_duration_since(now)
         };
         if !wait.is_zero() {
             std::thread::sleep(wait);
@@ -80,6 +81,8 @@ pub struct Uploader {
     sent: usize,
     finished: usize,
     workers: Vec<std::thread::JoinHandle<()>>,
+    /// first worker error: every later add/flush fails too, so the snapshot is never sent
+    failed: Option<String>,
 }
 
 impl Uploader {
@@ -113,6 +116,7 @@ impl Uploader {
             sent: 0,
             finished: 0,
             workers,
+            failed: None,
         }
     }
 
@@ -121,6 +125,9 @@ impl Uploader {
     }
 
     pub fn add(&mut self, h: &str, data: Vec<u8>) -> Result<()> {
+        if let Some(e) = &self.failed {
+            return Err(anyhow!("upload failed earlier: {e}"));
+        }
         self.bytes_read += data.len() as u64;
         if !self.known.insert(h.to_string()) {
             return Ok(());
@@ -145,7 +152,10 @@ impl Uploader {
                 }
             };
             self.finished += 1;
-            r?;
+            if let Err(e) = r {
+                self.failed.get_or_insert_with(|| format!("{e:#}"));
+                return Err(e);
+            }
             if block {
                 return Ok(());
             }
@@ -171,7 +181,10 @@ impl Uploader {
         while self.finished < self.sent {
             self.reap(true)?;
         }
-        Ok(())
+        match &self.failed {
+            Some(e) => Err(anyhow!("upload failed: {e}")),
+            None => Ok(()),
+        }
     }
 
     /// Chunk a stream; returns (chunk hashes, whole-content hash, size).
@@ -294,10 +307,10 @@ mod tests {
         let l = Limiter::new(800).unwrap(); // 100 kB/s
         let t = Instant::now();
         for _ in 0..3 {
-            l.take(10_000); // 0.1 s each; the first starts at once
+            l.take(10_000); // 0.1 s each, also the first
         }
         let e = t.elapsed();
-        assert!(e >= Duration::from_millis(180) && e < Duration::from_secs(2), "{e:?}");
+        assert!(e >= Duration::from_millis(280) && e < Duration::from_secs(2), "{e:?}");
         assert!(Limiter::new(0).is_none());
     }
 }

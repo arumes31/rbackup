@@ -221,7 +221,63 @@ pub fn snapshot(m: &Mount, tag: &str, tmpdir: &Path) -> Result<Option<FsSnapshot
     }
 }
 
+/// Root of the filesystem that is mounted at `point` ("/" unless it is a bind mount of a
+/// subdirectory), from /proc/self/mountinfo.
+fn mount_root(point: &str) -> Option<String> {
+    fs::read_to_string("/proc/self/mountinfo").ok()?.lines().rev().find_map(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        (f.len() > 4 && f[4].replace("\\040", " ") == point).then(|| f[3].replace("\\040", " "))
+    })
+}
+
+/// Remove snapshots an agent killed mid-backup left behind (they pin old data blocks).
+pub fn cleanup_stale(ms: &[Mount]) -> Vec<String> {
+    let mut log = vec![];
+    for m in ms.iter().filter(|m| m.fstype == "btrfs") {
+        let Ok(rd) = fs::read_dir(&m.point) else { continue };
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().starts_with(".rbackup-snap-") {
+                let p = e.path().to_string_lossy().into_owned();
+                if run(&["btrfs", "subvolume", "delete", &p]).is_ok() {
+                    log.push(format!("removed leftover snapshot {p}"));
+                }
+            }
+        }
+    }
+    if super::db::have("zfs")
+        && let Ok(out) = run(&["zfs", "list", "-H", "-t", "snapshot", "-o", "name"])
+    {
+        for name in out.lines().filter(|n| n.contains("@rbackup-")) {
+            if run(&["zfs", "destroy", name]).is_ok() {
+                log.push(format!("removed leftover snapshot {name}"));
+            }
+        }
+    }
+    if super::db::have("lvs")
+        && let Ok(out) = run(&["lvs", "--noheadings", "-o", "vg_name,lv_name"])
+    {
+        for l in out.lines() {
+            if let [vg, lv] = l.split_whitespace().collect::<Vec<_>>()[..]
+                && lv.starts_with("rbackup-")
+            {
+                let dev = format!("/dev/{vg}/{lv}");
+                if let Some(mp) = ms.iter().find(|m| m.device == dev || m.device.ends_with(&format!("{vg}-{lv}"))) {
+                    let _ = run(&["umount", &mp.point]);
+                }
+                if run(&["lvremove", "-f", &format!("{vg}/{lv}")]).is_ok() {
+                    log.push(format!("removed leftover snapshot {vg}/{lv}"));
+                }
+            }
+        }
+    }
+    log
+}
+
 fn lvm_snapshot(m: &Mount, tag: &str, tmpdir: &Path) -> Result<Option<FsSnapshot>> {
+    // A bind mount of a subdirectory: a volume snapshot would expose the whole volume.
+    if mount_root(&m.point).is_some_and(|r| r != "/") {
+        return Ok(None);
+    }
     // Not a logical volume (plain partition): no snapshot.
     let Ok(info) = run(&[
         "lvs",
@@ -262,7 +318,7 @@ fn lvm_snapshot(m: &Mount, tag: &str, tmpdir: &Path) -> Result<Option<FsSnapshot
         &format!("{vg}/{lv}"),
     ])?;
     let mut s = FsSnapshot {
-        root: tmpdir.join(format!("lvm-{lv}")),
+        root: tmpdir.join(format!("lvm-{tag}")),
         mount_point: m.point.clone(),
         kind: "lvm",
         cleanup: vec![vec!["lvremove".into(), "-f".into(), format!("{vg}/{name}")]],
