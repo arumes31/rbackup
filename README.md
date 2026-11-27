@@ -7,12 +7,19 @@ provides the server (scheduler, repository, web UI) and the agent that runs on e
 
 - **Server**: a Docker container on backup-server that keeps its data in `/srv/rbackup`. The web UI and API listen on the private (VPN) address only, `http://192.0.2.10:8470`.
 - **Agent**: a static binary run by systemd or OpenRC on each host, for x86_64 and aarch64. It dials out to the server and long-polls for commands from a closed set: backup, restore, DB reload, detect, update, key rotation. Hosts need no open ports. It runs at the lowest CPU and idle I/O priority (set by the agent itself, so OpenRC hosts get it too).
-- **Data path**: the agent splits files into content-defined chunks (FastCDC, about 1 MiB), hashes them with BLAKE3 and uploads only chunks the server doesn't have yet, zstd-compressed. The server re-checks each hash, encrypts the chunk with XChaCha20-Poly1305 and stores it under `repo/chunks/`. Snapshot manifests are stored encrypted under `repo/snapshots/<host>/`.
+- **Data path**: the agent splits files into content-defined chunks (FastCDC, about 1 MiB), hashes them with BLAKE3 and uploads only chunks the server doesn't have yet, zstd-compressed. Existence checks, compression and uploads run in three worker threads; data that does not compress (media, archives) is stored with the fastest zstd level. The server re-checks each hash, encrypts the chunk with XChaCha20-Poly1305 and stores it under `repo/chunks/`. Snapshot manifests are stored encrypted under `repo/snapshots/<host>/`.
 - **Backup types**:
-  - Incremental (daily): files whose size, mtime, ctime and inode are unchanged reuse their previous chunk lists.
+  - Incremental (daily): files whose size, mtime, ctime and inode are unchanged reuse their previous chunk lists. The agent keeps the last committed manifest in `/var/lib/rbackup`, so the server sends it only when it is no longer the newest.
   - Full (weekly, Sunday by default): every file is read and hashed again.
+  - Interrupted runs resume: every 5 minutes the agent saves the entries it has uploaded; a retried backup does not read those files again (as long as the server still has their chunks).
 
   Every restore point can be restored on its own.
+- **Captured per file**: content, owner, mode, times, symlink targets and extended attributes (POSIX ACLs, file capabilities, SELinux labels; also for unchanged files). Sparse files are restored with holes.
+- **Per host** (Job settings → Storage and network):
+  - bandwidth limit for uploads and restores;
+  - stay on one filesystem (other filesystems mounted below an include are skipped);
+  - read from filesystem snapshots: btrfs and ZFS snapshots, or LVM snapshots when the volume group has free space (10% of the volume, at least 1 GiB). Each filesystem is snapshotted just before the walk and the snapshot is removed afterwards; others are read live. Nested btrfs subvolumes are not part of a snapshot. Off by default.
+- **Docker**: each restore point records the running containers, their images and mounts (not their environment, which holds passwords). The restore point browser shows which container used a folder.
 - **Includes/excludes**: an explicit include wins over a default exclude that covers it (arm-01 includes `/mnt/usb1` although `/mnt` is excluded by default). Pseudo/network filesystems and swap files are always skipped; files deleted during the walk are not reported.
 - **Resilience**: the agent retries failed requests (server restart, network blip, 503 during maintenance) for up to 5 minutes.
 - **Retention**: the 14 newest restore points per host, configurable per host. Protected restore points are never pruned. Data no longer referenced is removed by the daily maintenance GC.
@@ -77,9 +84,9 @@ The UI is laid out like a backup console. Views update live: the server pushes a
 - **Restore point browser:**
   - folders, search and per-entry metadata;
   - download a file, or a folder as `.tar.zst` or `.zip`;
-  - restore selected paths to the original location or an alternate directory, on the same host or another one, with an overwrite policy;
+  - restore selected paths to the original location or an alternate directory, on the same host or another one, with an overwrite policy; optionally without owner/permissions/extended attributes, or as a dry run that only lists what would happen. Progress shows bytes, percentage and time left;
   - load a DB dump into a container or native service, after a typed confirmation.
-- **Sessions:** live log and progress, stop.
+- **Sessions:** live log and progress, stop. Backups show bytes read and uploaded with their rates, and how many files were unchanged, resumed, new, changed or deleted.
 - **Health:** maintenance runs, test restores, alerts, "verify now".
 - **Settings:** defaults, SMTP with a test mail, users (admin / viewer), repository key export (re-asks for the password), audit log.
 
@@ -135,6 +142,6 @@ CI runs on the self-hosted `docker-x64` runners: fmt, clippy, tests, cargo-deny,
 
 ## Not covered (by design, for now)
 
-- Extended attributes/ACLs, device nodes, sockets and FIFOs are not backed up.
+- Device nodes, sockets and FIFOs are not backed up. Extended attributes are not written by `dr-restore` and are not part of downloaded archives.
 - Hard links are stored as separate files; content is deduplicated anyway.
 - Transport is plain HTTP inside a private VPN (e.g. WireGuard), which is already encrypted and authenticated. Agents authenticate with per-host keys.
