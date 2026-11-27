@@ -225,8 +225,9 @@ fn lower_priority() {
     // SAFETY: plain syscalls on the calling process; failures only leave the default priority.
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS as _, 0, 10);
-        // ioprio_set(IOPRIO_WHO_PROCESS, self, IOPRIO_CLASS_IDLE << 13)
-        libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13);
+        // ioprio_set(IOPRIO_WHO_PROCESS, self, IOPRIO_CLASS_BE << 13 | 7): lowest best-effort.
+        // Not "idle": on a busy disk that could starve the walk while services are stopped.
+        libc::syscall(libc::SYS_ioprio_set, 1, 0, (2 << 13) | 7);
     }
 }
 
@@ -258,7 +259,7 @@ pub fn run_agent() -> Result<()> {
         match polled {
             Ok(Some(cmd)) => {
                 let job = cmd.job();
-                eprintln!("job {job}: {cmd:?}");
+                eprintln!("job {job}: {}", describe(&cmd));
                 let mut rep = Reporter::new(&c, job);
                 let res = execute(&c, &cmd, &mut rep);
                 let fin = match res {
@@ -291,6 +292,14 @@ pub fn run_agent() -> Result<()> {
                 std::thread::sleep(Duration::from_secs(15));
             }
         }
+    }
+}
+
+/// Command for the log, without secrets (the rotated key).
+fn describe(cmd: &Command) -> String {
+    match cmd {
+        Command::RotateKey { job, .. } => format!("RotateKey {{ job: {job}, key: <redacted> }}"),
+        other => format!("{other:?}"),
     }
 }
 
@@ -353,19 +362,38 @@ fn self_update(c: &Client, rep: &mut Reporter) -> Result<serde_json::Value> {
 
     let exe = std::env::current_exe()?;
     let tmp = exe.with_extension("new");
-    fs::write(&tmp, &bin)?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
     let res = (|| -> Result<String> {
+        fs::write(&tmp, &bin)?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
         let out = std::process::Command::new(&tmp).arg("version").output()?;
         if !out.status.success() {
             bail!("new binary does not run");
         }
         // The new binary must read the config and authenticate before it may replace us.
-        let chk = std::process::Command::new("timeout")
-            .args(["60", &tmp.to_string_lossy(), "check"])
-            .output()?;
-        if !chk.status.success() {
-            bail!("new binary failed its start check: {}", String::from_utf8_lossy(&chk.stderr).trim());
+        let mut child = std::process::Command::new(&tmp)
+            .arg("check")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(s) = child.try_wait()? {
+                break s;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("new binary failed its start check: no answer within 60 s");
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        if !status.success() {
+            let mut err = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                let _ = e.read_to_string(&mut err);
+            }
+            bail!("new binary failed its start check: {}", err.trim());
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     })();

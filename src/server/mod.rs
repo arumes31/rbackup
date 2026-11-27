@@ -320,7 +320,7 @@ async fn agent_enroll(State(app): St, axum::Json(e): axum::Json<Enroll>) -> R<ax
     let host = host.ok_or_else(|| err(StatusCode::FORBIDDEN, "invalid or used token"))?;
     let key = hex::encode(rand::random::<[u8; 32]>());
     c.execute(
-        "UPDATE hosts SET enroll_token=NULL, agent_key_hash=?1, agent_hostname=?2, last_seen=?3 WHERE name=?4",
+        "UPDATE hosts SET enroll_token=NULL, agent_key_hash=?1, agent_key_hash_new=NULL, agent_hostname=?2, last_seen=?3 WHERE name=?4",
         params![crate::repo::hash_hex(key.as_bytes()), e.hostname, db::now(), host],
     )?;
     db::audit(&c, "agent", "enroll", &format!("{host} ({})", e.hostname));
@@ -353,6 +353,7 @@ async fn agent_poll(State(app): St, headers: HeaderMap, Query(q): Query<PollQ>) 
     }
     {
         let c = app.db();
+        let prev_version: String = c.query_row("SELECT coalesce(agent_version, '') FROM hosts WHERE name=?1", [&host], |r| r.get(0))?;
         c.execute("UPDATE hosts SET agent_version=?1 WHERE name=?2", params![q.version, host])?;
         if let Ok(h) = serde_json::from_str::<crate::proto::Health>(&q.health) {
             let mut v = serde_json::to_value(&h).unwrap_or_default();
@@ -361,6 +362,14 @@ async fn agent_poll(State(app): St, headers: HeaderMap, Query(q): Query<PollQ>) 
             c.execute("UPDATE hosts SET health=?1 WHERE name=?2", params![v.to_string(), host])?;
         }
         if q.start {
+            // An update that restarted the agent before its finish report arrived: the new
+            // version polling is the proof it worked.
+            c.execute(
+                "UPDATE jobs SET status='success', finished=?1, last_update=?1, result=json_object('version', ?3) WHERE host=?2 AND status='running' AND kind='update' AND ?3 != ?4",
+                params![db::now(), host, q.version, prev_version],
+            )?;
+            // This poll authenticated, so a rotation in flight is over (promoted or lost).
+            c.execute("UPDATE hosts SET agent_key_hash_new=NULL WHERE name=?1", [&host])?;
             // A restarted agent has forgotten whatever it was doing: do not wait 30 minutes for it.
             let n = c.execute(
                 "UPDATE jobs SET status='failed', error='agent restarted while the job was running', finished=?1, last_update=?1 WHERE host=?2 AND status='running'",

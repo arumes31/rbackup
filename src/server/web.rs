@@ -591,7 +591,12 @@ async fn host_token(State(app): St, u: User, Path(name): Path<String>) -> R<Json
     u.admin()?;
     let tok = hex::encode(rand::random::<[u8; 24]>());
     let c = app.db();
-    if c.execute("UPDATE hosts SET enroll_token=?1 WHERE name=?2", params![tok, name])? == 0 {
+    // A new enrollment revokes a pending rotated key too.
+    if c.execute(
+        "UPDATE hosts SET enroll_token=?1, agent_key_hash_new=NULL WHERE name=?2",
+        params![tok, name],
+    )? == 0
+    {
         return Err(err(StatusCode::NOT_FOUND, "no such host"));
     }
     db::audit(&c, &u.name, "host-token", &name);
