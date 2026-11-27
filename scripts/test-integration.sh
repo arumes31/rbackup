@@ -135,14 +135,15 @@ echo "restore content identical"
 # DB reload: drop the table, load the dump, table is back.
 docker exec $P-pg psql -U app -d app -c "DROP TABLE t;" >/dev/null || true
 sleep 1
-docker run --rm -i --network $NET -e S=http://$P-server:8470 alpine:3.22 sh -s <<'CHECK'
+docker run --rm -i --network $NET -e S=http://$P-server:8470 -e P=$P alpine:3.22 sh -s <<'CHECK'
 set -eu
 apk add -q curl jq >/dev/null
 J=/tmp/jar
 api() { m=$1; u=$2; shift 2; curl -fsS -b $J -c $J -X "$m" -H 'x-rbackup: 1' -H 'Content-Type: application/json' "$S$u" "$@"; }
 api POST /api/login -d '{"user":"admin","pass":"admin-pass-123"}' >/dev/null
 LAST=$(api GET /api/hosts/testhost/snapshots | jq -r '.[0].id')
-DUMP=$(api GET /api/snapshots/testhost/$LAST | jq -r '.dbs[] | select(.path | endswith("postgres.sql")) | .path')
+# only our own container: other Postgres containers on the Docker host are backed up too
+DUMP="/_db/$P-pg/postgres.sql"
 CT=$(echo "$DUMP" | cut -d/ -f3)
 echo "dump=$DUMP ct=$CT"; curl -sS -b $J -X POST -H "x-rbackup: 1" -H "Content-Type: application/json" "$S/api/dbrestore" -d "{\"host\":\"testhost\",\"snapshot\":\"$LAST\",\"path\":\"$DUMP\",\"target_host\":\"testhost\",\"container\":\"$CT\",\"confirm\":\"testhost/$CT\"}" | tee /tmp/r; echo; D=$(jq .job /tmp/r)
 for i in $(seq 120); do st=$(api GET /api/jobs/$D | jq -r .status); case $st in queued|running) sleep 2;; *) break;; esac; done
