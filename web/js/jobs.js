@@ -1,4 +1,4 @@
-import { SEL, render, el, icon, statusIcon, kind, st, api, toast, act, fmtBytes, fmtTime, ago, now, dur, isAdmin, snapId, enc, active, jst, nextRun, autoRefresh, field, card, lines, unlines, stopRefresh, S } from "./core.js";
+import { SEL, render, el, icon, statusIcon, kind, st, api, toast, act, fmtBytes, fmtTime, ago, now, dur, isAdmin, snapId, enc, active, jst, nextRun, outdated, healthText, skewed, autoRefresh, field, card, lines, unlines, stopRefresh, S } from "./core.js";
 import { ribbon, renderNav, dialog, grid, stopJob, hostRibbon } from "./ui.js";
 import { session } from "./session.js";
 
@@ -30,7 +30,9 @@ export async function pageHome() {
     ["Restore points", (h) => h.snapshots, "num"],
     ["Latest size", (h) => fmtBytes(h.size), "num"],
     ["Stored (new data)", (h) => fmtBytes(h.stored), "num"],
-    ["Agent", (h) => el("span", { class: "muted" }, h.agent_version || "–")],
+    ["Agent", (h) => outdated(h) ? el("span", { title: `Server is ${S.ME.version}: use Update agent` }, st("warning", h.agent_version))
+      : skewed(h.health) ? el("span", { title: `Agent clock is ${h.health.skew} s off` }, st("warning", h.agent_version))
+      : el("span", { class: "muted" }, h.agent_version || "–")],
   ], { key: (h) => h.name, selected: SEL.host, onSelect: pick, open: (h) => (location.hash = "#/host/" + enc(h.name)), empty: "No backup jobs yet. Press Add host." });
   const sel = hosts.find((h) => h.name === SEL.host) || null;
   ribbon(hostRibbon(sel));
@@ -150,7 +152,11 @@ export async function pageHost(name, tab) {
   const tabs = el("div", { class: "tabs" }, ...[["snapshots", "Restore points"], ["jobs", "Sessions"], ["config", "Job settings"], ["dbs", "Databases & services"]].map(([k, t]) =>
     el("a", { href: `#/host/${enc(name)}/${k}`, class: k === tab ? "on" : "" }, t)));
   const info = el("div", { class: "cards" },
-    card("Agent", h.enrolled ? (s.online ? "Online" : "Offline") : "Not enrolled", el("div", { class: "muted" }, `${h.agent_hostname || ""} ${h.agent_version || ""} · seen ${ago(h.last_seen)}`)),
+    card("Agent", h.enrolled ? (s.online ? "Online" : "Offline") : "Not enrolled", el("div", { class: "muted" }, `${h.agent_hostname || ""} ${h.agent_version || ""} · seen ${ago(h.last_seen)}`),
+      outdated(h) ? el("div", {}, st("warning", `outdated (server ${S.ME.version})`)) : null),
+    h.health ? card("Host", h.health.os || "Linux", el("div", { class: "muted" }, `${h.health.kernel} · ${h.health.arch}`),
+      el("div", { class: "muted" }, healthText(h.health)),
+      skewed(h.health) ? el("div", {}, st("warning", `clock ${h.health.skew > 0 ? "ahead" : "behind"} by ${Math.abs(h.health.skew)} s`)) : null) : null,
     card("Last success", ago(s.last_ok), s.last_job ? el("div", {}, st(s.last_job.status)) : null),
     card("Schedule", h.paused ? "Disabled" : (h.schedule ? `Daily ${h.schedule}` : "Manual only"), el("div", { class: "muted" }, `${h.tz || h.default_tz} · full: ${DAYS[h.full_day]}`)),
     card("Retention", `${h.retention} restore points`),

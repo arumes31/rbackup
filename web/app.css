@@ -63,6 +63,7 @@ button.tb:hover { border-color: #4a555c; background: #333c42; }
 #main > .page { padding: 12px 16px; }
 #status { display: flex; gap: 18px; align-items: center; height: 24px; padding: 0 10px; font-size: 12px; color: var(--muted); background: var(--ribbon); border-top: 1px solid var(--line); flex: none; white-space: nowrap; overflow: hidden; }
 #status .ok { color: var(--accent-ink); }
+#status .warn { color: var(--yellow); font-weight: 600; }
 
 /* ---------- split view: grid + details ---------- */
 .split { display: flex; flex-direction: column; flex: 1; min-height: 0; }

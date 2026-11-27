@@ -1,4 +1,4 @@
-import { $, SEL, el, icon, api, toast, act, fmtBytes, now, isAdmin, enc, active, field, hooks, stopRefresh, S } from "./core.js";
+import { $, SEL, el, icon, api, toast, act, fmtBytes, now, isAdmin, enc, active, field, hooks, stopRefresh, outdated, S } from "./core.js";
 import { route, boot } from "./main.js";
 
 // ---------- ribbon ----------
@@ -62,6 +62,8 @@ export function renderStatus() {
     const bad = d.hosts.filter((h) => h.status.state === "red").length;
     kids.push(el("span", {}, `Repository: ${fmtBytes(d.disk.repo)}`), el("span", {}, `Disk free: ${fmtBytes(d.disk.free)} of ${fmtBytes(d.disk.total)}`),
       el("span", {}, `Hosts: ${d.hosts.length}${bad ? ` · ${bad} failing` : ""}`));
+    const old = d.hosts.filter(outdated).length;
+    if (old) kids.push(el("span", { class: "warn" }, `${old} agents outdated`));
   }
   $("#status").replaceChildren(...kids);
 }
@@ -214,9 +216,18 @@ export function hostRibbon(h) {
       { icon: "download", label: "Update agent", off: !a || !n, on: () => act(() => api("POST", `/api/hosts/${enc(n)}/update-agent`), "Agent update queued").then(route) },
       { icon: "db", label: "Detect DBs", off: !a || !n, on: () => act(() => api("POST", `/api/hosts/${enc(n)}/detect`), "Detection queued").then(route) },
       { icon: "key", label: "Enroll token", off: !a || !n, on: async () => { const r = await act(() => api("POST", `/api/hosts/${enc(n)}/token`)); showEnroll(n, r.token); } },
+      { icon: "lock", label: "Rotate key", off: !a || !n || !(h && h.enrolled), on: () => rotateKey(n) },
     ]],
     a ? ["New", [{ icon: "add", label: "Add host", on: addHost }]] : null,
   ];
+}
+
+function rotateKey(name) {
+  dialog("Rotate agent key", [el("p", {}, `The agent on ${name} receives a new key with its next poll. The old key stops working as soon as the agent uses the new one.`)],
+    "Rotate", async () => {
+      const r = await api("POST", `/api/hosts/${enc(name)}/rotate-key`);
+      location.hash = "#/job/" + r.job;
+    });
 }
 
 export function addHost() {

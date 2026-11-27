@@ -136,6 +136,17 @@ export const active = (j) => ["queued", "running"].includes(j.status);
 export const jst = (j) => (j.status === "queued" ? "queued" : active(j) ? "running" : j.status); // icon key for a session
 
 // Next scheduled start in the host's time zone. Approximate: the server adds a 0-15 min offset per host.
+// Agent version differs from the server (agents update with "Update agent").
+export const outdated = (h) => !!(h.agent_version && S.ME && h.agent_version !== S.ME.version);
+const pct = (a, b) => (b ? Math.round((100 * a) / b) + "%" : "–");
+// One-line summary of the health an agent reports with every poll.
+export function healthText(x) {
+  if (!x) return "–";
+  const days = Math.floor(x.uptime / 86400);
+  return `load ${x.load.map((v) => v.toFixed(2)).join(" ")} · memory ${pct(x.mem_total - x.mem_avail, x.mem_total)} used · disk / ${fmtBytes(x.disk_free)} free of ${fmtBytes(x.disk_total)} · up ${days ? days + " d" : secs(x.uptime)}`;
+}
+// Agent clock differs from the server by more than 30 s (breaks schedules and log times).
+export const skewed = (x) => !!(x && Math.abs(x.skew) > 30);
 export function nextRun(h) {
   if (h.paused) return "Disabled";
   if (!h.schedule) return "Not scheduled";

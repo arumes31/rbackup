@@ -34,6 +34,11 @@ pub enum Command {
     Update {
         job: i64,
     },
+    /// Replace the agent key. The server accepts the old key until the agent uses the new one.
+    RotateKey {
+        job: i64,
+        key: String,
+    },
 }
 
 impl Command {
@@ -43,7 +48,8 @@ impl Command {
             | Command::Restore { job, .. }
             | Command::DbRestore { job, .. }
             | Command::Detect { job }
-            | Command::Update { job } => *job,
+            | Command::Update { job }
+            | Command::RotateKey { job, .. } => *job,
         }
     }
 }
@@ -58,6 +64,32 @@ pub struct Enroll {
 pub struct EnrollReply {
     pub host: String,
     pub key: String,
+    /// Public key (hex) the server signs agent binaries with; pinned by the agent.
+    #[serde(default)]
+    pub sign_key: String,
+}
+
+/// Agent host facts sent with every poll (shown in the UI).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Health {
+    /// agent clock (unix seconds), compared with the server clock
+    pub t: i64,
+    pub load: [f64; 3],
+    pub uptime: u64,
+    pub disk_free: u64,
+    pub disk_total: u64,
+    pub mem_total: u64,
+    pub mem_avail: u64,
+    pub os: String,
+    pub kernel: String,
+    pub arch: String,
+}
+
+/// Parse "a.b.c" (anything after a "-" or "+" ignored) for version comparisons.
+pub fn version(v: &str) -> (u32, u32, u32) {
+    let core = v.split(['-', '+']).next().unwrap_or("");
+    let mut p = core.split('.').map(|x| x.trim().parse::<u32>().unwrap_or(0));
+    (p.next().unwrap_or(0), p.next().unwrap_or(0), p.next().unwrap_or(0))
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -96,4 +128,17 @@ pub struct DbInfo {
     /// host path of the raw data directory excluded after a successful dump
     #[serde(default)]
     pub data_dir: String,
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn versions() {
+        use super::version;
+        assert_eq!(version("0.5.0"), (0, 5, 0));
+        assert!(version("0.4.0") < version("0.5.0"));
+        assert!(version("0.10.1") > version("0.9.9"));
+        assert_eq!(version(""), (0, 0, 0));
+        assert_eq!(version("1.2.3-dev"), (1, 2, 3));
+    }
 }

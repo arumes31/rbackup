@@ -36,10 +36,32 @@ pub const DEFAULT_EXCLUDES: &str = r#"["/proc","/sys","/dev","/run","/tmp","/var
 "/var/cache","/var/log/journal","/var/lib/docker/overlay2","/var/lib/docker/image","/var/lib/docker/containers",
 "/var/lib/docker/buildkit","/var/lib/docker/tmp","/var/lib/containerd","/snap","/var/lib/snapd","/swap.img","/swapfile"]"#;
 
+/// (table, column, declaration) added by later versions.
+const COLUMNS: &[(&str, &str, &str)] = &[
+    // agent-reported health: load, uptime, disk, memory, OS, kernel, clock skew (JSON)
+    ("hosts", "health", "TEXT"),
+    // pending agent key during a rotation; both keys work until the agent uses the new one
+    ("hosts", "agent_key_hash_new", "TEXT"),
+];
+
+fn add_column(c: &Connection, table: &str, col: &str, decl: &str) -> Result<()> {
+    let exists: bool = c
+        .prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1"))?
+        .exists([col])?;
+    if !exists {
+        c.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"))?;
+    }
+    Ok(())
+}
+
 pub fn open(path: &std::path::Path) -> Result<Connection> {
     let c = Connection::open(path)?;
     c.busy_timeout(std::time::Duration::from_secs(10))?;
     c.execute_batch(SCHEMA)?;
+    // Columns added after the first release (CREATE TABLE IF NOT EXISTS keeps old tables as they are).
+    for (table, col, decl) in COLUMNS {
+        add_column(&c, table, col, decl)?;
+    }
     let defaults = [
         ("tz", "Europe/Berlin"),
         ("max_parallel", "3"),
@@ -115,4 +137,21 @@ pub fn create_job(
         params![host, kind, params_json.to_string(), now(), deadline, sched_day, user],
     )?;
     Ok(c.last_insert_rowid())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn migrations_are_idempotent() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("t.db");
+        // a database from an older version: hosts without the new columns
+        rusqlite::Connection::open(&p)
+            .unwrap()
+            .execute_batch("CREATE TABLE hosts(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);")
+            .unwrap();
+        super::open(&p).unwrap();
+        let c = super::open(&p).unwrap();
+        c.execute("UPDATE hosts SET health='{}', agent_key_hash_new=NULL", []).unwrap();
+    }
 }

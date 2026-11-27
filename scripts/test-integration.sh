@@ -45,7 +45,8 @@ docker exec $P-agent sh -c '
 
 TOKEN=$(docker exec $P-server rbackup host-add testhost)
 docker exec $P-agent rbackup enroll http://$P-server:8470 "$TOKEN"
-docker exec -d $P-agent rbackup agent
+# Restart loop like systemd (Restart=always): self-update and rollback rely on it.
+docker exec -d $P-agent sh -c 'while true; do rbackup agent >>/var/log/agent.log 2>&1; sleep 1; done'
 
 docker run --rm -i --network $NET -e S=http://$P-server:8470 alpine:3.22 sh -s <<'CHECK'
 set -eu
@@ -193,6 +194,50 @@ curl -fsS $M/api/v1/messages | jq -r '.messages[].Subject'
 curl -fsS $M/api/v1/messages | jq -e '[.messages[].Subject] | any(test("test mail")) and any(test("FAILED"))' >/dev/null || { echo "FAIL: alert mails missing"; exit 1; }
 CHECK
 echo "e-mail alerts delivered"
+
+# Agent lifecycle: health report, signed self-update, refused broken update, key rotation.
+docker exec -u 0 $P-server sh -c 'cp /usr/local/share/rbackup/rbackup-x86_64 /tmp/good-agent'
+docker run --rm -i --network $NET -e S=http://$P-server:8470 alpine:3.22 sh -s <<'CHECK'
+set -eu
+apk add -q curl jq >/dev/null
+J=/tmp/jar
+api() { m=$1; u=$2; shift 2; curl -fsS -b $J -c $J -X "$m" -H 'x-rbackup: 1' -H 'Content-Type: application/json' "$S$u" "$@"; }
+wait_job() { for i in $(seq 150); do st=$(api GET /api/jobs/$1 | jq -r .status); case $st in queued|running) sleep 2;; *) echo $st; return;; esac; done; echo timeout; }
+api POST /api/login -d '{"user":"admin","pass":"admin-pass-123"}' >/dev/null
+api GET /api/hosts/testhost | jq -e '.health.kernel != "" and .health.disk_total > 0 and (.health.skew | fabs) < 30' >/dev/null || { api GET /api/hosts/testhost | jq .health; echo "FAIL: agent health"; exit 1; }
+U=$(api POST /api/hosts/testhost/update-agent | jq .job)
+[ "$(wait_job $U)" = success ] || { api GET /api/jobs/$U | jq -r '.error, .log'; echo "FAIL: signed update"; exit 1; }
+api GET /api/jobs/$U | jq -r .log | grep -q "signature ok" || { echo "FAIL: signature not checked"; exit 1; }
+echo "signed self-update ok"
+CHECK
+# The restarted agent confirms the update (probation state and old binary removed).
+for i in $(seq 30); do docker exec $P-agent test -e /var/lib/rbackup/update.json || break; sleep 2; done
+docker exec $P-agent sh -c '! test -e /var/lib/rbackup/update.json && ! test -e /usr/local/bin/rbackup.old' || { echo "FAIL: update not confirmed"; docker exec $P-agent tail -20 /var/log/agent.log; exit 1; }
+# A binary that runs "version" but cannot start the agent must not replace the agent.
+docker exec -u 0 $P-server sh -c 'f=/usr/local/share/rbackup/rbackup-x86_64; printf "#!/bin/sh\n[ \"\$1\" = version ] && echo 9.9.9 && exit 0\nexit 1\n" > $f; head -c 1500000 /dev/zero | tr "\0" "#" >> $f; chmod 755 $f'
+OLDKEY=$(docker exec $P-agent sh -c 'cat /etc/rbackup/agent.json' | sed -n 's/.*"key": *"\([0-9a-f]*\)".*/\1/p')
+docker run --rm -i --network $NET -e S=http://$P-server:8470 -e OLDKEY="$OLDKEY" alpine:3.22 sh -s <<'CHECK'
+set -eu
+apk add -q curl jq >/dev/null
+J=/tmp/jar
+api() { m=$1; u=$2; shift 2; curl -fsS -b $J -c $J -X "$m" -H 'x-rbackup: 1' -H 'Content-Type: application/json' "$S$u" "$@"; }
+wait_job() { for i in $(seq 150); do st=$(api GET /api/jobs/$1 | jq -r .status); case $st in queued|running) sleep 2;; *) echo $st; return;; esac; done; echo timeout; }
+api POST /api/login -d '{"user":"admin","pass":"admin-pass-123"}' >/dev/null
+U=$(api POST /api/hosts/testhost/update-agent | jq .job)
+[ "$(wait_job $U)" = failed ] || { echo "FAIL: broken update was installed"; exit 1; }
+api GET /api/jobs/$U | jq -r .error | grep -q "start check" || { api GET /api/jobs/$U | jq -r .error; echo "FAIL: wrong update error"; exit 1; }
+echo "broken update refused"
+R=$(api POST /api/hosts/testhost/rotate-key | jq .job)
+[ "$(wait_job $R)" = success ] || { api GET /api/jobs/$R | jq -r '.error, .log'; echo "FAIL: key rotation"; exit 1; }
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $OLDKEY" "$S/api/agent/poll?probation=true")
+[ "$code" = 401 ] || { echo "FAIL: old agent key still accepted ($code)"; exit 1; }
+B=$(api POST /api/hosts/testhost/run -d '{"full":false}' | jq .job)
+[ "$(wait_job $B)" = success ] || { echo "FAIL: backup after key rotation"; exit 1; }
+echo "key rotation ok"
+CHECK
+docker exec -u 0 $P-server sh -c 'cp /tmp/good-agent /usr/local/share/rbackup/rbackup-x86_64'
+docker exec $P-agent rbackup version | grep -q "^[0-9]" || { echo "FAIL: agent binary damaged"; exit 1; }
+echo "agent lifecycle ok"
 
 # Disaster recovery: restore straight from the repo with only the key.
 docker exec $P-server sh -c '

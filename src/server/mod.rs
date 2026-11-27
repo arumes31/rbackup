@@ -26,6 +26,8 @@ pub struct App {
     /// Set while GC runs; no backup is dispatched and no chunk accepted meanwhile.
     pub gc_running: AtomicBool,
     pub snap_cache: Mutex<Vec<(String, Arc<Snapshot>)>>,
+    /// Signs the agent binaries handed out for self-update (agents pin the public key).
+    pub sign: ed25519_dalek::SigningKey,
     /// Changes whenever a job changes (one DB query per second, shared by all /api/events streams).
     pub events: tokio::sync::watch::Sender<String>,
     /// Flipped on shutdown so long-lived event streams end and graceful shutdown can finish.
@@ -129,6 +131,7 @@ pub async fn run_server() -> Result<()> {
     std::fs::create_dir_all(data.join("db"))?;
     let key = load_or_create_key(&key_path)?;
     let repo = Arc::new(Repo::open(&data.join("repo"), key)?);
+    let sign = ed25519_dalek::SigningKey::from_bytes(&load_or_create_key(&data.join("keys/agent-sign.key"))?);
     let conn = db::open(&data.join("db/rbackup.db"))?;
     web::ensure_admin(&conn, &data)?;
     reindex(&conn, &repo)?;
@@ -143,6 +146,7 @@ pub async fn run_server() -> Result<()> {
         data,
         gc_running: AtomicBool::new(false),
         snap_cache: Mutex::new(vec![]),
+        sign,
         events: tokio::sync::watch::channel(String::new()).0,
         shutdown: tokio::sync::watch::channel(false).0,
     });
@@ -169,7 +173,9 @@ pub async fn run_server() -> Result<()> {
         .route("/api/agent/job/{id}/snapshot", post(agent_snapshot))
         .route("/api/agent/job/{id}/entries", get(agent_entries))
         .route("/api/agent/job/{id}/finish", post(agent_finish))
+        .route("/api/agent/sign-key", get(agent_sign_key))
         .route("/agent/binary", get(agent_binary))
+        .route("/agent/binary.sig", get(agent_binary_sig))
         .merge(web::routes())
         .layer(DefaultBodyLimit::max(512 << 20))
         .with_state(app.clone());
@@ -283,10 +289,22 @@ fn agent_host(app: &App, headers: &HeaderMap) -> R<String> {
         .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "missing agent key"))?;
     let h = crate::repo::hash_hex(key.as_bytes());
     let c = app.db();
-    let name: Option<String> = c
-        .query_row("SELECT name FROM hosts WHERE agent_key_hash=?1", [h], |r| r.get(0))
+    let row: Option<(String, bool)> = c
+        .query_row(
+            "SELECT name, agent_key_hash_new IS ?1 FROM hosts WHERE agent_key_hash=?1 OR agent_key_hash_new=?1",
+            [&h],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .optional()?;
-    let name = name.ok_or_else(|| err(StatusCode::UNAUTHORIZED, "unknown agent"))?;
+    let (name, is_new) = row.ok_or_else(|| err(StatusCode::UNAUTHORIZED, "unknown agent"))?;
+    if is_new {
+        // First request with the rotated key: the old key stops working now.
+        c.execute(
+            "UPDATE hosts SET agent_key_hash=agent_key_hash_new, agent_key_hash_new=NULL WHERE name=?1",
+            [&name],
+        )?;
+        db::audit(&c, "agent", "key-rotated", &name);
+    }
     c.execute("UPDATE hosts SET last_seen=?1 WHERE name=?2", params![db::now(), name])?;
     Ok(name)
 }
@@ -306,19 +324,53 @@ async fn agent_enroll(State(app): St, axum::Json(e): axum::Json<Enroll>) -> R<ax
         params![crate::repo::hash_hex(key.as_bytes()), e.hostname, db::now(), host],
     )?;
     db::audit(&c, "agent", "enroll", &format!("{host} ({})", e.hostname));
-    Ok(axum::Json(EnrollReply { host, key }))
+    Ok(axum::Json(EnrollReply {
+        host,
+        key,
+        sign_key: hex::encode(app.sign.verifying_key().as_bytes()),
+    }))
 }
 
 #[derive(serde::Deserialize)]
 struct PollQ {
     #[serde(default)]
     version: String,
+    /// JSON proto::Health
+    #[serde(default)]
+    health: String,
+    /// first poll after the agent process started
+    #[serde(default)]
+    start: bool,
+    /// a new agent binary checking that it can start and authenticate (before an update)
+    #[serde(default)]
+    probation: bool,
 }
 
 async fn agent_poll(State(app): St, headers: HeaderMap, Query(q): Query<PollQ>) -> R<Response> {
     let host = agent_host(&app, &headers)?;
-    app.db()
-        .execute("UPDATE hosts SET agent_version=?1 WHERE name=?2", params![q.version, host])?;
+    if q.probation {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    {
+        let c = app.db();
+        c.execute("UPDATE hosts SET agent_version=?1 WHERE name=?2", params![q.version, host])?;
+        if let Ok(h) = serde_json::from_str::<crate::proto::Health>(&q.health) {
+            let mut v = serde_json::to_value(&h).unwrap_or_default();
+            v["skew"] = serde_json::json!(h.t - db::now());
+            v["ts"] = serde_json::json!(db::now());
+            c.execute("UPDATE hosts SET health=?1 WHERE name=?2", params![v.to_string(), host])?;
+        }
+        if q.start {
+            // A restarted agent has forgotten whatever it was doing: do not wait 30 minutes for it.
+            let n = c.execute(
+                "UPDATE jobs SET status='failed', error='agent restarted while the job was running', finished=?1, last_update=?1 WHERE host=?2 AND status='running'",
+                params![db::now(), host],
+            )?;
+            if n > 0 {
+                eprintln!("{host}: agent restarted, {n} running jobs marked failed");
+            }
+        }
+    }
     for _ in 0..25 {
         if let Some(cmd) = dispatch(&app, &host)? {
             return Ok(axum::Json(cmd).into_response());
@@ -390,6 +442,15 @@ fn dispatch(app: &App, host: &str) -> R<Option<Command>> {
             container: p["container"].as_str().unwrap_or("").into(),
         },
         "detect" => Command::Detect { job: id },
+        "rotate" => {
+            // The new key exists only in this command and as a hash in the database.
+            let key = hex::encode(rand::random::<[u8; 32]>());
+            c.execute(
+                "UPDATE hosts SET agent_key_hash_new=?1 WHERE name=?2",
+                params![crate::repo::hash_hex(key.as_bytes()), host],
+            )?;
+            Command::RotateKey { job: id, key }
+        }
         "update" => Command::Update { job: id },
         _ => return Ok(None),
     };
@@ -673,6 +734,9 @@ async fn agent_finish(State(app): St, headers: HeaderMap, Path(id): Path<i64>, a
             "UPDATE jobs SET status=?1, error=?2, result=?3, finished=?4, last_update=?4 WHERE id=?5",
             params![status, error, result.to_string(), db::now(), id],
         )?;
+        if kind == "rotate" && !f.ok {
+            c.execute("UPDATE hosts SET agent_key_hash_new=NULL WHERE name=?1", [&host])?;
+        }
         if kind == "detect" && f.ok {
             c.execute("UPDATE hosts SET detect=?1 WHERE name=?2", params![f.result.to_string(), host])?;
         }
@@ -716,11 +780,24 @@ struct ArchQ {
 /// Agent binary for deployment/self-update. Other architectures are shipped next to the
 /// server binary as /usr/local/share/rbackup/rbackup-<arch>.
 async fn agent_binary(Query(q): Query<ArchQ>) -> R<Vec<u8>> {
-    let arch = if q.arch.is_empty() {
-        std::env::consts::ARCH
-    } else {
-        q.arch.as_str()
-    };
+    Ok(tokio::fs::read(agent_binary_path(&q.arch)?).await.map_err(anyhow::Error::from)?)
+}
+
+/// Ed25519 signature (hex) of the agent binary; agents verify it before replacing themselves.
+async fn agent_binary_sig(State(app): St, Query(q): Query<ArchQ>) -> R<String> {
+    use ed25519_dalek::Signer;
+    let bin = tokio::fs::read(agent_binary_path(&q.arch)?).await.map_err(anyhow::Error::from)?;
+    Ok(hex::encode(app.sign.sign(&bin).to_bytes()))
+}
+
+/// Public signing key for agents enrolled before keys were pinned at enrollment.
+async fn agent_sign_key(State(app): St, headers: HeaderMap) -> R<String> {
+    agent_host(&app, &headers)?;
+    Ok(hex::encode(app.sign.verifying_key().as_bytes()))
+}
+
+fn agent_binary_path(arch: &str) -> R<PathBuf> {
+    let arch = if arch.is_empty() { std::env::consts::ARCH } else { arch };
     let path = match arch {
         "x86_64" | "aarch64" => {
             let p = PathBuf::from(format!("/usr/local/share/rbackup/rbackup-{arch}"));
@@ -734,7 +811,7 @@ async fn agent_binary(Query(q): Query<ArchQ>) -> R<Vec<u8>> {
         }
         _ => return Err(err(StatusCode::BAD_REQUEST, "unsupported architecture")),
     };
-    Ok(tokio::fs::read(path).await.map_err(anyhow::Error::from)?)
+    Ok(path)
 }
 
 #[cfg(test)]
