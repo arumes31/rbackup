@@ -74,11 +74,7 @@ pub fn containers() -> Vec<Ctr> {
     args.extend(ids);
     let Ok(js) = run(&args) else { return vec![] };
     let list: Vec<Inspect> = serde_json::from_str(&js).unwrap_or_default();
-    // Only containers whose name starts with this prefix (used where several projects share
-    // one Docker host, e.g. the integration test).
-    let only = std::env::var("RBACKUP_CONTAINER_PREFIX").unwrap_or_default();
     list.into_iter()
-        .filter(|i| i.name.trim_start_matches('/').starts_with(&only))
         .map(|i| Ctr {
             name: i.name.trim_start_matches('/').to_string(),
             image: i.config.image.to_lowercase(),
@@ -267,7 +263,10 @@ fn data_dir(c: &Ctr, engine: &str) -> String {
 
 pub fn detect(ctrs: &[Ctr]) -> Vec<DbInfo> {
     let mut v = vec![];
-    for c in ctrs {
+    // Only containers whose name starts with this prefix count as databases (several projects
+    // sharing one Docker host, e.g. the integration test). Stop-services still see them all.
+    let only = std::env::var("RBACKUP_CONTAINER_PREFIX").unwrap_or_default();
+    for c in ctrs.iter().filter(|c| c.name.starts_with(&only)) {
         let engine = match running_server(&c.name) {
             Ok(found) => found,
             Err(_) => engine_by_image(&c.image),

@@ -600,8 +600,9 @@ impl Reporter {
     /// Final byte counts for the last report (sent when the job finishes).
     fn totals(&mut self, bytes_new: u64, bytes_read: u64) {
         use std::sync::atomic::Ordering;
-        self.live.new.store(bytes_new, Ordering::Relaxed);
-        self.live.read.store(bytes_read, Ordering::Relaxed);
+        // fetch_max: upload workers add to these concurrently; an older value must not win
+        self.live.new.fetch_max(bytes_new, Ordering::Relaxed);
+        self.live.read.fetch_max(bytes_read, Ordering::Relaxed);
     }
     /// Update status and counters; Err when the job was cancelled.
     fn tick(&mut self, status: String, bytes_new: u64, bytes_read: u64) -> Result<()> {
@@ -1246,41 +1247,43 @@ fn stream_cmd(up: &mut Uploader, args: &[String], tmpdir: &Path) -> Result<(Vec<
     Ok(r)
 }
 
-/// Size and mtime of the database's -wal file ("-" when there is none), recorded only when
-/// neither file changed in the last 2 s (a write in the same timestamp tick could go unseen).
-fn wal_signature(db: &Path, db_mtime: i64) -> Option<String> {
-    let wal = PathBuf::from(format!("{}-wal", db.display()));
+/// Fingerprint of a SQLite database on disk: size and mtime of the file and of its -wal
+/// ("-" when there is none), and whether either changed in the last 2 s.
+fn sqlite_source(db: &Path) -> Option<(String, bool)> {
+    let m = fs::metadata(db).ok()?;
     let now = crate::clock::now_nanos();
     let fresh = |t: i64| now - t < 2_000_000_000;
-    if fresh(db_mtime) {
-        return None;
-    }
-    match fs::metadata(&wal) {
-        Ok(m) => {
-            let t = nanos(m.mtime(), m.mtime_nsec());
-            (!fresh(t)).then(|| format!("{}:{t}", m.len()))
+    let t = nanos(m.mtime(), m.mtime_nsec());
+    let (wal, wal_fresh) = match fs::metadata(format!("{}-wal", db.display())) {
+        Ok(w) => {
+            let wt = nanos(w.mtime(), w.mtime_nsec());
+            (format!("{}:{wt}", w.len()), fresh(wt))
         }
-        Err(_) => Some("-".into()),
+        Err(_) => ("-".into(), false),
+    };
+    Some((format!("{}:{t}|{wal}", m.len()), fresh(t) || wal_fresh))
+}
+
+/// Fingerprint for the entry: only when it was the same before the copy and after its upload
+/// (a transaction committed meanwhile would not be in the copy) and nothing changed in the
+/// last 2 s (a write in the same timestamp tick could go unseen).
+fn sqlite_signature(before: Option<(String, bool)>, after: Option<(String, bool)>) -> Option<String> {
+    match (before, after) {
+        (Some((a, false)), Some((b, false))) if a == b => Some(a),
+        _ => None,
     }
 }
 
 /// A SQLite database whose file and -wal are unchanged since its online copy was taken.
+/// (The entry's size is the copy's; the fingerprint carries the source file's size.)
 fn reusable_sqlite(p: &Entry, en: &Entry, path: &Path) -> bool {
     p.sqlite
         && p.wal.is_some()
-        && p.size == en.size
         && p.mtime == en.mtime
         && p.ctime == en.ctime
         && p.ino == en.ino
         && !p.chunks.is_empty()
-        && wal_now(path) == p.wal
-}
-
-fn wal_now(db: &Path) -> Option<String> {
-    match fs::metadata(format!("{}-wal", db.display())) {
-        Ok(m) => Some(format!("{}:{}", m.len(), nanos(m.mtime(), m.mtime_nsec()))),
-        Err(_) => Some("-".into()),
-    }
+        && sqlite_source(path).map(|s| s.0) == p.wal
 }
 
 /// Unchanged since `p` was captured (same size, times and inode): its chunks can be reused.
@@ -1451,13 +1454,13 @@ fn walk(
                     entries.push(en);
                 } else {
                     match file_content(up, e.path(), &m, tmpdir) {
-                        Ok((chunks, hash, size, sqlite, copied, warn)) => {
+                        Ok((chunks, hash, size, sqlite, copied, warn, sig)) => {
                             // A database is never reused by incrementals (WAL writes keep the
                             // mtime); its -wal/-shm are only dropped when the online copy worked.
                             en.sqlite = sqlite;
                             if copied {
                                 sqlite_dbs.insert(path.clone());
-                                en.wal = wal_signature(e.path(), en.mtime);
+                                en.wal = sig;
                             }
                             if let Some(w) = warn {
                                 warnings.push(w);
@@ -1530,20 +1533,23 @@ fn walk(
     Ok(())
 }
 
-/// (chunks, hash, size, is a SQLite database, captured with the online backup API, warning)
-type Content = (Vec<String>, String, u64, bool, bool, Option<String>);
+/// (chunks, hash, size, is a SQLite database, captured with the online backup API, warning,
+/// source fingerprint for reusing the copy)
+type Content = (Vec<String>, String, u64, bool, bool, Option<String>, Option<String>);
 
 fn file_content(up: &mut Uploader, p: &Path, m: &fs::Metadata, tmpdir: &Path) -> Result<Content> {
     let f = fs::File::open(p)?;
     let mut sqlite_warn = None;
     let sqlite = m.len() <= SQLITE_MAX && is_sqlite(&f, m.len());
     if sqlite {
+        let before = sqlite_source(p);
         match sqlite_copy(p, tmpdir) {
             Ok(copy) => {
                 let r = up.file(&copy);
                 let _ = fs::remove_file(&copy);
                 let (c, h, s) = r?;
-                return Ok((c, h, s, true, true, None));
+                let sig = sqlite_signature(before, sqlite_source(p));
+                return Ok((c, h, s, true, true, None, sig));
             }
             Err(e) => {
                 sqlite_warn = Some(format!(
@@ -1555,7 +1561,7 @@ fn file_content(up: &mut Uploader, p: &Path, m: &fs::Metadata, tmpdir: &Path) ->
     }
     drop(f);
     let (c, h, s) = up.file(p)?;
-    Ok((c, h, s, sqlite, false, sqlite_warn))
+    Ok((c, h, s, sqlite, false, sqlite_warn, None))
 }
 
 fn fetch_entries(c: &Client, job: i64) -> Result<Vec<Entry>> {
@@ -1919,7 +1925,8 @@ mod tests {
         let mut prev = meta_entry("/app.db", &m, 'f');
         prev.sqlite = true;
         prev.chunks = vec!["x".repeat(64)];
-        prev.wal = wal_signature(&db, prev.mtime);
+        prev.size = 1; // the copy's size differs from the live file's: must not matter
+        prev.wal = sqlite_signature(sqlite_source(&db), sqlite_source(&db));
         assert!(prev.wal.is_some());
         let now = meta_entry("/app.db", &fs::metadata(&db).unwrap(), 'f');
         assert!(reusable_sqlite(&prev, &now, &db));
@@ -1927,8 +1934,11 @@ mod tests {
         conn.execute("INSERT INTO t VALUES (2)", []).unwrap();
         let now = meta_entry("/app.db", &fs::metadata(&db).unwrap(), 'f');
         assert!(!reusable_sqlite(&prev, &now, &db));
-        // a file changed within the last 2 s gets no signature (same-tick writes could hide)
-        assert!(wal_signature(&db, crate::clock::now_nanos()).is_none());
+        // changed within the last 2 s, or between copy and upload: no signature
+        let fresh = sqlite_source(&db);
+        assert!(fresh.as_ref().unwrap().1);
+        assert!(sqlite_signature(fresh.clone(), fresh).is_none());
+        assert!(sqlite_signature(Some(("a".into(), false)), Some(("b".into(), false))).is_none());
     }
 
     #[test]

@@ -550,8 +550,13 @@ struct RunReq {
 pub(super) fn min_agent_version(kind: &str, p: &Value) -> Option<&'static str> {
     match kind {
         "rotate" => Some("0.5.0"),
-        // older agents ignore both: a dry run would restore, no_meta would set owners anyway
-        "restore" if p["dry_run"].as_bool() == Some(true) || p["no_meta"].as_bool() == Some(true) => Some("0.5.0"),
+        // older agents ignore these: a dry run would restore, no_meta would set owners anyway,
+        // and inherited ACLs would stay on files the backup recorded without ACLs
+        "restore"
+            if p["dry_run"].as_bool() == Some(true) || p["no_meta"].as_bool() == Some(true) || p["strip_acls"].as_bool() == Some(true) =>
+        {
+            Some("0.5.0")
+        }
         "dbrestore" if p["engine"] == "pgrestore" => Some("0.5.0"),
         _ => None,
     }

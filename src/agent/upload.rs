@@ -74,6 +74,23 @@ impl Limiter {
         })
     }
 
+    /// Like `take`, but returns early (Err) when the job is cancelled.
+    pub fn take_or_cancel(&self, bytes: usize, live: &Live) -> Result<()> {
+        let until = self.reserve(bytes);
+        while Instant::now() < until {
+            live.cancelled()?;
+            std::thread::sleep((until - Instant::now()).min(Duration::from_millis(250)));
+        }
+        Ok(())
+    }
+
+    fn reserve(&self, bytes: usize) -> Instant {
+        let mut next = self.next.lock().unwrap_or_else(|p| p.into_inner());
+        let start = (*next).max(Instant::now());
+        *next = start + Duration::from_secs_f64(bytes as f64 / self.bytes_per_sec);
+        *next
+    }
+
     /// Reserve `bytes` of the budget and sleep until the reservation has been "paid", so even a
     /// single transfer cannot exceed the limit on average.
     pub fn take(&self, bytes: usize) {
@@ -121,7 +138,10 @@ pub struct Uploader {
 
 impl Uploader {
     pub fn new(c: &Client, limit: Option<Arc<Limiter>>, live: Arc<Live>) -> Uploader {
-        let (nworkers, batch_bytes) = sizing(mem_available());
+        Self::with_sizing(c, limit, live, sizing(mem_available()))
+    }
+
+    pub fn with_sizing(c: &Client, limit: Option<Arc<Limiter>>, live: Arc<Live>, (nworkers, batch_bytes): (usize, usize)) -> Uploader {
         let (tx, rx) = sync_channel::<Batch>(1);
         let rx = Arc::new(Mutex::new(rx));
         let (dtx, done) = channel();
@@ -132,7 +152,7 @@ impl Uploader {
                     loop {
                         let next = rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
                         let Ok(batch) = next else { break };
-                        if dtx.send(upload_batch(&c, batch, &lv.new, lim.as_deref())).is_err() {
+                        if dtx.send(upload_batch(&c, batch, &lv, lim.as_deref())).is_err() {
                             break;
                         }
                     }
@@ -206,8 +226,21 @@ impl Uploader {
         }
         let batch = std::mem::take(&mut self.pending);
         self.pending_bytes = 0;
-        let tx = self.tx.as_ref().ok_or_else(|| anyhow!("uploader closed"))?;
-        tx.send(batch).map_err(|_| anyhow!("upload workers stopped"))?;
+        let tx = self.tx.clone().ok_or_else(|| anyhow!("uploader closed"))?;
+        // A full queue (slow link, bandwidth limit) must not hide a cancel.
+        let mut batch = batch;
+        loop {
+            match tx.try_send(batch) {
+                Ok(()) => break,
+                Err(std::sync::mpsc::TrySendError::Full(b)) => {
+                    self.live.cancelled()?;
+                    self.reap(false)?;
+                    batch = b;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return Err(anyhow!("upload workers stopped")),
+            }
+        }
         self.sent += 1;
         Ok(())
     }
@@ -278,7 +311,8 @@ impl Drop for Uploader {
 
 /// One batch: ask which chunks the server lacks, upload those in one request
 /// ([64 hex hash][u32 BE length][zstd bytes]...).
-fn upload_batch(c: &Client, batch: Batch, bytes_new: &AtomicU64, limit: Option<&Limiter>) -> Result<()> {
+fn upload_batch(c: &Client, batch: Batch, live: &Live, limit: Option<&Limiter>) -> Result<()> {
+    live.cancelled()?; // queued batches of a cancelled job are dropped
     let hashes: Vec<&String> = batch.iter().map(|(h, _)| h).collect();
     let missing: HashSet<String> = c.post_json("/api/agent/missing", &hashes)?;
     let mut body = vec![];
@@ -292,10 +326,10 @@ fn upload_batch(c: &Client, batch: Batch, bytes_new: &AtomicU64, limit: Option<&
     }
     if !body.is_empty() {
         if let Some(l) = limit {
-            l.take(body.len());
+            l.take_or_cancel(body.len(), live)?;
         }
         c.send_bytes("POST", "/api/agent/chunks", &body)?;
-        bytes_new.fetch_add(body.len() as u64, Ordering::Relaxed);
+        live.new.fetch_add(body.len() as u64, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -319,7 +353,8 @@ mod tests {
     #[test]
     fn in_memory_and_streamed_chunking_agree() {
         let c = Client::new("http://127.0.0.1:9", "");
-        let mut up = Uploader::new(&c, None, Arc::default());
+        // fixed sizing: on a host with little free memory a smaller batch would try to upload
+        let mut up = Uploader::with_sizing(&c, None, Arc::default(), (1, 64 << 20));
         let data = noise(12 << 20);
         let a = up.bytes(&data).unwrap();
         let b = up.stream(&data[..]).unwrap();
@@ -338,7 +373,7 @@ mod tests {
     fn cancel_stops_the_walk() {
         let c = Client::new("http://127.0.0.1:9", "");
         let live: Arc<Live> = Arc::default();
-        let mut up = Uploader::new(&c, None, live.clone());
+        let mut up = Uploader::with_sizing(&c, None, live.clone(), (1, 64 << 20));
         up.add(&hash_hex(b"a"), b"a".to_vec()).unwrap();
         live.cancel.store(true, Ordering::Relaxed);
         assert!(up.add(&hash_hex(b"b"), b"b".to_vec()).is_err());
@@ -366,5 +401,12 @@ mod tests {
         let e = t.elapsed();
         assert!(e >= Duration::from_millis(280) && e < Duration::from_secs(2), "{e:?}");
         assert!(Limiter::new(0).is_none());
+        // a cancel ends a long wait early
+        let slow = Limiter::new(8).unwrap(); // 1 kB/s
+        let live = Live::default();
+        live.cancel.store(true, Ordering::Relaxed);
+        let t = Instant::now();
+        assert!(slow.take_or_cancel(1_000_000, &live).is_err());
+        assert!(t.elapsed() < Duration::from_secs(1));
     }
 }

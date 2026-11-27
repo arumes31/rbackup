@@ -351,7 +351,8 @@ struct PollQ {
 
 async fn agent_poll(State(app): St, headers: HeaderMap, Query(q): Query<PollQ>) -> R<Response> {
     let host = agent_host(&app, &headers)?;
-    let began = db::now();
+    // milliseconds: an old poll and the restarted agent's first poll in the same second
+    let began = crate::clock::now_nanos() / 1_000_000;
     if q.probation {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
