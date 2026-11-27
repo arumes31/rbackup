@@ -8,6 +8,10 @@ let ME = null;
 let DASH = null; // last /api/dashboard, shared by tree, status bar and home grid
 let JOBS24 = []; // jobs of the last 24 h for the tree counters
 const SEL = { host: null, job: null }; // grid selection survives auto-refresh
+let GEN = 0; // bumped on every navigation
+let SELTOK = 0; // bumped on every grid selection change
+// Render only if the view that started the request is still current.
+const render = (g, ...kids) => { if (g === GEN) show(...kids); return g === GEN; };
 const show = (...kids) => main.replaceChildren(...kids.flat(Infinity).filter((k) => k !== null && k !== undefined && k !== false));
 
 function el(tag, attrs, ...kids) {
@@ -143,7 +147,12 @@ function nextRun(h) {
 }
 
 let refreshTimer = null;
-function autoRefresh(fn, ms) { clearInterval(refreshTimer); refreshTimer = setInterval(() => { if (!document.hidden && !$("#dlg").open) fn(); }, ms); }
+function autoRefresh(fn, ms, g) {
+  if (g !== undefined && g !== GEN) return; // view already left
+  clearInterval(refreshTimer);
+  const mine = GEN;
+  refreshTimer = setInterval(() => { if (mine === GEN && !document.hidden && !$("#dlg").open) fn(); }, ms);
+}
 
 // ---------- ribbon ----------
 // groups: [[label, [{icon, label, on, off (disabled), danger, href}]]]
@@ -242,30 +251,34 @@ function wizard(title, steps, summary, finishLabel, onFinish) {
   const d = $("#dlg"), f = $("#dlgform");
   const all = [...steps, { name: "Summary", title: "Summary", lead: "Review the settings and press " + finishLabel + ".", body: null }];
   let i = 0;
-  const render = () => {
+  const next = () => { try { if (all[i].check) all[i].check(); i++; draw(); } catch (e) { toast(e.message, true); } };
+  const draw = () => {
     const s = all[i], last = i === all.length - 1;
     f.replaceChildren(el("h2", {}, title),
       el("div", { class: "wiz" },
         el("ol", {}, all.map((x, k) => el("li", { class: k === i ? "on" : k < i ? "done" : "" }, x.name))),
         el("div", { class: "wbody" }, el("h3", {}, s.title), el("p", { class: "lead" }, s.lead), last ? summary() : s.body)),
       el("div", { class: "dfoot" },
-        el("button", { type: "button", class: "ghost", disabled: i === 0, onclick: () => { i--; render(); } }, "< Previous"),
-        last ? el("button", { type: "submit" }, finishLabel)
-          : el("button", { type: "button", onclick: () => { try { if (s.check) s.check(); i++; render(); } catch (e) { toast(e.message, true); } } }, "Next >"),
+        el("button", { type: "button", class: "ghost", disabled: i === 0, onclick: () => { i--; draw(); } }, "< Previous"),
+        last ? el("button", { type: "submit" }, finishLabel) : el("button", { type: "button", onclick: next }, "Next >"),
         el("button", { type: "button", class: "ghost", onclick: () => d.close() }, "Cancel")));
     // Keep keyboard users in the dialog: focus the first field, else the primary button.
     (f.querySelector(".wbody input, .wbody select") || f.querySelector(".dfoot button:not(.ghost)")).focus();
   };
   f.onsubmit = async (ev) => {
     ev.preventDefault();
+    if (i < all.length - 1) { next(); return; } // implicit submit (Enter) on a step
     try { await onFinish(); d.close(); } catch (e) { toast(e.message, true); }
   };
-  render();
+  draw();
   d.showModal();
 }
 
 // ---------- login ----------
 function showLogin() {
+  if (!ME && $("#loginroot").firstChild) return; // already showing: keep typed credentials
+  ME = null; // stops the authenticated polling
+  GEN++; // late page responses must not render
   $("#app").hidden = true;
   clearInterval(refreshTimer);
   const u = el("input", { autocomplete: "username", required: true });
@@ -288,6 +301,7 @@ function grid(rows, cols, { key, selected, onSelect, open, empty }) {
     const tr = el("tr", { tabindex: 0, class: key && key(r) === selected ? "sel" : "", "aria-selected": key && key(r) === selected ? "true" : "false",
       onclick: () => select(tr, r), ondblclick: () => open && open(r),
       onkeydown: (e) => {
+        if (e.target !== tr) return; // keys on nested buttons/checkboxes are theirs
         if (e.key === "Enter" && open) open(r);
         else if (e.key === "ArrowDown" && tr.nextElementSibling) { e.preventDefault(); tr.nextElementSibling.focus(); tr.nextElementSibling.click(); }
         else if (e.key === "ArrowUp" && tr.previousElementSibling) { e.preventDefault(); tr.previousElementSibling.focus(); tr.previousElementSibling.click(); }
@@ -418,19 +432,23 @@ function session(j, { full } = {}) {
 
 // ---------- home: backup jobs grid ----------
 async function pageHome() {
-  const d = DASH = await api("GET", "/api/dashboard");
+  const g = GEN;
+  const d = await api("GET", "/api/dashboard");
+  if (g !== GEN) return;
+  DASH = d;
   renderNav();
   const hosts = d.hosts;
   if (!hosts.some((h) => h.name === SEL.host)) SEL.host = hosts.length ? hosts[0].name : null;
   const bottom = el("div", { class: "bottom" });
   const fillDetails = async (h) => {
+    const tok = ++SELTOK;
     const s = h && h.status;
     const id = s && ((s.active && s.active.id) || (s.last_job && s.last_job.id));
     if (!id) { bottom.replaceChildren(el("div", { class: "empty" }, h ? "No sessions yet for this job." : "Select a job.")); return; }
-    try { bottom.replaceChildren(session(await api("GET", "/api/jobs/" + id))); } catch (_) { /* toast shown */ }
+    try { const j = await api("GET", "/api/jobs/" + id); if (tok === SELTOK) bottom.replaceChildren(session(j)); } catch (_) { /* toast shown */ }
   };
   const pick = (h) => { SEL.host = h.name; ribbon(hostRibbon(h)); fillDetails(h); };
-  const g = grid(hosts, [
+  const table = grid(hosts, [
     ["Name", (h) => el("span", { class: "nm" }, icon("host"), h.name)],
     ["Type", () => "Linux agent backup"],
     ["Status", (h) => (h.status.active ? st("running", h.status.active.progress || "Pending") : h.paused ? st("paused", "Disabled") : !h.enrolled ? st("idle", "Not enrolled") : h.status.online ? "Stopped" : st("warning", "Agent offline"))],
@@ -445,31 +463,35 @@ async function pageHome() {
   const sel = hosts.find((h) => h.name === SEL.host) || null;
   ribbon(hostRibbon(sel));
   const lv = d.last_verify;
-  show(el("div", { class: "split" },
+  if (!render(g, el("div", { class: "split" },
     el("div", { class: "top" },
       el("div", { class: "viewhead" }, el("h1", {}, "Jobs · Backup"),
         el("span", { class: "muted" }, `${hosts.filter((h) => h.status.state === "green").length} of ${hosts.length} OK · last verify ${lv ? `${lv.bad} bad / ${lv.checked} (${ago(lv.ts)})` : "never"}`)),
-      g),
-    bottom));
+      table),
+    bottom))) return;
   fillDetails(sel);
-  autoRefresh(pageHome, 10000);
+  autoRefresh(pageHome, 10000, g);
 }
 
 // ---------- backups (restore points per host) ----------
 async function pageBackups() {
-  const d = DASH = await api("GET", "/api/dashboard");
+  const g = GEN;
+  const d = await api("GET", "/api/dashboard");
+  if (g !== GEN) return;
+  DASH = d;
   renderNav();
   if (!d.hosts.some((h) => h.name === SEL.host)) SEL.host = d.hosts.length ? d.hosts[0].name : null;
   const sel = () => d.hosts.find((h) => h.name === SEL.host);
   const rb = () => ribbon([["Restore", [
     { icon: "restore", label: "Restore points", off: !SEL.host, href: SEL.host ? `#/host/${enc(SEL.host)}` : null },
     { icon: "folder", label: "Browse latest", off: !sel() || !sel().snapshots, on: async () => {
-      const snaps = await api("GET", `/api/hosts/${enc(SEL.host)}/snapshots`);
-      if (snaps.length) location.hash = `#/snap/${enc(SEL.host)}/${enc(snaps[0].id)}?/`;
+      const host = SEL.host; // selection may change while the request runs
+      const snaps = await act(() => api("GET", `/api/hosts/${enc(host)}/snapshots`));
+      if (snaps.length) location.hash = `#/snap/${enc(host)}/${enc(snaps[0].id)}?/`;
     } },
   ]]]);
   rb();
-  show(el("div", { class: "page", style: "padding:0" },
+  render(g, el("div", { class: "page", style: "padding:0" },
     el("div", { class: "viewhead" }, el("h1", {}, "Backups · Disk"), el("span", { class: "muted" }, `Repository ${fmtBytes(d.disk.repo)} · ${fmtBytes(d.disk.free)} free`)),
     grid(d.hosts, [
       ["Job / host", (h) => el("span", { class: "nm" }, icon("host"), h.name)],
@@ -485,7 +507,9 @@ async function pageBackups() {
 // ---------- history ----------
 const OTHER = ["detect", "update", "dbrestore"];
 async function pageHistory(q) {
+  const g = GEN;
   const list = await api("GET", "/api/jobs?limit=500");
+  if (g !== GEN) return;
   const f = q.get("f"), k = q.get("k"), since = now() - 86400;
   let rows = list;
   if (f) rows = rows.filter((j) => (active(j) || (j.finished || j.created) > since) &&
@@ -496,8 +520,9 @@ async function pageHistory(q) {
   if (!rows.some((j) => j.id === SEL.job)) SEL.job = rows.length ? rows[0].id : null;
   const bottom = el("div", { class: "bottom" });
   const fill = async (id) => {
+    const tok = ++SELTOK;
     if (!id) { bottom.replaceChildren(el("div", { class: "empty" }, "Select a session.")); return; }
-    try { bottom.replaceChildren(session(await api("GET", "/api/jobs/" + id))); } catch (_) { /* toast shown */ }
+    try { const j = await api("GET", "/api/jobs/" + id); if (tok === SELTOK) bottom.replaceChildren(session(j)); } catch (_) { /* toast shown */ }
   };
   const rb = (j) => ribbon([["Session", [
     { icon: "job", label: "Open", off: !j, href: j ? "#/job/" + j.id : null },
@@ -508,7 +533,7 @@ async function pageHistory(q) {
   const search = el("input", { type: "search", placeholder: "Filter sessions…", "aria-label": "Filter sessions", value: term,
     onchange: () => { q.set("q", search.value); location.hash = "#/history?" + q.toString(); } });
   rb(rows.find((j) => j.id === SEL.job));
-  show(el("div", { class: "split" },
+  render(g, el("div", { class: "split" },
     el("div", { class: "top" },
       el("div", { class: "viewhead" }, el("h1", {}, title), el("span", { class: "muted" }, `${rows.length} sessions`), search),
       grid(rows, [
@@ -523,27 +548,31 @@ async function pageHistory(q) {
       ], { key: (j) => j.id, selected: SEL.job, onSelect: (j) => { SEL.job = j.id; rb(j); fill(j.id); }, open: (j) => (location.hash = "#/job/" + j.id), empty: "No sessions match." })),
     bottom));
   fill(SEL.job);
-  autoRefresh(() => pageHistory(q), 8000);
+  autoRefresh(() => pageHistory(q), 8000, g);
 }
 
 async function pageJob(id) {
+  const g = GEN;
   const j = await api("GET", "/api/jobs/" + id);
+  if (g !== GEN) return;
   ribbon([["Session", [
     { icon: "stop", label: "Stop", off: !isAdmin() || !active(j), on: () => stopJob(j.id) },
     { icon: "host", label: "Show job", off: j.host === "-", href: j.host !== "-" ? "#/host/" + enc(j.host) : null },
     { icon: "history", label: "History", href: "#/history" },
   ]]]);
-  show(el("div", { class: "page", style: "padding:0" }, session(j, { full: true })));
-  if (active(j)) autoRefresh(() => pageJob(id), 3000); else clearInterval(refreshTimer);
+  render(g, el("div", { class: "page", style: "padding:0" }, session(j, { full: true })));
+  if (active(j)) autoRefresh(() => pageJob(id), 3000, g); else if (g === GEN) clearInterval(refreshTimer);
 }
 
 // ---------- host (job properties + restore points) ----------
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "never (always incremental)"];
 
 async function pageHost(name, tab) {
+  const g = GEN;
   tab = tab || "snapshots";
   SEL.host = name;
   const h = await api("GET", "/api/hosts/" + enc(name));
+  if (g !== GEN) return;
   const s = h.status;
   ribbon(hostRibbon(Object.assign({ name }, h)));
   const tabs = el("div", { class: "tabs" }, ...[["snapshots", "Restore points"], ["jobs", "Sessions"], ["config", "Job settings"], ["dbs", "Databases & services"]].map(([k, t]) =>
@@ -559,9 +588,9 @@ async function pageHost(name, tab) {
   else if (tab === "jobs") body = await hostJobs(name);
   else if (tab === "config") body = hostConfig(name, h);
   else body = hostDbs(name, h);
-  show(el("div", { class: "page" }, el("h1", {}, statusIcon(s.state), name, el("span", { class: "muted" }, "· Linux agent backup")), info, tabs, body));
+  if (!render(g, el("div", { class: "page" }, el("h1", {}, statusIcon(s.state), name, el("span", { class: "muted" }, "· Linux agent backup")), info, tabs, body))) return;
   // Refresh only while something runs: re-rendering swaps inputs out from under the pointer.
-  if (tab !== "config" && s.active) autoRefresh(() => pageHost(name, tab), 5000); else clearInterval(refreshTimer);
+  if (tab !== "config" && s.active) autoRefresh(() => pageHost(name, tab), 5000, g); else clearInterval(refreshTimer);
 }
 const card = (k, v, extra) => el("div", { class: "card" }, el("div", { class: "k" }, k), el("div", { class: "v" }, v), extra);
 
@@ -644,8 +673,10 @@ function hostDbs(name, h) {
 
 // ---------- restore point browser (file-level restore) ----------
 async function pageSnap(host, id, path) {
+  const g = GEN;
   path = path || "/";
   const [info, ls] = await Promise.all([api("GET", `/api/snapshots/${enc(host)}/${enc(id)}`), api("GET", `/api/snapshots/${enc(host)}/${enc(id)}/ls?path=${enc(path)}`)]);
+  if (g !== GEN) return;
   const selected = new Set();
   const parts = path.split("/").filter(Boolean);
   const href = (p) => `#/snap/${enc(host)}/${enc(id)}?${p.split("/").map(enc).join("/") || "/"}`;
@@ -688,7 +719,7 @@ async function pageSnap(host, id, path) {
     ["Modified", (e) => fmtTime(e.mtime)],
     ["", (e) => (e.kind !== "l" && a ? el("a", { class: "btn ghost", href: dl(e.path, e.kind === "d" ? "" : null), title: e.kind === "d" ? "Download folder as .tar.zst" : "Download file", "aria-label": "Download" }, icon("download")) : "")],
   ], { key: (e) => e.path, open: (e) => { if (e.kind === "d") location.hash = href(e.path); }, onSelect: () => {}, empty: "Empty folder" });
-  show(el("div", { class: "page" },
+  render(g, el("div", { class: "page" },
     el("h1", {}, icon("restore"), `${host} · ${snapId(id)}`),
     el("p", { class: "muted" }, `${info.kind === "full" ? "Full" : "Incremental"} restore point · ${info.entries} entries · parent ${info.parent ? snapId(info.parent) : "none"}`),
     info.warnings.length ? el("details", { class: "panel" }, el("summary", {}, `${info.warnings.length} warnings during this backup`), el("div", { class: "warnlist mono" }, info.warnings.map((w) => el("div", {}, w)))) : null,
@@ -757,18 +788,22 @@ async function dbRestoreWizard(host, id, path) {
 }
 
 async function pageDiff(host, a, b) {
+  const g = GEN;
   const d = await api("GET", `/api/snapshots/${enc(host)}/${enc(b)}/diff?other=${enc(a)}`);
+  if (g !== GEN) return;
   ribbon([["Navigate", [{ icon: "host", label: "Back to job", href: `#/host/${enc(host)}` }]]]);
   const list = (title, items, n) => el("div", { class: "panel" }, el("b", {}, `${title}: ${n}${n > items.length ? ` (first ${items.length})` : ""}`),
     el("div", { class: "warnlist mono" }, items.map((e) => el("div", {}, e.path, e.kind === "f" ? ` (${fmtBytes(e.size)})` : ""))));
-  show(el("div", { class: "page" }, el("h1", {}, icon("compare"), `${host}: ${snapId(a)} → ${snapId(b)}`),
+  render(g, el("div", { class: "page" }, el("h1", {}, icon("compare"), `${host}: ${snapId(a)} → ${snapId(b)}`),
     list("Added", d.added, d.counts.added), list("Changed", d.changed, d.counts.changed), list("Removed", d.removed, d.counts.removed)));
   clearInterval(refreshTimer);
 }
 
 // ---------- health ----------
 async function pageHealth() {
+  const g = GEN;
   const h = await api("GET", "/api/health");
+  if (g !== GEN) return;
   const lv = h.last_verify;
   const a = isAdmin();
   ribbon([["Verify", [
@@ -776,7 +811,7 @@ async function pageHealth() {
     { icon: "shield", label: "Full verify", off: !a, on: () => act(() => api("POST", "/api/health/verify", { full: true }), "Full verification started") },
   ]]]);
   const used = h.disk.total - h.disk.free;
-  show(el("div", { class: "page" },
+  render(g, el("div", { class: "page" },
     el("h1", {}, icon("health"), "Repository health"),
     el("div", { class: "cards" },
       card("Backup disk free", fmtBytes(h.disk.free), h.disk.total ? el("div", { class: "bar" }, el("div", { style: `width:${(100 * used / h.disk.total).toFixed(1)}%` })) : null),
@@ -791,20 +826,22 @@ async function pageHealth() {
       ["Result", (t) => st(/ok/i.test(t.verify) ? "success" : "failed", t.verify)]], { empty: "None yet (weekly on Sundays, or press Verify now)." }),
     el("h2", {}, "Alerts"),
     grid(h.alerts, [["Time", (x) => fmtTime(x.ts)], ["Alert", (x) => st("warning", x.subject)], ["Mail", (x) => el("span", { class: "muted" }, x.mailed || "–")]], { empty: "No alerts." })));
-  autoRefresh(pageHealth, 15000);
+  autoRefresh(pageHealth, 15000, g);
 }
 
 // ---------- settings ----------
 async function pageSettings(tab) {
+  const g = GEN;
   tab = tab || "general";
-  ribbon([]);
   const titles = { general: "General", mail: "E-mail alerts", users: "Users", key: "Repository key", audit: "Audit log" };
   let body;
   if (tab === "users") body = await settingsUsers();
   else if (tab === "key") body = settingsKey();
   else if (tab === "audit") body = await settingsAudit();
   else body = await settingsForm(tab);
-  show(el("div", { class: "page" }, el("h1", {}, icon("gear"), titles[tab] || "Settings"), body));
+  if (g !== GEN) return;
+  ribbon([]);
+  render(g, el("div", { class: "page" }, el("h1", {}, icon("gear"), titles[tab] || "Settings"), body));
   clearInterval(refreshTimer);
 }
 
@@ -862,6 +899,7 @@ async function settingsAudit() {
 
 // ---------- router ----------
 async function route() {
+  const g = ++GEN;
   const h = location.hash || "#/";
   const [p, query] = h.slice(1).split("?");
   const seg = p.split("/").filter(Boolean).map(decodeURIComponent);
@@ -885,7 +923,7 @@ async function route() {
     else if (seg[0] === "settings") await pageSettings(seg[1]);
     else { ribbon([]); show(el("div", { class: "empty" }, "Not found")); }
   } catch (e) {
-    if (e.message !== "login required") show(el("div", { class: "page" }, el("div", { class: "panel" }, st("failed", "Error: "), e.message)));
+    if (e.message !== "login required") render(g, el("div", { class: "page" }, el("div", { class: "panel" }, st("failed", "Error:"), " ", e.message)));
   }
 }
 
