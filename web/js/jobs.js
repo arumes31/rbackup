@@ -223,10 +223,11 @@ export function hostConfig(name, h) {
   const bw = el("input", { type: "number", min: 0, step: "0.1", value: h.bwlimit_kbit ? h.bwlimit_kbit / 1000 : 0 });
   const onefs = el("input", { type: "checkbox", checked: !!h.one_fs });
   const snap = el("input", { type: "checkbox", checked: !!h.fs_snapshot });
+  const perdb = el("input", { type: "checkbox", checked: !!h.per_db_dumps });
   const save = el("button", { disabled: !isAdmin(), onclick: () => act(() => api("PUT", "/api/hosts/" + enc(name), {
     schedule: sched.value, tz: tz.value, retention: Number(ret.value), full_day: Number(fd.value), paused: paused.checked,
     includes: unlines(inc.value), excludes: unlines(exc.value), stop_services: unlines(stop.value),
-    bwlimit_kbit: Math.round(Number(bw.value || 0) * 1000), one_fs: onefs.checked, fs_snapshot: snap.checked,
+    bwlimit_kbit: Math.round(Number(bw.value || 0) * 1000), one_fs: onefs.checked, fs_snapshot: snap.checked, per_db_dumps: perdb.checked,
   }), "Saved") }, "Save");
   return el("div", {},
     el("div", { class: "panel" }, el("h2", { style: "margin-top:0" }, "Schedule"),
@@ -236,7 +237,8 @@ export function hostConfig(name, h) {
       el("div", { class: "form2" }, field("Include paths (one per line)", inc), field("Extra exclude paths (one per line, *suffix allowed)", exc)),
       el("p", { class: "muted" }, "Always excluded: " + (h.default_excludes || []).join(", ") + ", plus pseudo/network filesystems, swap files and raw data directories of successfully dumped databases.")),
     el("div", { class: "panel" }, el("h2", { style: "margin-top:0" }, "Application-aware processing"),
-      field("Stop during backup (fallback for data without a consistent online dump: container or systemd unit names, one per line)", stop)),
+      field("Stop during backup (fallback for data without a consistent online dump: container or systemd unit names, one per line)", stop),
+      el("label", { class: "row" }, perdb, " Also dump each PostgreSQL database on its own (pg_dump custom format) so one database or one table can be restored")),
     el("div", { class: "panel" }, el("h2", { style: "margin-top:0" }, "Storage and network"),
       el("div", { class: "form2" }, field("Bandwidth limit in Mbit/s for uploads and restores (0 = unlimited)", bw)),
       el("label", { class: "row" }, onefs, " Stay on one filesystem: do not back up other filesystems mounted below the include paths"),

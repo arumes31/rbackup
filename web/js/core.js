@@ -147,6 +147,12 @@ export function healthText(x) {
 }
 // Agent clock differs from the server by more than 30 s (breaks schedules and log times).
 export const skewed = (x) => !!(x && Math.abs(x.skew) > 30);
+// "~42 days" when free space shrinks, else a short reason.
+export function forecastText(f) {
+  if (!f || f.samples < 3) return "not enough data";
+  if (f.days_until_full === null || f.days_until_full === undefined) return "not shrinking";
+  return `~${f.days_until_full} days`;
+}
 export function nextRun(h) {
   if (h.paused) return "Disabled";
   if (!h.schedule) return "Not scheduled";

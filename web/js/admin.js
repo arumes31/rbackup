@@ -1,4 +1,4 @@
-import { render, el, icon, st, api, act, fmtBytes, fmtTime, ago, dur, isAdmin, snapId, enc, jst, autoRefresh, field, card, lines, unlines, stopRefresh, S } from "./core.js";
+import { render, el, icon, st, api, act, forecastText, fmtBytes, fmtTime, ago, dur, isAdmin, snapId, enc, jst, autoRefresh, field, card, lines, unlines, stopRefresh, S } from "./core.js";
 import { ribbon, grid } from "./ui.js";
 
 // ---------- health ----------
@@ -18,7 +18,11 @@ export async function pageHealth() {
     el("div", { class: "cards" },
       card("Backup disk free", fmtBytes(h.disk.free), h.disk.total ? el("div", { class: "bar" }, el("div", { style: `width:${(100 * used / h.disk.total).toFixed(1)}%` })) : null),
       card("Repository", fmtBytes(h.disk.repo)),
-      card("Last chunk verify", lv ? `${lv.checked}/${lv.total}` : "never", lv ? el("div", {}, st(lv.bad ? "failed" : "success", `${lv.bad} bad · ${ago(lv.ts)}`)) : null)),
+      card("Last chunk verify", lv ? `${lv.checked}/${lv.total}` : "never", lv ? el("div", {}, st(lv.bad ? "failed" : "success", `${lv.bad} bad · ${ago(lv.ts)}`)) : null),
+      card("Disk full in", forecastText(h.forecast), el("div", { class: "muted" }, h.forecast && h.forecast.free_change_per_day !== undefined
+        ? `free space ${h.forecast.free_change_per_day < 0 ? "−" : "+"}${fmtBytes(Math.abs(h.forecast.free_change_per_day))} per day (${h.forecast.samples} daily samples)` : "needs 3 daily samples")),
+      card("Storage", `${h.packs.chunks} chunks in ${h.packs.packs} packs`, h.bad_chunks
+        ? el("div", {}, st("warning", `${h.bad_chunks} damaged chunks removed, re-uploaded by the next backups`)) : el("div", { class: "muted" }, "no damaged chunks pending"))),
     el("h2", {}, "Maintenance sessions (retention, GC, chunk verification, test restores)"),
     grid(h.maintenance, [["#", (m) => m.id, "num"], ["Status", (m) => st(jst(m))], ["Start time", (m) => fmtTime(m.started || m.created)],
       ["Duration", (m) => dur(m.started, m.finished)], ["Details", (m) => el("span", { class: "muted" }, m.error || m.progress || "")]],

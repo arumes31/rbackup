@@ -22,6 +22,9 @@ pub enum Command {
         /// read from a btrfs/ZFS/LVM snapshot of each filesystem where possible
         #[serde(default)]
         fs_snapshot: bool,
+        /// also dump each Postgres database on its own (pg_dump -Fc) for selective restores
+        #[serde(default)]
+        per_db_dumps: bool,
     },
     /// Restore entries (fetched from /api/agent/job/<job>/entries) below `target`
     /// ("" = original location). overwrite: skip | overwrite | rename
@@ -46,6 +49,11 @@ pub enum Command {
         job: i64,
         engine: String,
         container: String,
+        /// pgrestore: target database (must exist) and optionally one table ([schema.]table)
+        #[serde(default)]
+        database: String,
+        #[serde(default)]
+        table: String,
     },
     Detect {
         job: i64,
