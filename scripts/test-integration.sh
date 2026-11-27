@@ -335,6 +335,8 @@ echo "backup survived 15 s without network"
 chaos_files c3
 B=$(capi POST /api/hosts/testhost/run -d '{"full":false}' | docker exec -i $P-cli jq .job)
 wait_read $B 80
+# kill only once a checkpoint exists (progress is now reported before the first one)
+for i in $(seq 120); do docker exec $P-agent test -s /var/lib/rbackup/checkpoint.json.zst && break; sleep 0.5; done
 docker exec $P-agent pkill -x rbackup
 [ "$(wait_done $B)" = failed ] || { echo "FAIL: killed agent's job not failed"; exit 1; }
 job_field $B .error | grep -q "agent restarted" || { job_field $B .error; echo "FAIL: wrong error for a killed agent"; exit 1; }
