@@ -78,7 +78,12 @@ The UI is laid out like a backup console. Views update live: the server pushes a
 
 - **Home → Jobs · Backup:** one backup job per host, showing status, last result, next run, restore points and sizes. The ribbon has Start, Active Full, Stop, Retry, Edit, Disable/Enable, Delete, Update agent, Detect DBs, Enroll token and Add host. The details pane shows the selected host's last or current session: a progress bar, summary, data and status, and the action log.
 - **Home → Backups · Disk:** restore points per host. **Last 24 hours:** running, successful, warning and failed sessions.
-- **History:** all sessions, filterable by type (backup, restore, maintenance, other) and by text.
+- **History:** all sessions, filterable by type (backup, restore, maintenance, other) and by text. **Calendar:** each day's backups coloured by the worst result, planned runs for the days ahead; a day opens its sessions.
+- **Console:** breadcrumbs, back/forward buttons, a compact (icons-only) ribbon, light/dark/automatic theme, sortable grid columns and a resizable split between grid and details (all remembered in the browser). Tick several hosts on the job grid for bulk Start, Update agent, Disable or Enable. The navigation tree works with the arrow keys.
+- **Banners:** disk full within 30 days, repository key never exported, agents older than the server, a newer server version (reload), live updates disconnected.
+- **Session details:** log filter (warnings, errors) and search, a "Follow log" switch, live read/upload sparklines while a session runs, warning paths that open the folder in the restore point, and maintenance runs shown as phases (retention, GC, packing, verification, test restores).
+- **Charts:** per host (restore point size and new data, duration, files) and for the repository (growth, free disk and the trend until the disk is full), plus deduplication and compression ratios on Health.
+- **Alerts:** acknowledge with a note, a detail page per alert with links to its session or host.
 - **Restore wizards:** file restore goes through restore point → target → options → summary. Database restore goes through dump → target → typed confirmation → summary.
 - **Enroll command:** uses `RBACKUP_AGENT_URL`, or `http://$RBACKUP_LISTEN` when that is not a wildcard address. Agents can then enroll even when the UI is opened through a reverse proxy with SSO in front (`https://rbackup.example.com`, behind sso on the proxy-host Nginx Proxy Manager).
 - **Host pages:**
@@ -89,6 +94,8 @@ The UI is laid out like a backup console. Views update live: the server pushes a
 - **Restore point browser:**
   - folders, search and per-entry metadata;
   - download a file, or a folder as `.tar.zst` or `.zip`;
+  - preview text files and images (PDF in a new tab; HTML and SVG are shown as text, never rendered), and every version of a file across the restore points with download or restore of any version;
+  - pick items in several folders (the selection is kept while browsing, with its size) and restore them together; restore history per host on its Restores tab;
   - restore selected paths to the original location or an alternate directory, on the same host or another one, with an overwrite policy; optionally without owner/permissions/extended attributes, or as a dry run that only lists what would happen. Progress shows bytes, percentage and time left;
   - load a DB dump into a container or native service, after a typed confirmation; a per-database dump restores one database (which must exist) or a single table of it.
   - single files download with HTTP range support, so interrupted downloads resume (`curl -C -`); folder archives are generated on the fly and are not resumable.
@@ -141,7 +148,9 @@ docker build -t rbackup:test . && sh scripts/test-integration.sh   # Git Bash on
 ```
 
 The web UI is plain ES modules in `web/js/` (no build step), embedded into the binary and served at `/js/<name>`.
-`tests/ui/` holds Playwright tests (grid, wizards, roles); the integration script runs them in the
+`web/js/util.js` holds the DOM-free helpers; `tests/ui/unit/` tests them with `node --test` and ESLint
+(`eslint.config.mjs`) checks `web/js` (both in CI, job "web UI").
+`tests/ui/` holds Playwright tests (grid, wizards, roles, console features); the integration script runs them in the
 Playwright Docker image against its test environment.
 
 CI runs on the self-hosted `docker-x64` runners: fmt, clippy, tests, cargo-deny, image build, end-to-end test and Trivy. On `main` it also publishes `ghcr.io/arumes31/rbackup`.

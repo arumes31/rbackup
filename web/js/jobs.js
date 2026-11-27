@@ -1,13 +1,29 @@
-import { SEL, render, el, icon, statusIcon, kind, st, api, toast, act, fmtBytes, fmtTime, ago, now, dur, isAdmin, snapId, enc, active, jst, nextRun, outdated, healthText, skewed, autoRefresh, field, card, lines, unlines, stopRefresh, S } from "./core.js";
-import { ribbon, renderNav, dialog, grid, stopJob, hostRibbon } from "./ui.js";
+import { SEL, render, el, icon, statusIcon, kind, st, api, toast, act, fmtBytes, fmtTime, ago, now, dur, isAdmin, snapId, enc, active, jst, secs, nextRun, outdated, healthText, skewed, autoRefresh, field, card, lines, unlines, stopRefresh, dashboard, S } from "./core.js";
+import { ribbon, renderNav, dialog, grid, stopJob, hostRibbon, splitView, bulk, setPaused } from "./ui.js";
+import { lineChart, timeFmt } from "./charts.js";
+import { dayOf } from "./util.js";
+
+// Hosts ticked on the home grid for bulk actions.
+const bulkSel = new Set();
+function bulkRibbon(hosts) {
+  const names = [...bulkSel].filter((n) => hosts.some((h) => h.name === n));
+  if (!names.length) return null;
+  const a = isAdmin();
+  return [`Selected hosts (${names.length})`, [
+    { icon: "play", label: "Start all", off: !a, on: () => bulk(names, "Start", (n) => api("POST", `/api/hosts/${enc(n)}/run`, { full: false })) },
+    { icon: "download", label: "Update agents", off: !a, on: () => bulk(names, "Update agent", (n) => api("POST", `/api/hosts/${enc(n)}/update-agent`)) },
+    { icon: "power", label: "Disable all", off: !a, on: () => bulk(names, "Disable", (n) => setPaused(n, true)) },
+    { icon: "power", label: "Enable all", off: !a, on: () => bulk(names, "Enable", (n) => setPaused(n, false)) },
+    { icon: "stop", label: "Clear selection", on: () => { bulkSel.clear(); pageHome(); } },
+  ]];
+}
 import { session } from "./session.js";
 
 // ---------- home: backup jobs grid ----------
 export async function pageHome() {
   const g = S.GEN;
-  const d = await api("GET", "/api/dashboard");
+  const d = await dashboard();
   if (g !== S.GEN) return;
-  S.DASH = d;
   renderNav();
   const hosts = d.hosts;
   if (!hosts.some((h) => h.name === SEL.host)) SEL.host = hosts.length ? hosts[0].name : null;
@@ -19,25 +35,28 @@ export async function pageHome() {
     if (!id) { bottom.replaceChildren(el("div", { class: "empty" }, h ? "No sessions yet for this job." : "Select a job.")); return; }
     try { const j = await api("GET", "/api/jobs/" + id); if (tok === S.SELTOK) bottom.replaceChildren(session(j)); } catch (_) { /* toast shown */ }
   };
-  const pick = (h) => { SEL.host = h.name; ribbon(hostRibbon(h)); fillDetails(h); };
+  const rb = (h) => ribbon([...hostRibbon(h), bulkRibbon(hosts)]);
+  const pick = (h) => { SEL.host = h.name; rb(h); fillDetails(h); };
   const table = grid(hosts, [
-    ["Name", (h) => el("span", { class: "nm" }, icon("host"), h.name)],
+    ["", (h) => el("input", { type: "checkbox", "aria-label": "Select " + h.name, checked: bulkSel.has(h.name), onclick: (ev) => ev.stopPropagation(),
+      onchange: (ev) => { if (ev.target.checked) bulkSel.add(h.name); else bulkSel.delete(h.name); rb(hosts.find((x) => x.name === SEL.host) || null); } }), null, false],
+    ["Name", (h) => el("span", { class: "nm" }, icon("host"), h.name), null, (h) => h.name],
     ["Type", () => "Linux agent backup"],
     ["Status", (h) => (h.status.active ? st("running", h.status.active.progress || "Pending") : h.paused ? st("paused", "Disabled") : !h.enrolled ? st("idle", "Not enrolled") : h.status.online ? "Stopped" : st("warning", "Agent offline"))],
     ["Last result", (h) => (h.status.last_job ? st(h.status.last_job.status) : "–")],
-    ["Last success", (h) => ago(h.status.last_ok)],
+    ["Last success", (h) => ago(h.status.last_ok), null, (h) => -(h.status.last_ok || 0)],
     ["Next run", (h) => nextRun(h)],
-    ["Restore points", (h) => h.snapshots, "num"],
-    ["Latest size", (h) => fmtBytes(h.size), "num"],
-    ["Stored (new data)", (h) => fmtBytes(h.stored), "num"],
+    ["Restore points", (h) => h.snapshots, "num", (h) => h.snapshots],
+    ["Latest size", (h) => fmtBytes(h.size), "num", (h) => h.size || 0],
+    ["Stored (new data)", (h) => fmtBytes(h.stored), "num", (h) => h.stored || 0],
     ["Agent", (h) => outdated(h) ? el("span", { title: `Server is ${S.ME.version}: use Update agent` }, st("warning", h.agent_version))
       : skewed(h.health) ? el("span", { title: `Agent clock is ${h.health.skew} s off` }, st("warning", h.agent_version))
       : el("span", { class: "muted" }, h.agent_version || "–")],
-  ], { key: (h) => h.name, selected: SEL.host, onSelect: pick, open: (h) => (location.hash = "#/host/" + enc(h.name)), empty: "No backup jobs yet. Press Add host." });
+  ], { id: "home", key: (h) => h.name, selected: SEL.host, onSelect: pick, open: (h) => (location.hash = "#/host/" + enc(h.name)), empty: "No backup jobs yet. Press Add host." });
   const sel = hosts.find((h) => h.name === SEL.host) || null;
-  ribbon(hostRibbon(sel));
+  rb(sel);
   const lv = d.last_verify;
-  if (!render(g, el("div", { class: "split" },
+  if (!render(g, splitView(
     el("div", { class: "top" },
       el("div", { class: "viewhead" }, el("h1", {}, "Jobs · Backup"),
         el("span", { class: "muted" }, `${hosts.filter((h) => h.status.state === "green").length} of ${hosts.length} OK · last verify ${lv ? `${lv.bad} bad / ${lv.checked} (${ago(lv.ts)})` : "never"}`)),
@@ -50,9 +69,8 @@ export async function pageHome() {
 // ---------- backups (restore points per host) ----------
 export async function pageBackups() {
   const g = S.GEN;
-  const d = await api("GET", "/api/dashboard");
+  const d = await dashboard();
   if (g !== S.GEN) return;
-  S.DASH = d;
   renderNav();
   if (!d.hosts.some((h) => h.name === SEL.host)) SEL.host = d.hosts.length ? d.hosts[0].name : null;
   const sel = () => d.hosts.find((h) => h.name === SEL.host);
@@ -68,13 +86,13 @@ export async function pageBackups() {
   render(g, el("div", { class: "page", style: "padding:0" },
     el("div", { class: "viewhead" }, el("h1", {}, "Backups · Disk"), el("span", { class: "muted" }, `Repository ${fmtBytes(d.disk.repo)} · ${fmtBytes(d.disk.free)} free`)),
     grid(d.hosts, [
-      ["Job / host", (h) => el("span", { class: "nm" }, icon("host"), h.name)],
-      ["Restore points", (h) => h.snapshots, "num"],
-      ["Last success", (h) => (h.status.last_ok ? fmtTime(h.status.last_ok) : "never")],
-      ["Latest size", (h) => fmtBytes(h.size), "num"],
-      ["Stored (new data)", (h) => fmtBytes(h.stored), "num"],
+      ["Job / host", (h) => el("span", { class: "nm" }, icon("host"), h.name), null, (h) => h.name],
+      ["Restore points", (h) => h.snapshots, "num", (h) => h.snapshots],
+      ["Last success", (h) => (h.status.last_ok ? fmtTime(h.status.last_ok) : "never"), null, (h) => -(h.status.last_ok || 0)],
+      ["Latest size", (h) => fmtBytes(h.size), "num", (h) => h.size || 0],
+      ["Stored (new data)", (h) => fmtBytes(h.stored), "num", (h) => h.stored || 0],
       ["Health", (h) => st(h.status.state, { green: "OK", yellow: "Warning", red: "Failing", paused: "Disabled" }[h.status.state])],
-    ], { key: (h) => h.name, selected: SEL.host, onSelect: (h) => { SEL.host = h.name; rb(); }, open: (h) => (location.hash = "#/host/" + enc(h.name)), empty: "No backups yet." })));
+    ], { id: "backups", key: (h) => h.name, selected: SEL.host, onSelect: (h) => { SEL.host = h.name; rb(); }, open: (h) => (location.hash = "#/host/" + enc(h.name)), empty: "No backups yet." })));
   stopRefresh();
 }
 
@@ -89,6 +107,8 @@ export async function pageHistory(q) {
   if (f) rows = rows.filter((j) => (active(j) || (j.finished || j.created) > since) &&
     (f === "24h" || (f === "running" ? active(j) : f === "failed" ? ["failed", "missed"].includes(j.status) : j.status === f)));
   if (k) rows = rows.filter((j) => (k === "other" ? OTHER.includes(j.kind) : j.kind === k));
+  const day = q.get("d");
+  if (day) rows = rows.filter((j) => dayOf(j.started || j.created) === day);
   const term = q.get("q") || "";
   if (term) rows = rows.filter((j) => `${j.host} ${j.kind} ${j.status} ${j.error || ""}`.toLowerCase().includes(term.toLowerCase()));
   if (!rows.some((j) => j.id === SEL.job)) SEL.job = rows.length ? rows[0].id : null;
@@ -103,23 +123,23 @@ export async function pageHistory(q) {
     { icon: "stop", label: "Stop", off: !isAdmin() || !j || !active(j), on: () => stopJob(j.id) },
     { icon: "host", label: "Show job", off: !j || j.host === "-", href: j && j.host !== "-" ? "#/host/" + enc(j.host) : null },
   ]]]);
-  const title = f ? { "24h": "Last 24 hours", running: "Running", success: "Success", warning: "Warning", failed: "Failed" }[f] : k ? `Jobs · ${k[0].toUpperCase() + k.slice(1)}` : "All sessions";
+  const title = day ? `Sessions on ${day}` : f ? { "24h": "Last 24 hours", running: "Running", success: "Success", warning: "Warning", failed: "Failed" }[f] : k ? `Jobs · ${k[0].toUpperCase() + k.slice(1)}` : "All sessions";
   const search = el("input", { type: "search", placeholder: "Filter sessions…", "aria-label": "Filter sessions", value: term,
     onchange: () => { q.set("q", search.value); location.hash = "#/history?" + q.toString(); } });
   rb(rows.find((j) => j.id === SEL.job));
-  render(g, el("div", { class: "split" },
+  render(g, splitView(
     el("div", { class: "top" },
       el("div", { class: "viewhead" }, el("h1", {}, title), el("span", { class: "muted" }, `${rows.length} sessions`), search),
       grid(rows, [
         ["Job", (j) => el("span", { class: "nm" }, icon(j.kind === "restore" || j.kind === "dbrestore" ? "restore" : j.kind === "maintenance" ? "shield" : "job"), j.host)],
         ["Session type", (j) => kind(j.kind)],
         ["Status", (j) => st(jst(j))],
-        ["Start time", (j) => fmtTime(j.started || j.created)],
-        ["End time", (j) => fmtTime(j.finished)],
-        ["Duration", (j) => dur(j.started, j.finished || (j.status === "running" ? now() : 0))],
-        ["Transferred", (j) => (j.bytes_new ? fmtBytes(j.bytes_new) : "–"), "num"],
+        ["Start time", (j) => fmtTime(j.started || j.created), null, (j) => -(j.started || j.created || 0)],
+        ["End time", (j) => fmtTime(j.finished), null, (j) => -(j.finished || 0)],
+        ["Duration", (j) => dur(j.started, j.finished || (j.status === "running" ? now() : 0)), null, (j) => (j.started ? (j.finished || now()) - j.started : null)],
+        ["Transferred", (j) => (j.bytes_new ? fmtBytes(j.bytes_new) : "–"), "num", (j) => j.bytes_new || 0],
         ["Details", (j) => el("span", { class: "muted" }, (j.error || j.progress || "").slice(0, 120))],
-      ], { key: (j) => j.id, selected: SEL.job, onSelect: (j) => { SEL.job = j.id; rb(j); fill(j.id); }, open: (j) => (location.hash = "#/job/" + j.id), empty: "No sessions match." })),
+      ], { id: "history", key: (j) => j.id, selected: SEL.job, onSelect: (j) => { SEL.job = j.id; rb(j); fill(j.id); }, open: (j) => (location.hash = "#/job/" + j.id), empty: "No sessions match." })),
     bottom));
   fill(SEL.job);
   autoRefresh(() => pageHistory(q), 8000, g);
@@ -149,8 +169,8 @@ export async function pageHost(name, tab) {
   if (g !== S.GEN) return;
   const s = h.status;
   ribbon(hostRibbon(Object.assign({ name }, h)));
-  const tabs = el("div", { class: "tabs" }, ...[["snapshots", "Restore points"], ["jobs", "Sessions"], ["config", "Job settings"], ["dbs", "Databases & services"]].map(([k, t]) =>
-    el("a", { href: `#/host/${enc(name)}/${k}`, class: k === tab ? "on" : "" }, t)));
+  const tabs = el("div", { class: "tabs", role: "tablist" }, ...[["snapshots", "Restore points"], ["charts", "Charts"], ["jobs", "Sessions"], ["restores", "Restores"], ["config", "Job settings"], ["dbs", "Databases & services"]].map(([k, t]) =>
+    el("a", { href: `#/host/${enc(name)}/${k}`, class: k === tab ? "on" : "", role: "tab", "aria-selected": k === tab ? "true" : "false" }, t)));
   const info = el("div", { class: "cards" },
     card("Agent", h.enrolled ? (s.online ? "Online" : "Offline") : "Not enrolled", el("div", { class: "muted" }, `${h.agent_hostname || ""} ${h.agent_version || ""} · seen ${ago(h.last_seen)}`),
       outdated(h) ? el("div", {}, st("warning", `outdated (server ${S.ME.version})`)) : null),
@@ -163,7 +183,9 @@ export async function pageHost(name, tab) {
     s.active ? card("Active session", st("running", s.active.kind), el("div", { class: "muted" }, s.active.progress || "pending")) : null);
   let body;
   if (tab === "snapshots") body = await hostSnapshots(name);
+  else if (tab === "charts") body = await hostCharts(name);
   else if (tab === "jobs") body = await hostJobs(name);
+  else if (tab === "restores") body = await hostRestores(name);
   else if (tab === "config") body = hostConfig(name, h);
   else body = hostDbs(name, h);
   if (!render(g, el("div", { class: "page" }, el("h1", {}, statusIcon(s.state), name, el("span", { class: "muted" }, "· Linux agent backup")), info, tabs, body))) return;
@@ -171,13 +193,48 @@ export async function pageHost(name, tab) {
   if (tab !== "config" && s.active) autoRefresh(() => pageHost(name, tab), 5000, g); else stopRefresh();
 }
 
+// Size, new data and duration of the host's restore points over time.
+export async function hostCharts(name) {
+  const snaps = (await api("GET", `/api/hosts/${enc(name)}/snapshots`)).slice().reverse(); // oldest first
+  if (snaps.length < 2) return el("div", { class: "empty" }, "Charts need at least two restore points.");
+  const xs = snaps.map((s) => s.finished || s.started);
+  const day = timeFmt(xs);
+  return el("div", { class: "charts" },
+    lineChart({ title: "Restore point size and new data", xs, fmt: fmtBytes, xfmt: day, series: [
+      { name: "Size", values: snaps.map((s) => s.size || 0), color: "var(--blue)" },
+      { name: "New data", values: snaps.map((s) => s.bytes_new || 0), color: "var(--accent)" }] }),
+    lineChart({ title: "Backup duration", xs, fmt: (v) => secs(Math.round(v)), xfmt: day, series: [
+      { name: "Duration", values: snaps.map((s) => Math.max(0, (s.finished || 0) - (s.started || 0))), color: "var(--yellow)" }] }),
+    lineChart({ title: "Files", xs, fmt: (v) => String(Math.round(v)), xfmt: day, series: [
+      { name: "Files", values: snaps.map((s) => s.files || 0), color: "var(--grey)" }] }));
+}
+
+// File and database restores to or from this host.
+export async function hostRestores(name) {
+  const list = (await api("GET", "/api/jobs?limit=1000")).filter((j) => {
+    if (j.kind !== "restore" && j.kind !== "dbrestore") return false;
+    let p = {};
+    try { p = JSON.parse(j.params); } catch (_) { /* ignore */ }
+    j.p = p;
+    return j.host === name || p.src_host === name;
+  });
+  return grid(list, [
+    ["When", (j) => fmtTime(j.started || j.created), null, (j) => -(j.started || j.created || 0)],
+    ["Type", (j) => kind(j.kind)], ["Status", (j) => st(jst(j))],
+    ["From", (j) => `${j.p.src_host || "?"} · ${j.p.snapshot ? snapId(j.p.snapshot) : "?"}`],
+    ["To", (j) => `${j.host}:${j.kind === "dbrestore" ? (j.p.container || "native") + (j.p.database ? "/" + j.p.database : "") : j.p.target || "original location"}`],
+    ["Items", (j) => el("span", { class: "trunc mono", title: (j.p.paths || [j.p.path]).join("\n") }, (j.p.paths || [j.p.path]).filter(Boolean).join(", "))],
+    ["By", (j) => j.user || "–"],
+  ], { id: "restores", key: (j) => j.id, open: (j) => (location.hash = "#/job/" + j.id), onSelect: () => {}, empty: "No restores yet." });
+}
+
 export async function hostJobs(name) {
   const list = await api("GET", "/api/jobs?host=" + enc(name));
   return grid(list, [
-    ["#", (j) => j.id, "num"], ["Session type", (j) => kind(j.kind)], ["Status", (j) => st(jst(j))],
-    ["Start time", (j) => fmtTime(j.started || j.created)], ["Duration", (j) => dur(j.started, j.finished)],
-    ["Transferred", (j) => (j.bytes_new ? fmtBytes(j.bytes_new) : "–"), "num"], ["Details", (j) => el("span", { class: "muted" }, (j.error || j.progress || "").slice(0, 120))],
-  ], { key: (j) => j.id, open: (j) => (location.hash = "#/job/" + j.id), onSelect: () => {}, empty: "No sessions yet." });
+    ["#", (j) => j.id, "num", (j) => j.id], ["Session type", (j) => kind(j.kind)], ["Status", (j) => st(jst(j))],
+    ["Start time", (j) => fmtTime(j.started || j.created), null, (j) => -(j.started || j.created || 0)], ["Duration", (j) => dur(j.started, j.finished), null, (j) => (j.started && j.finished ? j.finished - j.started : null)],
+    ["Transferred", (j) => (j.bytes_new ? fmtBytes(j.bytes_new) : "–"), "num", (j) => j.bytes_new || 0], ["Details", (j) => el("span", { class: "muted" }, (j.error || j.progress || "").slice(0, 120))],
+  ], { id: "hostjobs", key: (j) => j.id, open: (j) => (location.hash = "#/job/" + j.id), onSelect: () => {}, empty: "No sessions yet." });
 }
 
 export async function hostSnapshots(name) {
@@ -185,9 +242,9 @@ export async function hostSnapshots(name) {
   return grid(snaps, [
     ["Restore point", (sn) => el("a", { class: "nm", href: `#/snap/${enc(name)}/${enc(sn.id)}?/` }, icon(sn.kind === "full" ? "full" : "restore"), snapId(sn.id))],
     ["Type", (sn) => (sn.kind === "full" ? "Full" : "Increment")],
-    ["Duration", (sn) => dur(sn.started, sn.finished)],
-    ["Files", (sn) => sn.files, "num"], ["Size", (sn) => fmtBytes(sn.size), "num"], ["New data", (sn) => fmtBytes(sn.bytes_new), "num"],
-    ["DB dumps", (sn) => sn.dbs, "num"], ["Warnings", (sn) => sn.warnings, "num"],
+    ["Duration", (sn) => dur(sn.started, sn.finished), null, (sn) => sn.finished - sn.started],
+    ["Files", (sn) => sn.files, "num", (sn) => sn.files], ["Size", (sn) => fmtBytes(sn.size), "num", (sn) => sn.size || 0], ["New data", (sn) => fmtBytes(sn.bytes_new), "num", (sn) => sn.bytes_new || 0],
+    ["DB dumps", (sn) => sn.dbs, "num", (sn) => sn.dbs], ["Warnings", (sn) => sn.warnings, "num", (sn) => sn.warnings],
     ["Test restore", (sn) => (sn.verify ? st(/^ok/i.test(sn.verify) ? "success" : "failed", el("span", { class: "trunc", title: sn.verify }, sn.verify)) : "–")],
     ["", (sn) => {
       const i = snaps.indexOf(sn);
@@ -197,7 +254,7 @@ export async function hostSnapshots(name) {
         snaps[i + 1] ? el("button", { class: "icon", title: "Compare with the previous restore point", "aria-label": "Compare", onclick: () => (location.hash = `#/diff/${enc(name)}/${enc(snaps[i + 1].id)}/${enc(sn.id)}`) }, icon("compare")) : null,
         isAdmin() ? el("button", { class: "icon", title: "Delete this restore point", "aria-label": "Delete", onclick: () => confirmDelete(name, sn.id) }, icon("trash")) : null);
     }],
-  ], { key: (sn) => sn.id, open: (sn) => (location.hash = `#/snap/${enc(name)}/${enc(sn.id)}?/`), onSelect: () => {}, empty: "No restore points yet." });
+  ], { id: "snaps", key: (sn) => sn.id, open: (sn) => (location.hash = `#/snap/${enc(name)}/${enc(sn.id)}?/`), onSelect: () => {}, empty: "No restore points yet." });
 }
 
 export function confirmDelete(name, id) {

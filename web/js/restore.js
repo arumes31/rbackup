@@ -1,5 +1,59 @@
 import { render, el, icon, api, act, fmtBytes, fmtTime, isAdmin, snapId, enc, field, hostNames, stopRefresh, S } from "./core.js";
-import { ribbon, wizard, grid } from "./ui.js";
+import { ribbon, wizard, grid, dialog } from "./ui.js";
+
+// Items picked for a restore, per restore point; kept while browsing other folders.
+const baskets = new Map();
+const basketOf = (host, id) => {
+  const k = host + "/" + id;
+  if (!baskets.has(k)) baskets.set(k, new Set());
+  return baskets.get(k);
+};
+const estimate = (host, id, paths) => api("POST", `/api/snapshots/${enc(host)}/${enc(id)}/estimate`, { paths });
+const estimateText = (e) => `${e.files} files, ${e.dirs} folders, ${fmtBytes(e.bytes)}`;
+
+const IMAGE = /\.(png|jpe?g|gif|webp|bmp|ico)$/i;
+const PDF = /\.pdf$/i;
+const previewUrl = (host, id, path) => `/api/snapshots/${enc(host)}/${enc(id)}/preview?path=${enc(path)}`;
+
+// Look at a file without restoring it: text (first 512 KiB) and images in a dialog, PDFs in a
+// new tab. The server never serves HTML or SVG as such.
+async function preview(host, id, path) {
+  const url = previewUrl(host, id, path);
+  if (PDF.test(path)) { window.open(url, "_blank", "noopener"); return; }
+  let body;
+  if (IMAGE.test(path)) body = el("img", { src: url, alt: path, class: "preview-img" });
+  else {
+    const r = await fetch(url, { headers: { "x-rbackup": "1" } });
+    const text = await r.text();
+    if (!r.ok) { act(async () => { throw new Error(text || r.statusText); }).catch(() => {}); return; }
+    body = el("pre", { class: "log preview-text" }, text);
+  }
+  dialog("Preview · " + path.split("/").pop(), [el("p", { class: "muted mono" }, path), body], null, async () => {});
+}
+
+// Every version of one path across the host's restore points (newest first).
+async function versions(host, path) {
+  const list = await act(() => api("GET", `/api/hosts/${enc(host)}/history?path=${enc(path)}`));
+  const a = isAdmin();
+  const rows = list.map((v, i) => {
+    const older = list.slice(i + 1).find((x) => x.exists);
+    v.change = !v.exists ? "missing" : !older ? "first seen" : older.hash === v.hash ? "unchanged" : "changed";
+    return v;
+  });
+  dialog("Versions · " + path, [
+    el("p", { class: "muted" }, `${rows.filter((v) => v.change === "changed" || v.change === "first seen").length} different versions in ${rows.length} restore points`),
+    grid(rows, [
+      ["Restore point", (v) => snapId(v.snapshot)],
+      ["Change", (v) => (v.change === "changed" || v.change === "first seen" ? el("b", {}, v.change) : el("span", { class: "muted" }, v.change))],
+      ["Size", (v) => (v.exists ? fmtBytes(v.size) : "–"), "num"],
+      ["Modified", (v) => (v.exists ? fmtTime(v.mtime) : "–")],
+      ["", (v) => (v.exists && a ? el("span", { class: "row", style: "flex-wrap:nowrap;gap:4px" },
+        el("a", { class: "btn ghost", href: `/api/snapshots/${enc(host)}/${enc(v.snapshot)}/download?path=${enc(path)}`, title: "Download this version", "aria-label": "Download this version" }, icon("download")),
+        el("button", { type: "button", class: "ghost", onclick: () => { $dlgClose(); restoreWizard(host, v.snapshot, [path]); } }, "Restore…")) : "")],
+    ], { empty: "Not found in any restore point." }),
+  ], null, async () => {});
+}
+const $dlgClose = () => document.querySelector("#dlg").close();
 
 // ---------- restore point browser (file-level restore) ----------
 export async function pageSnap(host, id, path) {
@@ -7,7 +61,7 @@ export async function pageSnap(host, id, path) {
   path = path || "/";
   const [info, ls] = await Promise.all([api("GET", `/api/snapshots/${enc(host)}/${enc(id)}`), api("GET", `/api/snapshots/${enc(host)}/${enc(id)}/ls?path=${enc(path)}`)]);
   if (g !== S.GEN) return;
-  const selected = new Set();
+  const selected = basketOf(host, id);
   const parts = path.split("/").filter(Boolean);
   const href = (p) => `#/snap/${enc(host)}/${enc(id)}?${p.split("/").map(enc).join("/") || "/"}`;
   const crumbs = el("span", { class: "crumbs" }, el("a", { href: href("/") }, host + ":/"),
@@ -17,6 +71,7 @@ export async function pageSnap(host, id, path) {
   ribbon([
     ["Restore", [
       { icon: "restore", label: "Restore…", off: !a, on: () => restoreWizard(host, id, selected.size ? [...selected] : [path]) },
+      { icon: "basket", label: "Clear selection", off: !selected.size, on: () => { selected.clear(); pageSnap(host, id, path); } },
     ]],
     ["Copy to", [
       { icon: "download", label: "Folder .zip", off: !a, href: a ? dl(path, "zip") : null },
@@ -37,8 +92,20 @@ export async function pageSnap(host, id, path) {
   q.addEventListener("keydown", (e) => { if (e.key === "Enter") doSearch(); });
   const dbs = info.dbs || [];
   const ctrs = info.containers || [];
+  // Selection bar: what is picked across folders, with its size.
+  const basketBar = el("div", { class: "basket", "aria-live": "polite" });
+  const drawBasket = async () => {
+    if (!selected.size) { basketBar.replaceChildren(el("span", { class: "muted" }, "Tick entries (in any folder) to restore only those; otherwise the current folder is restored.")); return; }
+    const items = [...selected];
+    basketBar.replaceChildren(icon("basket"), el("b", {}, `${items.length} selected`), el("span", { class: "muted est" }, "…"),
+      el("details", {}, el("summary", {}, "show"), el("div", { class: "mono warnlist" }, items.map((p) => el("div", {}, p)))),
+      a ? el("button", { type: "button", onclick: () => restoreWizard(host, id, items) }, "Restore selected…") : null,
+      el("button", { type: "button", class: "ghost", onclick: () => { selected.clear(); pageSnap(host, id, path); } }, "Clear"));
+    try { const e = await estimate(host, id, items); const s = basketBar.querySelector(".est"); if (s) s.textContent = estimateText(e); } catch (_) { /* toast shown */ }
+  };
   const table = grid(ls.items, [
-    ["", (e) => el("input", { type: "checkbox", "aria-label": "Select " + e.path, onclick: (ev) => ev.stopPropagation(), onchange: (ev) => (ev.target.checked ? selected.add(e.path) : selected.delete(e.path)) })],
+    ["", (e) => el("input", { type: "checkbox", "aria-label": "Select " + e.path, checked: selected.has(e.path), onclick: (ev) => ev.stopPropagation(),
+      onchange: (ev) => { if (ev.target.checked) selected.add(e.path); else selected.delete(e.path); drawBasket(); } }), null, false],
     ["Name", (e) => {
       const nm = e.path.split("/").pop();
       return e.kind === "d" ? el("a", { class: "nm", href: href(e.path) }, icon("folder"), nm)
@@ -49,8 +116,11 @@ export async function pageSnap(host, id, path) {
     ["Owner", (e) => (e.uid !== undefined ? `${e.uid}:${e.gid}` : "")],
     ["Modified", (e) => fmtTime(e.mtime)],
     ...(ctrs.length ? [["Container", (e) => (e.container ? el("span", { class: "muted mono", title: "Used by this container at backup time" }, e.container) : "")]] : []),
-    ["", (e) => (e.kind !== "l" && a ? el("a", { class: "btn ghost", href: dl(e.path, e.kind === "d" ? "" : null), title: e.kind === "d" ? "Download folder as .tar.zst" : "Download file", "aria-label": "Download" }, icon("download")) : "")],
-  ], { key: (e) => e.path, open: (e) => { if (e.kind === "d") location.hash = href(e.path); }, onSelect: () => {}, empty: "Empty folder" });
+    ["", (e) => el("span", { class: "row", style: "flex-wrap:nowrap;gap:2px" },
+      e.kind === "f" && a ? el("button", { type: "button", class: "icon", title: "Preview", "aria-label": "Preview " + e.path, onclick: (ev) => { ev.stopPropagation(); preview(host, id, e.path); } }, icon("eye")) : null,
+      e.kind === "f" ? el("button", { type: "button", class: "icon", title: "All versions of this file", "aria-label": "Versions of " + e.path, onclick: (ev) => { ev.stopPropagation(); versions(host, e.path); } }, icon("clock")) : null,
+      e.kind !== "l" && a ? el("a", { class: "btn ghost", href: dl(e.path, e.kind === "d" ? "" : null), title: e.kind === "d" ? "Download folder as .tar.zst" : "Download file", "aria-label": "Download" }, icon("download")) : null), null, false],
+  ], { id: "snapls", key: (e) => e.path, open: (e) => { if (e.kind === "d") location.hash = href(e.path); }, onSelect: () => {}, empty: "Empty folder" });
   render(g, el("div", { class: "page" },
     el("h1", {}, icon("restore"), `${host} · ${snapId(id)}`),
     el("p", { class: "muted" }, `${info.kind === "full" ? "Full" : "Incremental"} restore point · ${info.entries} entries · parent ${info.parent ? snapId(info.parent) : "none"}`),
@@ -67,8 +137,9 @@ export async function pageSnap(host, id, path) {
     el("div", { class: "row", style: "margin-bottom:8px" }, q, el("button", { class: "ghost", onclick: doSearch }, "Search")),
     results,
     el("h2", {}, crumbs),
-    el("p", { class: "muted" }, "Tick entries and press Restore… to restore only those; otherwise the current folder is restored."),
+    basketBar,
     table));
+  drawBasket();
   stopRefresh();
 }
 
@@ -84,10 +155,12 @@ export async function restoreWizard(host, id, paths) {
   const target = () => (mode.value === "orig" ? "" : tp.value.trim());
   const meta = el("input", { type: "checkbox", checked: true });
   const dry = el("input", { type: "checkbox" });
+  const est = el("p", { class: "muted" }, "Calculating the size…");
+  estimate(host, id, paths).then((e) => { est.textContent = "Size: " + estimateText(e); }).catch(() => { est.textContent = ""; });
   wizard("File restore", [
     { name: "Restore point", title: "Restore point", lead: "These items are restored from the selected restore point.",
       body: el("div", {}, el("dl", { class: "summary" }, el("dt", {}, "Host"), el("dd", {}, host), el("dt", {}, "Restore point"), el("dd", {}, snapId(id))),
-        el("h3", { style: "margin-top:12px" }, `Items (${paths.length})`), el("div", { class: "mono warnlist" }, paths.map((p) => el("div", {}, p)))) },
+        el("h3", { style: "margin-top:12px" }, `Items (${paths.length})`), el("div", { class: "mono warnlist" }, paths.map((p) => el("div", {}, p))), est) },
     { name: "Target", title: "Target", lead: "Choose where to restore the items.", body: el("div", {}, field("Target host", th), field("Restore mode", mode), tpField),
       check: () => { if (mode.value === "alt" && !target().startsWith("/")) throw new Error("target directory must be an absolute path"); } },
     { name: "Options", title: "Options", lead: "Choose how existing files are handled.", body: el("div", {}, field("Existing files", ow),
@@ -95,6 +168,7 @@ export async function restoreWizard(host, id, paths) {
       el("label", { class: "row" }, dry, " Dry run: only list what would be restored, write nothing")) },
   ], () => el("dl", { class: "summary" },
     el("dt", {}, "Source"), el("dd", {}, `${host} · ${snapId(id)}`), el("dt", {}, "Items"), el("dd", {}, paths.join(", ")),
+    el("dt", {}, "Size"), el("dd", {}, est.textContent.replace(/^Size: /, "")),
     el("dt", {}, "Target host"), el("dd", {}, th.value), el("dt", {}, "Target"), el("dd", {}, target() || "original location"),
     el("dt", {}, "Existing files"), el("dd", {}, ow.selectedOptions[0].textContent),
     el("dt", {}, "Metadata"), el("dd", {}, meta.checked ? "owner, permissions, extended attributes" : "not restored (default owner and permissions)"),

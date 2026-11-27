@@ -33,7 +33,7 @@ test("home grid, ribbon and session details", async ({ page }) => {
   await row.focus();
   await page.keyboard.press("Enter");
   await expect(page).toHaveURL(/#\/host\/testhost/);
-  await expect(page.locator(".tabs").getByRole("link", { name: "Restore points" })).toBeVisible();
+  await expect(page.locator(".tabs").getByRole("tab", { name: "Restore points" })).toBeVisible();
 });
 
 test("file restore wizard validates the target and runs the restore", async ({ page }) => {

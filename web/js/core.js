@@ -2,9 +2,11 @@
 // All text goes through textContent (el()), never innerHTML with data.
 
 // Shared state (assigned from several modules, so it lives in one object).
-// core.js imports nothing: other modules run top-level code that needs it evaluated first.
+// core.js imports only util.js (pure, no DOM): other modules run top-level code that needs it evaluated first.
+import { fmtBytes, secs, snapId, forecastText } from "./util.js";
+export { fmtBytes, secs, snapId, forecastText };
 export const hooks = { unauthorized: () => {} }; // set by ui.js (shows the login form)
-export const S = { ME: null, DASH: null, JOBS24: [], GEN: 0, SELTOK: 0, timer: null, live: null, es: null, ws: "home", hash: "#/" };
+export const S = { ME: null, DASH: null, dashAt: 0, dashGen: 0, dashReq: null, JOBS24: [], GEN: 0, SELTOK: 0, timer: null, live: null, es: null, liveDown: false, uiVersion: null, ws: "home", hash: "#/", samples: new Map() };
 // GEN: bumped on every navigation; SELTOK: bumped on every grid selection change;
 // DASH: last /api/dashboard (tree, status bar, home grid); JOBS24: jobs of the last 24 h for the tree counters.
 export const $ = (s) => document.querySelector(s);
@@ -44,6 +46,10 @@ export const ICONS = {
   gear: "M12 9a3 3 0 1 1 0 6 3 3 0 0 1 0-6zM12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9L7 7M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1",
   user: "M12 4a4 4 0 1 1 0 8 4 4 0 0 1 0-8zM4 21c1-4 4-6 8-6s7 2 8 6", mail: "M3 6h18v12H3zM3 7l9 6 9-6",
   list: "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01", up: "M12 19V5M5 12l7-7 7 7", refresh: "M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5",
+  back: "M15 5l-7 7 7 7", forward: "M9 5l7 7-7 7", collapse: "M5 15l7-7 7 7", expand: "M5 9l7 7 7-7",
+  theme: "M12 3a9 9 0 1 0 0 18zM12 3a9 9 0 0 1 0 18", eye: "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM12 9a3 3 0 1 1 0 6 3 3 0 0 1 0-6z",
+  clock: "M12 3a9 9 0 1 1 0 18 9 9 0 0 1 0-18zM12 7v5l3 2", calendar: "M4 6h16v14H4zM4 10h16M8 3v5M16 3v5",
+  check: "M5 12l5 5 9-10", basket: "M3 9h18l-2 11H5zM8 9l4-6 4 6", chart: "M4 20V4M4 20h16M8 16l4-5 3 3 5-7",
 };
 export const SVGNS = "http://www.w3.org/2000/svg";
 export function icon(name) {
@@ -87,6 +93,9 @@ export async function api(method, url, body) {
     headers: Object.assign({ "x-rbackup": "1" }, body !== undefined ? { "Content-Type": "application/json" } : {}),
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
+  // any change (host added, job queued, settings saved) makes the cached dashboard stale
+  // (after the request: a dashboard read while it ran must not be cached either)
+  if (method !== "GET") dashStale();
   if (r.status === 401) { hooks.unauthorized(); throw new Error("login required"); }
   const text = await r.text();
   if (!r.ok) throw new Error(text || r.statusText);
@@ -110,13 +119,6 @@ export async function act(fn, okMsg) {
   try { const r = await fn(); if (okMsg) toast(okMsg); return r; } catch (e) { toast(e.message, true); if (e instanceof Error) e.toasted = true; throw e; }
 }
 
-export const fmtBytes = (n) => {
-  if (n === null || n === undefined) return "–";
-  const u = ["B", "KiB", "MiB", "GiB", "TiB"];
-  let i = 0; n = Number(n);
-  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
-  return (i ? n.toFixed(1) : n) + " " + u[i];
-};
 export const fmtTime = (t) => (t ? new Date(t * 1000).toLocaleString() : "–");
 export const ago = (t) => {
   if (!t) return "never";
@@ -126,11 +128,9 @@ export const ago = (t) => {
   if (s < 172800) return Math.round(s / 3600) + " h ago";
   return Math.round(s / 86400) + " days ago";
 };
-export const secs = (s) => (s < 60 ? s + "s" : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`);
 export const now = () => Math.floor(Date.now() / 1000);
 export const dur = (a, b) => (!a || !b ? "–" : secs(Math.max(0, b - a)));
 export const isAdmin = () => S.ME && S.ME.role === "admin";
-export const snapId = (id) => id.replace(/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/, "$1-$2-$3 $4:$5:$6 UTC");
 export const enc = encodeURIComponent;
 export const active = (j) => ["queued", "running"].includes(j.status);
 export const jst = (j) => (j.status === "queued" ? "queued" : active(j) ? "running" : j.status); // icon key for a session
@@ -147,12 +147,6 @@ export function healthText(x) {
 }
 // Agent clock differs from the server by more than 30 s (breaks schedules and log times).
 export const skewed = (x) => !!(x && Math.abs(x.skew) > 30);
-// "~42 days" when free space shrinks, else a short reason.
-export function forecastText(f) {
-  if (!f || f.samples < 3) return "not enough data";
-  if (f.days_until_full === null || f.days_until_full === undefined) return "not shrinking";
-  return `~${f.days_until_full} days`;
-}
 export function nextRun(h) {
   if (h.paused) return "Disabled";
   if (!h.schedule) return "Not scheduled";
@@ -170,7 +164,9 @@ export function autoRefresh(fn, ms, g) {
   if (g !== undefined && g !== S.GEN) return; // view already left
   clearInterval(S.timer);
   const mine = S.GEN;
-  S.live = () => { if (mine === S.GEN && !document.hidden && !$("#dlg").open) fn(); };
+  // not while someone types in a field of the view: re-rendering would take the focus away
+  const typing = () => { const a = document.activeElement; return !!a && main.contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && a.type !== "checkbox"; };
+  S.live = () => { if (mine === S.GEN && !document.hidden && !$("#dlg").open && !typing()) fn(); };
   S.timer = setInterval(S.live, S.es && S.es.readyState === EventSource.OPEN ? Math.max(ms, 60000) : ms);
 }
 export function stopRefresh() { clearInterval(S.timer); S.live = null; }
@@ -178,4 +174,26 @@ export const field = (label, input) => el("label", {}, el("span", {}, label), in
 export const card = (k, v, extra) => el("div", { class: "card" }, el("div", { class: "k" }, k), el("div", { class: "v" }, v), extra);
 export const lines = (v) => (v || []).join("\n");
 export const unlines = (s) => s.split("\n").map((x) => x.trim()).filter(Boolean);
+// Dashboard shared by tree, status bar, banners and the home/backups views: one request
+// serves every caller within 2 s; live events mark it stale.
+export function dashboard(maxAge = 2000) {
+  if (S.DASH && Date.now() - S.dashAt < maxAge) return Promise.resolve(S.DASH);
+  if (!S.dashReq) {
+    const gen = S.dashGen;
+    const req = api("GET", "/api/dashboard")
+      // a change made while the request ran makes its answer stale: show it, but do not cache it
+      .then((d) => { S.DASH = d; if (gen === S.dashGen) S.dashAt = Date.now(); return d; })
+      .finally(() => { if (S.dashReq === req) S.dashReq = null; });
+    S.dashReq = req;
+  }
+  return S.dashReq;
+}
+export const dashStale = () => { S.dashAt = 0; S.dashGen++; S.dashReq = null; };
+
+// Small UI preferences in localStorage (sort orders, split size, theme, ribbon size).
+export const pref = {
+  get(k, def) { try { const v = localStorage.getItem("rb." + k); return v === null ? def : JSON.parse(v); } catch (_) { return def; } },
+  set(k, v) { try { localStorage.setItem("rb." + k, JSON.stringify(v)); } catch (_) { /* private mode */ } },
+};
+
 export async function hostNames() { return (await act(() => api("GET", "/api/hosts"))).map((h) => h.name); }

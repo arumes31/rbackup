@@ -2,11 +2,14 @@
   "name": "rbackup-ui-tests",
   "private": true,
   "type": "module",
-  "description": "Browser tests of the rbackup web UI; run by scripts/test-integration.sh in the Playwright Docker image",
+  "description": "Browser tests (Playwright), unit tests and lint of the rbackup web UI",
   "scripts": {
-    "test": "playwright test"
+    "test": "playwright test",
+    "unit": "node --test \"unit/*.test.js\"",
+    "lint": "cd ../.. && tests/ui/node_modules/.bin/eslint web/js"
   },
   "devDependencies": {
-    "@playwright/test": "1.64.1"
+    "@playwright/test": "1.64.1",
+    "eslint": "9.39.1"
   }
 }

@@ -1,5 +1,89 @@
 import { render, el, icon, st, api, act, forecastText, fmtBytes, fmtTime, ago, dur, isAdmin, snapId, enc, jst, autoRefresh, field, card, lines, unlines, stopRefresh, S } from "./core.js";
-import { ribbon, grid } from "./ui.js";
+import { ribbon, grid, dialog } from "./ui.js";
+import { lineChart, timeFmt } from "./charts.js";
+
+// Repository size and free disk over the daily samples, with the free-space trend continued
+// until the disk is full (dashed) when it shrinks.
+function growthChart(h) {
+  const rows = h.stats || [];
+  if (rows.length < 2) return el("p", { class: "muted" }, "The growth chart needs two daily samples (one per maintenance run).");
+  const xs = rows.map((r) => r.ts);
+  const series = [
+    { name: "Repository", values: rows.map((r) => r.repo), color: "var(--blue)" },
+    { name: "Free disk", values: rows.map((r) => r.free), color: "var(--accent)" },
+  ];
+  const f = h.forecast || {};
+  if (f.days_until_full !== null && f.days_until_full !== undefined && f.free_change_per_day < 0) {
+    const last = rows[rows.length - 1];
+    const end = last.ts + Math.min(f.days_until_full, 365) * 86400;
+    xs.push(end);
+    series[0].values.push(null);
+    series[1].values.push(null);
+    series.push({ name: `Free disk trend (full in ~${f.days_until_full} days)`, values: [...rows.map(() => null), Math.max(0, last.free + f.free_change_per_day * Math.min(f.days_until_full, 365))], color: "var(--red)", dash: "5 4" });
+    // the trend line starts at the last sample
+    series[2].values[rows.length - 1] = last.free;
+  }
+  // polylines skip missing values: keep only the defined points per series
+  const clean = series.map((s) => ({ ...s, xs: xs.filter((_, i) => s.values[i] !== null), values: s.values.filter((v) => v !== null) }));
+  return el("div", { class: "charts" }, clean.length === 2
+    ? lineChart({ title: "Repository growth and free disk", xs, series: clean, fmt: fmtBytes, xfmt: timeFmt(xs) })
+    : lineChart({ title: "Repository growth, free disk and trend", xs, series: clean, fmt: fmtBytes, xfmt: timeFmt(xs) }));
+}
+
+function ackAlert(a, done) {
+  const note = el("input", { placeholder: "optional note, e.g. what was done" });
+  dialog("Acknowledge alert", [el("p", {}, a.subject), field("Note", note)], "Acknowledge", async () => {
+    await api("POST", `/api/alerts/${a.id}/ack`, { note: note.value });
+    done();
+  });
+}
+
+function alertsGrid(alerts, done) {
+  return grid(alerts, [
+    ["Time", (x) => fmtTime(x.ts), null, (x) => -x.ts],
+    ["Alert", (x) => el("a", { href: "#/alert/" + x.id }, st(x.ack_ts ? "success" : "warning", x.subject))],
+    ["Mail", (x) => el("span", { class: "muted" }, x.mailed || "–")],
+    ["Acknowledged", (x) => (x.ack_ts ? el("span", { class: "muted" }, `${x.ack_by} · ${ago(x.ack_ts)}${x.ack_note ? " · " + x.ack_note : ""}`) : "–")],
+    ["", (x) => (!x.ack_ts && isAdmin() ? el("button", { type: "button", class: "ghost", onclick: (ev) => { ev.stopPropagation(); ackAlert(x, done); } }, "Acknowledge") : ""), null, false],
+  ], { id: "alerts", key: (x) => x.id, open: (x) => (location.hash = "#/alert/" + x.id), onSelect: () => {}, empty: "No alerts." });
+}
+
+export async function pageAlerts() {
+  const g = S.GEN;
+  const all = await api("GET", "/api/alerts");
+  if (g !== S.GEN) return;
+  const showAck = el("input", { type: "checkbox", checked: localStorage.getItem("rb.showAcked") === "1",
+    onchange: () => { localStorage.setItem("rb.showAcked", showAck.checked ? "1" : "0"); pageAlerts(); } });
+  const list = showAck.checked ? all : all.filter((a) => !a.ack_ts);
+  ribbon([]);
+  render(g, el("div", { class: "page" }, el("h1", {}, icon("mail"), "Alerts"),
+    el("label", { class: "row inline" }, showAck, ` Show acknowledged alerts (${all.filter((a) => a.ack_ts).length})`),
+    alertsGrid(list, pageAlerts)));
+  autoRefresh(pageAlerts, 30000, g);
+}
+
+export async function pageAlert(id) {
+  const g = S.GEN;
+  const a = await api("GET", "/api/alerts/" + enc(id));
+  if (g !== S.GEN) return;
+  const m = /^job:(\d+)$/.exec(a.key || "");
+  const host = /^stale:(.+)$/.exec(a.key || "");
+  ribbon([["Alert", [
+    { icon: "check", label: "Acknowledge", off: !isAdmin() || !!a.ack_ts, on: () => ackAlert(a, () => pageAlert(id)) },
+    m ? { icon: "job", label: "Open session", href: "#/job/" + m[1] } : null,
+    host ? { icon: "host", label: "Open job", href: "#/host/" + enc(host[1]) } : null,
+    { icon: "list", label: "All alerts", href: "#/health/alerts" },
+  ]]]);
+  render(g, el("div", { class: "page" },
+    el("h1", {}, icon("mail"), a.subject),
+    el("dl", { class: "summary" },
+      el("dt", {}, "Raised"), el("dd", {}, fmtTime(a.ts)),
+      el("dt", {}, "E-mail"), el("dd", {}, a.mailed || "–"),
+      el("dt", {}, "Acknowledged"), el("dd", {}, a.ack_ts ? `by ${a.ack_by}, ${fmtTime(a.ack_ts)}${a.ack_note ? ": " + a.ack_note : ""}` : "not yet"),
+      m ? [el("dt", {}, "Session"), el("dd", {}, el("a", { href: "#/job/" + m[1] }, "#" + m[1]))] : null),
+    el("h2", {}, "Message"), el("pre", { class: "log" }, a.body || "")));
+  stopRefresh();
+}
 
 // ---------- health ----------
 export async function pageHealth() {
@@ -22,16 +106,21 @@ export async function pageHealth() {
       card("Disk full in", forecastText(h.forecast), el("div", { class: "muted" }, h.forecast && h.forecast.free_change_per_day !== undefined
         ? `free space ${h.forecast.free_change_per_day < 0 ? "−" : "+"}${fmtBytes(Math.abs(h.forecast.free_change_per_day))} per day (${h.forecast.samples} daily samples)` : "needs 3 daily samples")),
       card("Storage", `${h.packs.chunks} chunks in ${h.packs.packs} packs`, h.bad_chunks
-        ? el("div", {}, st("warning", `${h.bad_chunks} damaged chunks removed, re-uploaded by the next backups`)) : el("div", { class: "muted" }, "no damaged chunks pending"))),
+        ? el("div", {}, st("warning", `${h.bad_chunks} damaged chunks removed, re-uploaded by the next backups`)) : el("div", { class: "muted" }, "no damaged chunks pending")),
+      card("Deduplication", h.logical && h.disk.repo ? `${(h.logical.all / h.disk.repo).toFixed(1)} : 1` : "–",
+        el("div", { class: "muted" }, h.logical ? `${fmtBytes(h.logical.all)} in all restore points, stored in ${fmtBytes(h.disk.repo)}` : "")),
+      card("Latest restore points", h.logical ? fmtBytes(h.logical.latest) : "–",
+        el("div", { class: "muted" }, "newest restore point of every host together (what a full recovery restores)"))),
+    growthChart(h),
     el("h2", {}, "Maintenance sessions (retention, GC, chunk verification, test restores)"),
     grid(h.maintenance, [["#", (m) => m.id, "num"], ["Status", (m) => st(jst(m))], ["Start time", (m) => fmtTime(m.started || m.created)],
-      ["Duration", (m) => dur(m.started, m.finished)], ["Details", (m) => el("span", { class: "muted" }, m.error || m.progress || "")]],
+      ["Duration", (m) => dur(m.started, m.finished)], ["Details", (m) => el("span", { class: "muted trunc wide", title: m.error || m.progress || "" }, m.error || m.progress || "")]],
     { key: (m) => m.id, open: (m) => (location.hash = "#/job/" + m.id), onSelect: () => {}, empty: "No maintenance runs yet." }),
     el("h2", {}, "Test restores"),
     grid(h.test_restores, [["Host", (t) => el("span", { class: "nm" }, icon("host"), t.host)], ["Restore point", (t) => el("a", { href: `#/snap/${enc(t.host)}/${enc(t.id)}?/` }, snapId(t.id))],
       ["Result", (t) => st(/^ok/i.test(t.verify) ? "success" : "failed", t.verify)]], { empty: "None yet (weekly on Sundays, or press Verify now)." }),
-    el("h2", {}, "Alerts"),
-    grid(h.alerts, [["Time", (x) => fmtTime(x.ts)], ["Alert", (x) => st("warning", x.subject)], ["Mail", (x) => el("span", { class: "muted" }, x.mailed || "–")]], { empty: "No alerts." })));
+    el("h2", {}, "Open alerts ", el("a", { href: "#/health/alerts", class: "muted" }, "(all alerts)")),
+    alertsGrid(h.alerts.filter((x) => !x.ack_ts), pageHealth)));
   autoRefresh(pageHealth, 15000, g);
 }
 

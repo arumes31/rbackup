@@ -11,13 +11,19 @@
 <div id="app" hidden>
   <header id="titlebar">
     <button id="navtoggle" class="tb" type="button" title="Show or hide the navigation pane" aria-label="Toggle navigation">☰</button>
+    <button id="back" class="tb ico" type="button" title="Back" aria-label="Back"></button>
+    <button id="fwd" class="tb ico" type="button" title="Forward" aria-label="Forward"></button>
     <a class="brand" href="#/">rbackup</a>
     <span class="product">Backup console</span>
     <span class="spacer"></span>
+    <button id="ribbonbtn" class="tb ico" type="button"></button>
+    <button id="themebtn" class="tb ico" type="button"></button>
     <span id="who"></span>
     <button id="logout" class="tb" type="button">Log out</button>
   </header>
   <div id="ribbon" role="toolbar" aria-label="Actions"></div>
+  <div id="banners"></div>
+  <nav id="crumbs" aria-label="Breadcrumb"></nav>
   <div id="body">
     <aside id="side">
       <div id="treehead"></div>
