@@ -212,7 +212,8 @@ impl Repo {
     /// appending, before the chunk was ever committed) is cut off.
     fn scan_pack(&self, id: u32) -> Result<Vec<(String, Loc)>> {
         let p = self.pack_path(id);
-        let mut f = fs::OpenOptions::new().read(true).write(true).open(&p)?;
+        // Read-only, so disaster recovery also works from a read-only copy of the repo.
+        let mut f = fs::File::open(&p)?;
         let size = f.metadata()?.len();
         let mut out = vec![];
         let mut off = 0u64;
@@ -237,7 +238,9 @@ impl Repo {
         }
         if off < size {
             eprintln!("pack {}: cutting {} damaged trailing bytes", p.display(), size - off);
-            f.set_len(off)?;
+            if let Err(e) = fs::OpenOptions::new().write(true).open(&p).and_then(|w| w.set_len(off)) {
+                eprintln!("pack {}: cannot cut ({e}), ignoring the tail", p.display());
+            }
         }
         Ok(out)
     }
