@@ -35,13 +35,15 @@ docker exec $P-mdb mariadb -uroot -pmdbpw -e "CREATE DATABASE shop; CREATE TABLE
 # Test data inside the agent: files, a symlink, a live SQLite DB in WAL mode.
 docker exec $P-agent sh -c '
   until command -v docker >/dev/null; do sleep 1; done
-  apk add -q sqlite >/dev/null
+  # the container start command may still hold the apk database lock: retry
+  apk_add() { for i in 1 2 3 4 5 6 7 8 9 10; do apk add -q "$@" >/dev/null 2>&1 && return 0; sleep 2; done; apk add -q "$@"; }
+  apk_add sqlite
   mkdir -p /testdata/sub /testdata/empty
   head -c 5000000 /dev/urandom > /testdata/big.bin
   echo hello > /testdata/sub/hello.txt
   ln -s sub/hello.txt /testdata/link
   sqlite3 /testdata/app.db "PRAGMA journal_mode=WAL; CREATE TABLE k(v); INSERT INTO k VALUES (42);" >/dev/null
-  apk add -q attr acl btrfs-progs >/dev/null
+  apk_add attr acl btrfs-progs
   mkdir -p /restore && setfacl -d -m u:nobody:rwx /restore 2>/dev/null || echo "no ACL support on this filesystem"
   setfattr -n user.rbackup -v hello /testdata/sub/hello.txt 2>/dev/null || echo "no user xattrs on this filesystem"
   head -c 200000 /dev/urandom > /testdata/heal.bin   # one incompressible chunk, a loose chunk file
