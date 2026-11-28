@@ -220,9 +220,13 @@ export function hostConfig(name, h) {
   const inc = el("textarea", {}, lines(h.includes));
   const exc = el("textarea", {}, lines(h.excludes));
   const stop = el("textarea", {}, lines(h.stop_services));
+  const bw = el("input", { type: "number", min: 0, step: "0.1", value: h.bwlimit_kbit ? h.bwlimit_kbit / 1000 : 0 });
+  const onefs = el("input", { type: "checkbox", checked: !!h.one_fs });
+  const snap = el("input", { type: "checkbox", checked: !!h.fs_snapshot });
   const save = el("button", { disabled: !isAdmin(), onclick: () => act(() => api("PUT", "/api/hosts/" + enc(name), {
     schedule: sched.value, tz: tz.value, retention: Number(ret.value), full_day: Number(fd.value), paused: paused.checked,
     includes: unlines(inc.value), excludes: unlines(exc.value), stop_services: unlines(stop.value),
+    bwlimit_kbit: Math.round(Number(bw.value || 0) * 1000), one_fs: onefs.checked, fs_snapshot: snap.checked,
   }), "Saved") }, "Save");
   return el("div", {},
     el("div", { class: "panel" }, el("h2", { style: "margin-top:0" }, "Schedule"),
@@ -233,6 +237,11 @@ export function hostConfig(name, h) {
       el("p", { class: "muted" }, "Always excluded: " + (h.default_excludes || []).join(", ") + ", plus pseudo/network filesystems, swap files and raw data directories of successfully dumped databases.")),
     el("div", { class: "panel" }, el("h2", { style: "margin-top:0" }, "Application-aware processing"),
       field("Stop during backup (fallback for data without a consistent online dump: container or systemd unit names, one per line)", stop)),
+    el("div", { class: "panel" }, el("h2", { style: "margin-top:0" }, "Storage and network"),
+      el("div", { class: "form2" }, field("Bandwidth limit in Mbit/s for uploads and restores (0 = unlimited)", bw)),
+      el("label", { class: "row" }, onefs, " Stay on one filesystem: do not back up other filesystems mounted below the include paths"),
+      el("label", { class: "row" }, snap, " Read from filesystem snapshots (btrfs, ZFS, LVM with free space in the volume group) for a consistent point in time"),
+      el("p", { class: "muted" }, "Snapshots are taken just before the file walk and removed afterwards. Filesystems without snapshot support are read live. Nested btrfs subvolumes are not part of a snapshot.")),
     el("div", { class: "row" }, save));
 }
 

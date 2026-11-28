@@ -2,6 +2,8 @@
 //! executes the closed set of commands in `proto::Command`.
 
 pub mod db;
+mod fsx;
+mod upload;
 
 use crate::proto::{Command, DbInfo, Enroll, EnrollReply, Finish, Health, Progress, ProgressReply};
 use crate::repo::{Entry, Snapshot, hash_hex};
@@ -14,14 +16,11 @@ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
+use upload::Uploader;
 
 pub const CONFIG: &str = "/etc/rbackup/agent.json";
 /// Agent state (update probation, later caches). Excluded from backups.
 pub const STATE_DIR: &str = "/var/lib/rbackup";
-const MIN_CHUNK: u32 = 256 * 1024;
-const AVG_CHUNK: u32 = 1024 * 1024;
-const MAX_CHUNK: u32 = 4 * 1024 * 1024;
-const IN_MEMORY: u64 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 pub struct Config {
@@ -56,9 +55,11 @@ fn save_config(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Cheap to clone (upload workers get their own copy); clones share the key.
+#[derive(Clone)]
 pub struct Client {
     base: String,
-    key: std::sync::Mutex<String>,
+    key: std::sync::Arc<std::sync::Mutex<String>>,
     http: ureq::Agent,
 }
 
@@ -70,7 +71,7 @@ impl Client {
             .new_agent();
         Client {
             base: base.trim_end_matches('/').to_string(),
-            key: std::sync::Mutex::new(key.to_string()),
+            key: std::sync::Arc::new(std::sync::Mutex::new(key.to_string())),
             http,
         }
     }
@@ -115,6 +116,18 @@ impl Client {
             let mut v = vec![];
             r.body_mut().as_reader().read_to_end(&mut v)?;
             Ok(v)
+        })
+    }
+
+    /// GET returning the status too (204 has a meaning for some endpoints).
+    pub fn get_status(&self, path: &str) -> Result<(u16, Vec<u8>)> {
+        let url = format!("{}{}", self.base, path);
+        self.retry(&format!("GET {path}"), || {
+            let mut r = self.http.get(&url).header("Authorization", self.auth()).call()?;
+            let status = r.status().as_u16();
+            let mut v = vec![];
+            r.body_mut().as_reader().read_to_end(&mut v)?;
+            Ok((status, v))
         })
     }
 
@@ -312,8 +325,41 @@ fn execute(c: &Client, cmd: &Command, rep: &mut Reporter) -> Result<serde_json::
             includes,
             excludes,
             stop_services,
-        } => backup(c, *job, snapshot_id, *full, includes, excludes, stop_services, rep),
-        Command::Restore { job, target, overwrite } => restore(c, *job, target, overwrite, rep),
+            bwlimit_kbit,
+            one_fs,
+            fs_snapshot,
+        } => backup(
+            c,
+            *job,
+            snapshot_id,
+            *full,
+            includes,
+            excludes,
+            stop_services,
+            *bwlimit_kbit,
+            *one_fs,
+            *fs_snapshot,
+            rep,
+        ),
+        Command::Restore {
+            job,
+            target,
+            overwrite,
+            bwlimit_kbit,
+            dry_run,
+            no_meta,
+        } => restore(
+            c,
+            *job,
+            &RestoreOpts {
+                target,
+                overwrite,
+                bwlimit_kbit: *bwlimit_kbit,
+                dry_run: *dry_run,
+                no_meta: *no_meta,
+            },
+            rep,
+        ),
         Command::DbRestore { job, engine, container } => db_restore(c, *job, engine, container, rep),
         Command::Detect { .. } => {
             let ctrs = db::containers();
@@ -470,10 +516,19 @@ impl<'a> Reporter<'a> {
         eprintln!("job {}: {s}", self.job);
         self.buf.log.push(s);
     }
+    fn due(&self) -> bool {
+        self.last.elapsed() >= Duration::from_secs(5)
+    }
+    /// Final byte counts for the last report (sent when the job finishes).
+    fn totals(&mut self, bytes_new: u64, bytes_read: u64) {
+        self.buf.bytes_new = bytes_new;
+        self.buf.bytes_read = bytes_read;
+    }
     /// Send if due; Err when the job was cancelled.
-    fn tick(&mut self, status: String, bytes_new: u64) -> Result<()> {
+    fn tick(&mut self, status: String, bytes_new: u64, bytes_read: u64) -> Result<()> {
         self.buf.status = status;
         self.buf.bytes_new = bytes_new;
+        self.buf.bytes_read = bytes_read;
         if self.last.elapsed() < Duration::from_secs(5) {
             return Ok(());
         }
@@ -489,6 +544,7 @@ impl<'a> Reporter<'a> {
             log: p,
             status: self.buf.status.clone(),
             bytes_new: self.buf.bytes_new,
+            bytes_read: self.buf.bytes_read,
         };
         match self
             .c
@@ -503,107 +559,13 @@ impl<'a> Reporter<'a> {
     }
 }
 
-/// Uploads chunks the server does not have yet, batching the existence checks.
-struct Uploader<'a> {
-    c: &'a Client,
-    known: HashSet<String>,
-    pending: Vec<(String, Vec<u8>)>,
-    pending_bytes: usize,
-    bytes_new: u64,
-    bytes_read: u64,
-}
-
-impl<'a> Uploader<'a> {
-    fn add(&mut self, h: &str, data: Vec<u8>) -> Result<()> {
-        self.bytes_read += data.len() as u64;
-        if !self.known.insert(h.to_string()) {
-            return Ok(());
-        }
-        self.pending_bytes += data.len();
-        self.pending.push((h.to_string(), data));
-        if self.pending_bytes >= 32 << 20 || self.pending.len() >= 512 {
-            self.flush()?;
-        }
-        Ok(())
-    }
-
-    fn flush(&mut self) -> Result<()> {
-        if self.pending.is_empty() {
-            return Ok(());
-        }
-        let hashes: Vec<&String> = self.pending.iter().map(|(h, _)| h).collect();
-        let missing: HashSet<String> = self.c.post_json("/api/agent/missing", &hashes)?;
-        // One request per batch: [64 hex hash][u32 BE length][zstd bytes]...
-        let mut batch = vec![];
-        for (h, data) in self.pending.drain(..) {
-            if missing.contains(&h) {
-                let z = zstd::encode_all(&data[..], 3)?;
-                batch.extend_from_slice(h.as_bytes());
-                batch.extend_from_slice(&(z.len() as u32).to_be_bytes());
-                batch.extend_from_slice(&z);
-                self.bytes_new += z.len() as u64;
-            }
-        }
-        if !batch.is_empty() {
-            self.c.send_bytes("POST", "/api/agent/chunks", &batch)?;
-        }
-        self.pending_bytes = 0;
-        Ok(())
-    }
-
-    /// Chunk a stream; returns (chunk hashes, whole-content hash, size).
-    fn stream(&mut self, r: impl Read) -> Result<(Vec<String>, String, u64)> {
-        let mut chunks = vec![];
-        let mut hasher = blake3::Hasher::new();
-        let mut size = 0u64;
-        for ch in fastcdc::v2020::StreamCDC::new(r, MIN_CHUNK, AVG_CHUNK, MAX_CHUNK) {
-            let ch = ch.map_err(|e| anyhow!("read: {e:?}"))?;
-            hasher.update(&ch.data);
-            size += ch.data.len() as u64;
-            let h = hash_hex(&ch.data);
-            self.add(&h, ch.data)?;
-            chunks.push(h);
-        }
-        Ok((chunks, hasher.finalize().to_hex().to_string(), size))
-    }
-
-    /// Chunk an in-memory buffer. StreamCDC allocates a zeroed max-chunk buffer per stream,
-    /// which dominates the cost of many small files, so files up to IN_MEMORY are read whole.
-    fn bytes(&mut self, data: &[u8]) -> Result<(Vec<String>, String, u64)> {
-        let mut chunks = vec![];
-        for c in fastcdc::v2020::FastCDC::new(data, MIN_CHUNK, AVG_CHUNK, MAX_CHUNK) {
-            let part = &data[c.offset..c.offset + c.length];
-            let h = hash_hex(part);
-            self.add(&h, part.to_vec())?;
-            chunks.push(h);
-        }
-        Ok((chunks, hash_hex(data), data.len() as u64))
-    }
-
-    /// Chunk a file, in memory when it is small.
-    fn file(&mut self, p: &Path) -> Result<(Vec<String>, String, u64)> {
-        let f = fs::File::open(p)?;
-        if f.metadata()?.len() <= IN_MEMORY {
-            let mut data = vec![];
-            (&f).take(IN_MEMORY + 1).read_to_end(&mut data)?;
-            if data.len() as u64 <= IN_MEMORY {
-                return self.bytes(&data);
-            }
-        }
-        self.stream(fs::File::open(p)?)
-    }
-}
-
 /// Mount points whose filesystem is not real local storage (proc, tmpfs, overlay, network, ...).
 fn pseudo_mounts() -> Vec<String> {
-    const REAL: &[&str] = &["ext2", "ext3", "ext4", "xfs", "btrfs", "vfat", "zfs", "f2fs", "jfs", "reiserfs"];
-    let mut v = vec![];
-    for line in fs::read_to_string("/proc/self/mounts").unwrap_or_default().lines() {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() >= 3 && !REAL.contains(&f[2]) && f[1] != "/" {
-            v.push(f[1].replace("\\040", " "));
-        }
-    }
+    let mut v: Vec<String> = fsx::mounts()
+        .into_iter()
+        .filter(|m| !fsx::REAL_FS.contains(&m.fstype.as_str()) && m.point != "/")
+        .map(|m| m.point)
+        .collect();
     for line in fs::read_to_string("/proc/swaps").unwrap_or_default().lines().skip(1) {
         if let Some(p) = line.split_whitespace().next()
             && p.starts_with('/')
@@ -662,6 +624,8 @@ fn meta_entry(path: &str, m: &fs::Metadata, kind: char) -> Entry {
         chunks: vec![],
         hash: None,
         sqlite: false,
+        xattrs: vec![],
+        sparse: kind == 'f' && m.blocks().saturating_mul(512) < m.len(),
     }
 }
 
@@ -715,6 +679,161 @@ impl Drop for Stopped {
 }
 
 const SQLITE_MAX: u64 = 4 << 30;
+const PARENT_CACHE: &str = "/var/lib/rbackup/parent.json.zst";
+const CHECKPOINT: &str = "/var/lib/rbackup/checkpoint.json.zst";
+
+/// Agent state holds file lists of the host: root-only directory and files.
+fn write_state(path: &str, data: &[u8]) -> Result<()> {
+    fs::create_dir_all(STATE_DIR)?;
+    fs::set_permissions(STATE_DIR, fs::Permissions::from_mode(0o700))?;
+    let tmp = format!("{path}.tmp");
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(data)?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Parent snapshot (the newest restore point). The agent keeps the last one it committed;
+/// the server only sends the manifest when that is no longer the newest one.
+fn fetch_parent(c: &Client) -> Result<Option<Snapshot>> {
+    let cached: Option<Snapshot> = fs::read(PARENT_CACHE)
+        .ok()
+        .and_then(|z| zstd::decode_all(&z[..]).ok())
+        .and_then(|j| serde_json::from_slice(&j).ok());
+    let have = cached.as_ref().map(|s| s.id.as_str()).unwrap_or("");
+    let (status, z) = c.get_status(&format!("/api/agent/parent?have={have}"))?;
+    if status == 204 && cached.is_some() {
+        return Ok(cached);
+    }
+    if z.is_empty() {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice(&zstd::decode_all(&z[..])?)?)
+}
+
+/// Entries of an interrupted backup whose chunks the server still has: files with unchanged
+/// metadata are not read again when the backup is retried.
+#[derive(Serialize, Deserialize, Default)]
+struct CheckpointFile {
+    /// written by a full backup (whose entries were all read, not reused)
+    full: bool,
+    entries: Vec<Entry>,
+}
+
+fn load_checkpoint(c: &Client, full: bool) -> HashMap<String, Entry> {
+    let fresh = fs::metadata(CHECKPOINT)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().unwrap_or_default() < Duration::from_secs(48 * 3600));
+    if !fresh {
+        let _ = fs::remove_file(CHECKPOINT);
+        return HashMap::new();
+    }
+    let cp: CheckpointFile = fs::read(CHECKPOINT)
+        .ok()
+        .and_then(|z| zstd::decode_all(&z[..]).ok())
+        .and_then(|j| serde_json::from_slice(&j).ok())
+        .unwrap_or_default();
+    // A full backup reads every file: only resume one from an interrupted full backup.
+    if full && !cp.full {
+        return HashMap::new();
+    }
+    let entries = cp.entries;
+    // Chunks of an unfinished run are unreferenced, so maintenance may have removed them.
+    let uniq: Vec<String> = entries
+        .iter()
+        .flat_map(|e| e.chunks.iter().cloned())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let mut missing: HashSet<String> = HashSet::new();
+    for part in uniq.chunks(2000) {
+        match c.post_json::<_, Vec<String>>("/api/agent/missing", &part) {
+            Ok(m) => missing.extend(m),
+            Err(_) => return HashMap::new(),
+        }
+    }
+    entries
+        .into_iter()
+        .filter(|e| e.kind == 'f' && !e.chunks.iter().any(|h| missing.contains(h)))
+        .map(|e| (e.path.clone(), e))
+        .collect()
+}
+
+/// Saves the entries walked so far every few minutes (after their chunks are uploaded).
+struct Checkpoint {
+    every: Duration,
+    last: Instant,
+    full: bool,
+    /// a local write failed: no more checkpoints this run (the backup itself goes on)
+    off: bool,
+}
+
+impl Checkpoint {
+    fn new(full: bool) -> Checkpoint {
+        let secs = std::env::var("RBACKUP_CHECKPOINT_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(300);
+        Checkpoint {
+            every: Duration::from_secs(secs),
+            last: Instant::now(),
+            full,
+            off: false,
+        }
+    }
+    fn due(&self) -> bool {
+        !self.off && self.last.elapsed() >= self.every
+    }
+    /// Upload failures are fatal; a failing local write only disables checkpoints.
+    fn save(&mut self, up: &mut Uploader, entries: &[Entry], rep: &mut Reporter) -> Result<()> {
+        up.flush()?;
+        let cp = CheckpointFile {
+            full: self.full,
+            entries: entries
+                .iter()
+                .filter(|e| e.kind == 'f' && !e.path.starts_with("/_db/"))
+                .cloned()
+                .collect(),
+        };
+        let written = serde_json::to_vec(&cp)
+            .map_err(anyhow::Error::from)
+            .and_then(|j| Ok(zstd::encode_all(&j[..], 3)?))
+            .and_then(|z| write_state(CHECKPOINT, &z));
+        if let Err(e) = written {
+            rep.log(format!("checkpoint not written ({e:#}); this run cannot be resumed"));
+            self.off = true;
+        }
+        self.last = Instant::now();
+        Ok(())
+    }
+}
+
+/// Per-run file counts for the session details.
+#[derive(Default, Serialize)]
+struct Stats {
+    files: u64,
+    unchanged: u64,
+    resumed: u64,
+    new_files: u64,
+    changed: u64,
+    deleted: u64,
+}
+
+struct Opts<'a> {
+    full: bool,
+    one_fs: bool,
+    fs_snapshot: bool,
+    tag: String,
+    prev: &'a HashMap<String, Entry>,
+    resume: &'a HashMap<String, Entry>,
+}
 
 #[allow(clippy::too_many_arguments)]
 fn backup(
@@ -725,45 +844,55 @@ fn backup(
     includes: &[String],
     excludes: &[String],
     stop: &[String],
+    bwlimit_kbit: u64,
+    one_fs: bool,
+    fs_snapshot: bool,
     rep: &mut Reporter,
 ) -> Result<serde_json::Value> {
     let started = crate::clock::now();
     let hostname = fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
-    let parent: Option<Snapshot> = {
-        let z = c.get("/api/agent/parent")?;
-        if z.is_empty() {
-            None
-        } else {
-            serde_json::from_slice(&zstd::decode_all(&z[..])?)?
-        }
-    };
+    let parent = fetch_parent(c)?;
     let prev: HashMap<String, Entry> = parent
         .as_ref()
         .map(|p| p.entries.iter().map(|e| (e.path.clone(), e.clone())).collect())
         .unwrap_or_default();
-    let mut up = Uploader {
-        c,
-        known: HashSet::new(),
-        pending: vec![],
-        pending_bytes: 0,
-        bytes_new: 0,
-        bytes_read: 0,
-    };
-    // Chunks of the parent snapshot exist on the server (the server verified them at commit).
-    for e in prev.values() {
+    let resume = load_checkpoint(c, full);
+    let mut up = Uploader::new(c, upload::Limiter::new(bwlimit_kbit));
+    // Chunks of the parent snapshot exist on the server (the server verified them at commit
+    // and drops entries with chunks it lost from the parent it sends).
+    for e in prev.values().chain(resume.values()) {
         up.known.extend(e.chunks.iter().cloned());
     }
     rep.log(format!(
-        "{} backup of {hostname}, parent {}",
+        "{} backup of {hostname}, parent {}{}",
         if full { "full" } else { "incremental" },
-        parent.as_ref().map(|p| p.id.as_str()).unwrap_or("none")
+        parent.as_ref().map(|p| p.id.as_str()).unwrap_or("none"),
+        if bwlimit_kbit > 0 {
+            format!(", upload limit {bwlimit_kbit} kbit/s")
+        } else {
+            String::new()
+        }
     ));
+    if !resume.is_empty() {
+        rep.log(format!(
+            "resuming: {} files of an interrupted run are already uploaded",
+            resume.len()
+        ));
+    }
 
     let tmpdir = PathBuf::from(format!("/var/tmp/rbackup-{job}"));
     fs::create_dir_all(&tmpdir)?;
-    let res = backup_inner(c, &mut up, &prev, full, includes, excludes, stop, &tmpdir, rep);
+    let o = Opts {
+        full,
+        one_fs,
+        fs_snapshot,
+        tag: job.to_string(),
+        prev: &prev,
+        resume: &resume,
+    };
+    let res = backup_inner(&mut up, &o, includes, excludes, stop, &tmpdir, rep);
     let _ = fs::remove_dir_all(&tmpdir);
-    let (entries, warnings, dbs) = res?;
+    let (entries, warnings, dbs, containers, stats) = res?;
 
     let snap = Snapshot {
         id: snapshot_id.to_string(),
@@ -774,27 +903,36 @@ fn backup(
         parent: parent.map(|p| p.id),
         entries,
         warnings: warnings.clone(),
+        containers,
     };
-    let z = zstd::encode_all(&serde_json::to_vec(&snap)?[..], 3)?;
+    let json = serde_json::to_vec(&snap)?;
+    let z = zstd::encode_all(&json[..], 3)?;
     c.send_bytes("POST", &format!("/api/agent/job/{job}/snapshot"), &z)?;
+    // Committed: this is the next run's parent, the checkpoint is obsolete.
+    if let Err(e) = write_state(PARENT_CACHE, &z) {
+        rep.log(format!("could not cache the manifest locally: {e:#}"));
+    }
+    let _ = fs::remove_file(CHECKPOINT);
     let files = snap.entries.iter().filter(|e| e.kind == 'f').count();
     let size: u64 = snap.entries.iter().map(|e| e.size).sum();
+    rep.totals(up.bytes_new(), up.bytes_read);
     rep.log(format!(
-        "done: {files} files, {size} bytes, {} new bytes uploaded, {} warnings",
-        up.bytes_new,
+        "done: {files} files, {size} bytes, {} bytes read, {} new bytes uploaded, {} warnings",
+        up.bytes_read,
+        up.bytes_new(),
         warnings.len()
     ));
-    Ok(serde_json::json!({"files": files, "size": size, "bytes_new": up.bytes_new, "warnings": warnings, "dbs": dbs}))
+    Ok(
+        serde_json::json!({"files": files, "size": size, "bytes_new": up.bytes_new(), "bytes_read": up.bytes_read,
+        "warnings": warnings, "dbs": dbs, "stats": stats}),
+    )
 }
 
-type Inner = (Vec<Entry>, Vec<String>, Vec<DbInfo>);
+type Inner = (Vec<Entry>, Vec<String>, Vec<DbInfo>, Vec<crate::repo::Container>, Stats);
 
-#[allow(clippy::too_many_arguments)]
 fn backup_inner(
-    c: &Client,
     up: &mut Uploader,
-    prev: &HashMap<String, Entry>,
-    full: bool,
+    o: &Opts,
     includes: &[String],
     excludes: &[String],
     stop: &[String],
@@ -807,6 +945,14 @@ fn backup_inner(
 
     // 1. Databases: logical dumps streamed straight into the snapshot.
     let ctrs = db::containers();
+    let containers = ctrs
+        .iter()
+        .map(|c| crate::repo::Container {
+            name: c.name.clone(),
+            image: c.image.clone(),
+            mounts: c.mounts.clone(),
+        })
+        .collect();
     let dbs = db::detect(&ctrs);
     let mut db_excludes = vec![];
     for d in &dbs {
@@ -844,7 +990,7 @@ fn backup_inner(
             warnings.push(format!("DB DUMP FAILED {label}: {e:#} (raw files kept instead)"));
             rep.log(format!("DB dump failed {label}: {e:#}"));
         }
-        rep.tick(format!("dumping databases ({} done)", entries.len()), up.bytes_new)?;
+        rep.tick(format!("dumping databases ({} done)", entries.len()), up.bytes_new(), up.bytes_read)?;
     }
 
     // 2. Stop-fallback services (restarted by the guard no matter how we leave).
@@ -874,7 +1020,8 @@ fn backup_inner(
     ex.push("/etc/rbackup".into());
     ex.push(STATE_DIR.into());
     let ex = Excludes::new(ex);
-    let walk_res = walk(up, prev, full, includes, &ex, tmpdir, rep, &mut entries, &mut warnings);
+    let mut stats = Stats::default();
+    let walk_res = walk(up, o, includes, &ex, tmpdir, rep, &mut entries, &mut warnings, &mut stats);
 
     let downtime = stop_started.elapsed().as_secs();
     let had_stops = !stopped.0.is_empty();
@@ -889,8 +1036,7 @@ fn backup_inner(
     }
     walk_res?;
     up.flush()?;
-    let _ = c;
-    Ok((entries, warnings, dbs))
+    Ok((entries, warnings, dbs, containers, stats))
 }
 
 fn dump_one(up: &mut Uploader, d: &DbInfo, ctrs: &[db::Ctr], tcp: bool, tmpdir: &Path, now: i64) -> Result<Entry> {
@@ -935,88 +1081,184 @@ fn dump_one(up: &mut Uploader, d: &DbInfo, ctrs: &[db::Ctr], tcp: bool, tmpdir: 
         chunks,
         hash: Some(hash),
         sqlite: false,
+        xattrs: vec![],
+        sparse: false,
     })
+}
+
+/// Unchanged since `p` was captured (same size, times and inode): its chunks can be reused.
+fn reusable(p: &Entry, en: &Entry) -> bool {
+    p.kind == 'f'
+        && p.size == en.size
+        && p.mtime == en.mtime
+        && p.ctime == en.ctime
+        && p.ino == en.ino
+        && !p.sqlite
+        && (p.size == 0 || !p.chunks.is_empty())
+}
+
+/// Where to read each include from: (walk root, path it has on the live system, stay on one
+/// filesystem). With filesystem snapshots, each filesystem below the include is read from
+/// its own snapshot where the filesystem supports it.
+fn walk_roots(
+    o: &Opts,
+    inc: &str,
+    ex: &Excludes,
+    tmpdir: &Path,
+    snaps: &mut Vec<fsx::FsSnapshot>,
+    rep: &mut Reporter,
+    warnings: &mut Vec<String>,
+) -> Vec<(PathBuf, String, bool)> {
+    if !o.fs_snapshot {
+        return vec![(PathBuf::from(inc), inc.to_string(), o.one_fs)];
+    }
+    let ms = fsx::mounts();
+    if snaps.is_empty() {
+        // Snapshots left behind by an agent that was killed mid-backup.
+        for l in fsx::cleanup_stale(&ms) {
+            rep.log(l);
+        }
+    }
+    let inc_t = if inc.len() > 1 { inc.trim_end_matches('/') } else { inc };
+    let segs = if o.one_fs {
+        vec![inc_t.to_string()]
+    } else {
+        fsx::segments(&ms, inc_t, |p| ex.matches(p))
+    };
+    let mut roots = vec![];
+    for seg in segs {
+        let Some(m) = fsx::mount_of(&ms, &seg) else {
+            roots.push((PathBuf::from(&seg), seg, true));
+            continue;
+        };
+        if !snaps.iter().any(|s| s.mount_point == m.point) {
+            match fsx::snapshot(m, &format!("{}-{}", o.tag, snaps.len()), tmpdir) {
+                Ok(Some(s)) => {
+                    rep.log(format!("{} snapshot of {} for this backup", s.kind, m.point));
+                    snaps.push(s);
+                }
+                Ok(None) => rep.log(format!("no snapshot support for {} ({}), reading it live", m.point, m.fstype)),
+                Err(e) => warnings.push(format!("snapshot of {} failed, read live instead: {e:#}", m.point)),
+            }
+        }
+        let root = match snaps.iter().find(|s| s.mount_point == m.point) {
+            Some(s) => s.root.join(Path::new(&seg).strip_prefix(&m.point).unwrap_or(Path::new(""))),
+            None => PathBuf::from(&seg),
+        };
+        roots.push((root, seg, true));
+    }
+    roots
 }
 
 #[allow(clippy::too_many_arguments)]
 fn walk(
     up: &mut Uploader,
-    prev: &HashMap<String, Entry>,
-    full: bool,
+    o: &Opts,
     includes: &[String],
     ex: &Excludes,
     tmpdir: &Path,
     rep: &mut Reporter,
     entries: &mut Vec<Entry>,
     warnings: &mut Vec<String>,
+    stats: &mut Stats,
 ) -> Result<()> {
     let mut sqlite_dbs: HashSet<String> = HashSet::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let (mut nfiles, mut reused) = (0u64, 0u64);
+    let mut ck = Checkpoint::new(o.full);
+    // Snapshots are removed (dropped) when the walk ends, however it ends.
+    let mut snaps: Vec<fsx::FsSnapshot> = vec![];
     for inc in includes {
         let ex = &ex.for_include(inc);
-        let it = walkdir::WalkDir::new(inc)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(|e| !ex.matches(&e.path().to_string_lossy()));
-        for e in it {
-            let e = match e {
-                Ok(e) => e,
-                Err(err) => {
-                    // Files deleted while we walk are normal churn, not a problem.
-                    let vanished = err.io_error().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-                    if !vanished && warnings.len() < 1000 {
-                        warnings.push(format!("walk: {err}"));
+        let roots = walk_roots(o, inc, ex, tmpdir, &mut snaps, rep, warnings);
+        // Mount points walked as their own root: a snapshot of the parent filesystem would show
+        // what is hidden under them on the parent volume.
+        let mount_roots: Vec<String> = roots.iter().map(|r| r.1.clone()).collect();
+        for (root, logical_root, same_fs) in roots {
+            let it = walkdir::WalkDir::new(&root)
+                .follow_links(false)
+                .same_file_system(same_fs)
+                .into_iter()
+                .filter_entry(|e| {
+                    let lp = fsx::logical(&root, &logical_root, e.path());
+                    !ex.matches(&lp) && (lp == logical_root || !mount_roots.contains(&lp))
+                });
+            for e in it {
+                let e = match e {
+                    Ok(e) => e,
+                    Err(err) => {
+                        // Files deleted while we walk are normal churn, not a problem.
+                        let vanished = err.io_error().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                        if !vanished && warnings.len() < 1000 {
+                            warnings.push(format!("walk: {err}"));
+                        }
+                        continue;
                     }
+                };
+                let path = fsx::logical(&root, &logical_root, e.path());
+                if !seen.insert(path.clone()) {
                     continue;
                 }
-            };
-            let path = e.path().to_string_lossy().into_owned();
-            if !seen.insert(path.clone()) {
-                continue;
-            }
-            let m = match e.metadata() {
-                Ok(m) => m,
-                Err(err) => {
-                    if err.io_error().is_none_or(|e| e.kind() != std::io::ErrorKind::NotFound) {
-                        warnings.push(format!("{path}: {err}"));
+                let m = match e.metadata() {
+                    Ok(m) => m,
+                    Err(err) => {
+                        if err.io_error().is_none_or(|e| e.kind() != std::io::ErrorKind::NotFound) {
+                            warnings.push(format!("{path}: {err}"));
+                        }
+                        continue;
                     }
+                };
+                let ft = m.file_type();
+                let kind = if ft.is_dir() {
+                    'd'
+                } else if ft.is_symlink() {
+                    'l'
+                } else if ft.is_file() {
+                    'f'
+                } else {
+                    continue; // devices, sockets, FIFOs
+                };
+                let mut en = meta_entry(&path, &m, kind);
+                // Read for unchanged files too, or incrementals would drop them until the next full.
+                en.xattrs = fsx::read_xattrs(e.path());
+                if kind == 'l' {
+                    en.target = fs::read_link(e.path()).ok().map(|t| t.to_string_lossy().into_owned());
+                }
+                if kind != 'f' {
+                    entries.push(en);
                     continue;
                 }
-            };
-            let ft = m.file_type();
-            if ft.is_dir() {
-                entries.push(meta_entry(&path, &m, 'd'));
-            } else if ft.is_symlink() {
-                let mut en = meta_entry(&path, &m, 'l');
-                en.target = fs::read_link(e.path()).ok().map(|t| t.to_string_lossy().into_owned());
-                entries.push(en);
-            } else if ft.is_file() {
-                nfiles += 1;
-                let mut en = meta_entry(&path, &m, 'f');
-                if !full
-                    && let Some(p) = prev.get(&path)
-                    && p.kind == 'f'
-                    && p.size == en.size
-                    && p.mtime == en.mtime
-                    && p.ctime == en.ctime
-                    && p.ino == en.ino
-                    && !p.sqlite
-                    && (p.size == 0 || !p.chunks.is_empty())
-                {
+                stats.files += 1;
+                let from_parent = if o.full {
+                    None
+                } else {
+                    o.prev.get(&path).filter(|p| reusable(p, &en))
+                };
+                let from_resume = || o.resume.get(&path).filter(|p| reusable(p, &en));
+                if let Some(p) = from_parent.or_else(from_resume) {
+                    if from_parent.is_some() {
+                        stats.unchanged += 1;
+                    } else {
+                        stats.resumed += 1;
+                    }
                     en.chunks = p.chunks.clone();
                     en.hash = p.hash.clone();
-                    reused += 1;
                     entries.push(en);
                 } else {
                     match file_content(up, e.path(), &m, tmpdir) {
-                        Ok((chunks, hash, size, was_sqlite, warn)) => {
-                            if was_sqlite {
+                        Ok((chunks, hash, size, sqlite, copied, warn)) => {
+                            // A database is never reused by incrementals (WAL writes keep the
+                            // mtime); its -wal/-shm are only dropped when the online copy worked.
+                            en.sqlite = sqlite;
+                            if copied {
                                 sqlite_dbs.insert(path.clone());
-                                en.sqlite = true;
                             }
                             if let Some(w) = warn {
                                 warnings.push(w);
+                            }
+                            if o.prev.get(&path).is_some_and(|p| p.kind == 'f') {
+                                stats.changed += 1;
+                            } else {
+                                stats.new_files += 1;
                             }
                             en.chunks = chunks;
                             en.hash = Some(hash);
@@ -1033,15 +1275,31 @@ fn walk(
                         }
                     }
                 }
-                if nfiles.is_multiple_of(500) {
+                // Time-based: few large files must report progress as well as many small ones.
+                if rep.due() {
+                    if ck.due() {
+                        ck.save(up, entries, rep)?;
+                    }
                     rep.tick(
-                        format!("{nfiles} files ({reused} unchanged), {} MiB read", up.bytes_read >> 20),
-                        up.bytes_new,
+                        format!(
+                            "{} files ({} unchanged), {} MiB read",
+                            stats.files,
+                            stats.unchanged + stats.resumed,
+                            up.bytes_read >> 20
+                        ),
+                        up.bytes_new(),
+                        up.bytes_read,
                     )?;
                 }
             }
         }
     }
+    drop(snaps);
+    stats.deleted = o
+        .prev
+        .values()
+        .filter(|p| p.kind == 'f' && !p.path.starts_with("/_db/") && !seen.contains(&p.path))
+        .count() as u64;
     // A copy made with the backup API is self-contained: restoring an old WAL/journal next
     // to it would corrupt it, so leave those out.
     if !sqlite_dbs.is_empty() {
@@ -1055,22 +1313,27 @@ fn walk(
         });
         rep.log(format!("{} SQLite databases copied with the online backup API", sqlite_dbs.len()));
     }
-    rep.log(format!("{nfiles} files walked, {reused} unchanged since parent"));
+    rep.log(format!(
+        "{} files walked: {} unchanged, {} resumed, {} new, {} changed, {} deleted since parent",
+        stats.files, stats.unchanged, stats.resumed, stats.new_files, stats.changed, stats.deleted
+    ));
     Ok(())
 }
 
-type Content = (Vec<String>, String, u64, bool, Option<String>);
+/// (chunks, hash, size, is a SQLite database, captured with the online backup API, warning)
+type Content = (Vec<String>, String, u64, bool, bool, Option<String>);
 
 fn file_content(up: &mut Uploader, p: &Path, m: &fs::Metadata, tmpdir: &Path) -> Result<Content> {
     let f = fs::File::open(p)?;
     let mut sqlite_warn = None;
-    if m.len() <= SQLITE_MAX && is_sqlite(&f, m.len()) {
+    let sqlite = m.len() <= SQLITE_MAX && is_sqlite(&f, m.len());
+    if sqlite {
         match sqlite_copy(p, tmpdir) {
             Ok(copy) => {
                 let r = up.file(&copy);
                 let _ = fs::remove_file(&copy);
                 let (c, h, s) = r?;
-                return Ok((c, h, s, true, None));
+                return Ok((c, h, s, true, true, None));
             }
             Err(e) => {
                 sqlite_warn = Some(format!(
@@ -1082,7 +1345,7 @@ fn file_content(up: &mut Uploader, p: &Path, m: &fs::Metadata, tmpdir: &Path) ->
     }
     drop(f);
     let (c, h, s) = up.file(p)?;
-    Ok((c, h, s, false, sqlite_warn))
+    Ok((c, h, s, sqlite, false, sqlite_warn))
 }
 
 fn fetch_entries(c: &Client, job: i64) -> Result<Vec<Entry>> {
@@ -1090,15 +1353,21 @@ fn fetch_entries(c: &Client, job: i64) -> Result<Vec<Entry>> {
     Ok(serde_json::from_slice(&zstd::decode_all(&z[..])?)?)
 }
 
-fn fetch_file(c: &Client, e: &Entry, out: &mut dyn Write) -> Result<()> {
+/// Download a file's chunks into `out`; `done` counts restored bytes for the progress.
+fn fetch_file(c: &Client, e: &Entry, out: &mut dyn Write, limit: Option<&upload::Limiter>, done: &mut u64) -> Result<()> {
     let mut hasher = blake3::Hasher::new();
     for h in &e.chunks {
-        let data = zstd::decode_all(&c.get(&format!("/api/agent/chunk/{h}"))?[..])?;
+        let z = c.get(&format!("/api/agent/chunk/{h}"))?;
+        if let Some(l) = limit {
+            l.take(z.len());
+        }
+        let data = zstd::decode_all(&z[..])?;
         if hash_hex(&data) != *h {
             bail!("chunk {h} corrupt in transit");
         }
         hasher.update(&data);
         out.write_all(&data)?;
+        *done += data.len() as u64;
     }
     if let Some(h) = &e.hash
         && hasher.finalize().to_hex().as_str() != h
@@ -1120,29 +1389,74 @@ pub fn target_path(target: &str, p: &str) -> Result<PathBuf> {
     })
 }
 
-fn set_meta(path: &Path, e: &Entry, symlink: bool) {
-    let _ = std::os::unix::fs::lchown(path, Some(e.uid), Some(e.gid));
-    if symlink {
-        return;
+/// Owner, mode, extended attributes and mtime (in that order: chown clears capabilities).
+/// Returns the number of extended attributes that could not be set.
+fn set_meta(path: &Path, e: &Entry, symlink: bool, keep_owner: bool) -> usize {
+    let mut failed = 0;
+    if keep_owner {
+        let _ = std::os::unix::fs::lchown(path, Some(e.uid), Some(e.gid));
+        if !symlink {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(e.mode));
+        }
+        failed = fsx::write_xattrs(path, &e.xattrs);
     }
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(e.mode));
+    if symlink {
+        return failed;
+    }
     let t = std::time::UNIX_EPOCH + Duration::from_nanos(e.mtime.max(0) as u64);
     if let Ok(f) = fs::File::open(path) {
         let _ = f.set_modified(t);
     }
+    failed
 }
 
-fn restore(c: &Client, job: i64, target: &str, overwrite: &str, rep: &mut Reporter) -> Result<serde_json::Value> {
+fn pct(done: u64, total: u64) -> String {
+    if total == 0 {
+        "100%".into()
+    } else {
+        format!("{:.1}%", done as f64 * 100.0 / total as f64)
+    }
+}
+
+/// Time left at the average rate so far, e.g. "ETA 3m 20s".
+fn eta(done: u64, total: u64, started: Instant) -> String {
+    let secs = started.elapsed().as_secs_f64();
+    if done == 0 || secs < 1.0 || done >= total {
+        return String::new();
+    }
+    let left = ((total - done) as f64 / (done as f64 / secs)) as u64;
+    format!(", ETA {}m {}s", left / 60, left % 60)
+}
+
+pub struct RestoreOpts<'a> {
+    pub target: &'a str,
+    pub overwrite: &'a str,
+    pub bwlimit_kbit: u64,
+    pub dry_run: bool,
+    pub no_meta: bool,
+}
+
+fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter) -> Result<serde_json::Value> {
     let entries = fetch_entries(c, job)?;
+    let total: u64 = entries.iter().filter(|e| e.kind == 'f').map(|e| e.size).sum();
+    let where_to = if o.target.is_empty() { "original location" } else { o.target };
     rep.log(format!(
-        "restoring {} entries to {}",
+        "{} {} entries ({} bytes) to {where_to}{}",
+        if o.dry_run { "dry run: would restore" } else { "restoring" },
         entries.len(),
-        if target.is_empty() { "original location" } else { target }
+        total,
+        if o.no_meta { ", without owner/permissions" } else { "" }
     ));
-    let (mut files, mut skipped, mut errors, mut bytes) = (0u64, 0u64, 0u64, 0u64);
+    if o.dry_run {
+        return restore_plan(&entries, o, rep);
+    }
+    let limit = upload::Limiter::new(o.bwlimit_kbit);
+    let started = Instant::now();
+    let (mut files, mut skipped, mut errors, mut done, mut xattr_failed) = (0u64, 0u64, 0u64, 0u64, 0usize);
     let mut dirs = vec![];
     for e in &entries {
-        let mut dst = target_path(target, &e.path)?;
+        let mut dst = target_path(o.target, &e.path)?;
+        let before = done;
         let res: Result<bool> = (|| match e.kind {
             'd' => {
                 fs::create_dir_all(&dst)?;
@@ -1154,7 +1468,7 @@ fn restore(c: &Client, job: i64, target: &str, overwrite: &str, rep: &mut Report
                     fs::create_dir_all(parent)?;
                 }
                 if dst.symlink_metadata().is_ok() {
-                    match overwrite {
+                    match o.overwrite {
                         "overwrite" => {}
                         "rename" => dst = PathBuf::from(format!("{}.rbackup-restored", dst.display())),
                         _ => return Ok(false),
@@ -1164,44 +1478,109 @@ fn restore(c: &Client, job: i64, target: &str, overwrite: &str, rep: &mut Report
                 if e.kind == 'l' {
                     std::os::unix::fs::symlink(e.target.as_deref().unwrap_or(""), &tmp)?;
                 } else {
-                    let mut f = fs::File::create(&tmp)?;
-                    if let Err(err) = fetch_file(c, e, &mut f) {
-                        let _ = fs::remove_file(&tmp);
-                        return Err(err);
+                    let f = fs::File::create(&tmp)?;
+                    let written = if e.sparse {
+                        let mut w = fsx::SparseWriter::new(f);
+                        fetch_file(c, e, &mut w, limit.as_deref(), &mut done).and_then(|_| Ok(w.finish()?))
+                    } else {
+                        let mut f = f;
+                        fetch_file(c, e, &mut f, limit.as_deref(), &mut done).map(|_| f)
+                    };
+                    match written {
+                        Ok(f) => f.sync_all()?,
+                        Err(err) => {
+                            let _ = fs::remove_file(&tmp);
+                            return Err(err);
+                        }
                     }
-                    f.sync_all()?;
                 }
-                set_meta(&tmp, e, e.kind == 'l');
+                xattr_failed += set_meta(&tmp, e, e.kind == 'l', !o.no_meta);
                 fs::rename(&tmp, &dst)?;
                 Ok(true)
             }
             _ => Ok(false),
         })();
         match res {
-            Ok(true) if e.kind == 'f' => {
-                files += 1;
-                bytes += e.size;
-            }
+            Ok(true) if e.kind == 'f' => files += 1,
             Ok(true) => {}
-            Ok(false) => skipped += 1,
+            Ok(false) => {
+                skipped += 1;
+                done += e.size;
+            }
             Err(err) => {
                 errors += 1;
+                done = before + e.size;
                 rep.log(format!("ERROR {}: {err:#}", e.path));
             }
         }
-        rep.tick(format!("{files} files restored, {skipped} skipped, {errors} errors"), bytes)?;
+        rep.tick(
+            format!(
+                "{} of {} MiB ({}){}: {files} files restored, {skipped} skipped, {errors} errors",
+                done >> 20,
+                total >> 20,
+                pct(done, total),
+                eta(done, total, started)
+            ),
+            0,
+            done,
+        )?;
     }
     // Directory metadata last, deepest first, so file writes do not bump mtimes again.
     for (d, e) in dirs.iter().rev() {
-        set_meta(d, e, false);
+        xattr_failed += set_meta(d, e, false, !o.no_meta);
     }
+    if xattr_failed > 0 {
+        rep.log(format!(
+            "{xattr_failed} extended attributes could not be set (e.g. SELinux labels on a host without SELinux)"
+        ));
+    }
+    rep.totals(0, done);
     rep.log(format!(
-        "restore finished: {files} files ({bytes} bytes), {skipped} skipped, {errors} errors"
+        "restore finished: {files} files ({done} bytes), {skipped} skipped, {errors} errors"
     ));
     if errors > 0 {
         bail!("{errors} entries failed to restore");
     }
-    Ok(serde_json::json!({"files": files, "skipped": skipped, "bytes": bytes}))
+    Ok(serde_json::json!({"files": files, "skipped": skipped, "bytes": done}))
+}
+
+/// Dry run: what a restore with these options would do, without writing anything.
+fn restore_plan(entries: &[Entry], o: &RestoreOpts, rep: &mut Reporter) -> Result<serde_json::Value> {
+    let (mut new, mut replace, mut skip, mut rename, mut bytes) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut shown = 0;
+    for e in entries.iter().filter(|e| e.kind != 'd') {
+        let dst = target_path(o.target, &e.path)?;
+        let action = if dst.symlink_metadata().is_err() {
+            new += 1;
+            "new"
+        } else {
+            match o.overwrite {
+                "overwrite" => {
+                    replace += 1;
+                    "overwrite"
+                }
+                "rename" => {
+                    rename += 1;
+                    "write *.rbackup-restored next to it"
+                }
+                _ => {
+                    skip += 1;
+                    "skip (exists)"
+                }
+            }
+        };
+        if action != "skip (exists)" {
+            bytes += e.size;
+        }
+        if shown < 200 {
+            rep.log(format!("{action}: {}", dst.display()));
+            shown += 1;
+        }
+    }
+    rep.log(format!(
+        "dry run: {new} new, {replace} overwritten, {rename} renamed copies, {skip} skipped, {bytes} bytes to write"
+    ));
+    Ok(serde_json::json!({"dry_run": true, "new": new, "overwrite": replace, "rename": rename, "skip": skip, "bytes": bytes}))
 }
 
 fn db_restore(c: &Client, job: i64, engine: &str, container: &str, rep: &mut Reporter) -> Result<serde_json::Value> {
@@ -1224,7 +1603,7 @@ fn db_restore(c: &Client, job: i64, engine: &str, container: &str, rep: &mut Rep
         .stderr(Stdio::piped())
         .spawn()?;
     let mut stdin = child.stdin.take().context("no stdin")?;
-    let fed = fetch_file(c, e, &mut stdin);
+    let fed = fetch_file(c, e, &mut stdin, None, &mut 0);
     drop(stdin);
     let out = child.wait_with_output()?;
     fed?;
@@ -1257,31 +1636,6 @@ mod tests {
         assert!(!sub.matches("/mnt/usb1/sso"));
         assert!(sub.matches("/mnt/usb1/qbit/x"));
         assert!(ex.for_include("/").matches("/mnt/usb1"));
-    }
-
-    #[test]
-    fn in_memory_and_streamed_chunking_agree() {
-        let c = Client::new("http://127.0.0.1:9", "");
-        let mut up = Uploader {
-            c: &c,
-            known: HashSet::new(),
-            pending: vec![],
-            pending_bytes: 0,
-            bytes_new: 0,
-            bytes_read: 0,
-        };
-        let mut data = vec![0u8; 12 << 20];
-        let mut x: u32 = 1;
-        for b in data.iter_mut() {
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            *b = x as u8;
-        }
-        let a = up.bytes(&data).unwrap();
-        let b = up.stream(&data[..]).unwrap();
-        assert_eq!(a, b);
-        assert!(a.0.len() > 3, "expected several chunks");
     }
 
     #[test]

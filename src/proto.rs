@@ -13,6 +13,15 @@ pub enum Command {
         includes: Vec<String>,
         excludes: Vec<String>,
         stop_services: Vec<String>,
+        /// upload limit in kbit/s, 0 = unlimited
+        #[serde(default)]
+        bwlimit_kbit: u64,
+        /// do not descend into other mounted filesystems below an include
+        #[serde(default)]
+        one_fs: bool,
+        /// read from a btrfs/ZFS/LVM snapshot of each filesystem where possible
+        #[serde(default)]
+        fs_snapshot: bool,
     },
     /// Restore entries (fetched from /api/agent/job/<job>/entries) below `target`
     /// ("" = original location). overwrite: skip | overwrite | rename
@@ -20,6 +29,16 @@ pub enum Command {
         job: i64,
         target: String,
         overwrite: String,
+        /// download limit in kbit/s, 0 = unlimited
+        #[serde(default)]
+        bwlimit_kbit: u64,
+        /// only report what would be restored (agents before 0.5.0 would restore for real:
+        /// the server refuses dry runs for them)
+        #[serde(default)]
+        dry_run: bool,
+        /// do not restore owner, permissions and extended attributes
+        #[serde(default)]
+        no_meta: bool,
     },
     /// Load a database dump (entries endpoint returns exactly one file) into a container
     /// ("" = native service on the host).
@@ -100,6 +119,9 @@ pub struct Progress {
     pub status: String,
     #[serde(default)]
     pub bytes_new: u64,
+    /// bytes read from disk (or dumped) so far
+    #[serde(default)]
+    pub bytes_read: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

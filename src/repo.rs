@@ -41,6 +41,21 @@ pub struct Entry {
     /// file's mtime/ctime, so such entries are never reused by incrementals.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sqlite: bool,
+    /// Extended attributes (incl. POSIX ACLs and file capabilities): (name, hex value).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub xattrs: Vec<(String, String)>,
+    /// Fewer blocks allocated than the size: restored with holes instead of written zeros.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sparse: bool,
+}
+
+/// A Docker container running at backup time and its mounts (host source, container path).
+/// No environment or command line: those hold passwords.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Container {
+    pub name: String,
+    pub image: String,
+    pub mounts: Vec<(String, String)>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -54,6 +69,8 @@ pub struct Snapshot {
     pub entries: Vec<Entry>,
     #[serde(default)]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub containers: Vec<Container>,
 }
 
 pub fn hash_hex(data: &[u8]) -> String {
@@ -423,6 +440,8 @@ mod tests {
             chunks: vec![hash_hex(c)],
             hash: Some(hash_hex(c)),
             sqlite: false,
+            xattrs: vec![],
+            sparse: false,
         };
         let s1 = Snapshot {
             id: "20260101T000000Z".into(),

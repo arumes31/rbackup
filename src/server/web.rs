@@ -425,7 +425,7 @@ async fn host_get(State(app): St, _u: User, Path(name): Path<String>) -> R<Json<
     let c = app.db();
     let mut v = rows(
         &c,
-        "SELECT name, schedule, tz, includes, excludes, stop_services, retention, full_day, paused, last_seen, agent_version, agent_hostname, detect, health, enroll_token IS NOT NULL AS pending_enroll, agent_key_hash IS NOT NULL AS enrolled FROM hosts WHERE name=?1",
+        "SELECT name, schedule, tz, includes, excludes, stop_services, retention, full_day, paused, bwlimit_kbit, one_fs, fs_snapshot, last_seen, agent_version, agent_hostname, detect, health, enroll_token IS NOT NULL AS pending_enroll, agent_key_hash IS NOT NULL AS enrolled FROM hosts WHERE name=?1",
         [&name],
     )?;
     let mut h = v.pop().ok_or_else(|| err(StatusCode::NOT_FOUND, "no such host"))?;
@@ -451,6 +451,12 @@ struct HostCfg {
     retention: i64,
     full_day: i64,
     paused: bool,
+    #[serde(default)]
+    bwlimit_kbit: Option<i64>,
+    #[serde(default)]
+    one_fs: Option<bool>,
+    #[serde(default)]
+    fs_snapshot: Option<bool>,
 }
 
 fn clean_paths(v: Vec<String>) -> R<Vec<String>> {
@@ -468,6 +474,9 @@ async fn host_put(State(app): St, u: User, Path(name): Path<String>, Json(h): Js
     }
     if !h.tz.is_empty() && !crate::clock::valid_tz(&h.tz) {
         return Err(err(StatusCode::BAD_REQUEST, "unknown time zone"));
+    }
+    if h.bwlimit_kbit.is_some_and(|b| !(0..=100_000_000).contains(&b)) {
+        return Err(err(StatusCode::BAD_REQUEST, "bandwidth limit: 0 (unlimited) to 100000000 kbit/s"));
     }
     if !(1..=365).contains(&h.retention) || !(0..=7).contains(&h.full_day) {
         return Err(err(StatusCode::BAD_REQUEST, "retention 1-365, full day 0 (Sun) - 6, 7 = never"));
@@ -503,6 +512,11 @@ async fn host_put(State(app): St, u: User, Path(name): Path<String>, Json(h): Js
     if n == 0 {
         return Err(err(StatusCode::NOT_FOUND, "no such host"));
     }
+    // Options sent as null/absent keep their value.
+    c.execute(
+        "UPDATE hosts SET bwlimit_kbit=coalesce(?1, bwlimit_kbit), one_fs=coalesce(?2, one_fs), fs_snapshot=coalesce(?3, fs_snapshot) WHERE name=?4",
+        params![h.bwlimit_kbit, h.one_fs, h.fs_snapshot, name],
+    )?;
     db::audit(&c, &u.name, "host-edit", &name);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -530,9 +544,11 @@ struct RunReq {
 
 /// Oldest agent that understands a job. Older agents ignore unknown fields (a dry-run restore
 /// would really restore) and cannot parse unknown commands, so such jobs are refused up front.
-fn min_agent_version(kind: &str, _p: &Value) -> Option<&'static str> {
+pub(super) fn min_agent_version(kind: &str, p: &Value) -> Option<&'static str> {
     match kind {
         "rotate" => Some("0.5.0"),
+        // older agents ignore both: a dry run would restore, no_meta would set owners anyway
+        "restore" if p["dry_run"].as_bool() == Some(true) || p["no_meta"].as_bool() == Some(true) => Some("0.5.0"),
         _ => None,
     }
 }
@@ -639,7 +655,8 @@ async fn snap_info(State(app): St, _u: User, Path((host, id)): Path<(String, Str
         .map(entry_json)
         .collect();
     Ok(Json(
-        json!({"row": row.first(), "kind": s.kind, "parent": s.parent, "warnings": s.warnings, "entries": s.entries.len(), "dbs": dbs}),
+        json!({"row": row.first(), "kind": s.kind, "parent": s.parent, "warnings": s.warnings, "entries": s.entries.len(), "dbs": dbs,
+               "containers": s.containers}),
     ))
 }
 
@@ -691,7 +708,26 @@ async fn snap_ls(State(app): St, _u: User, Path((host, id)): Path<(String, Strin
         items.push(json!({"path": v, "kind": "d", "size": 0, "mode": 0o700, "mtime": s.finished}));
     }
     items.sort_by(|a, b| (a["kind"] != "d", a["path"].as_str()).cmp(&(b["kind"] != "d", b["path"].as_str())));
+    // Which container used a path (as a volume or bind mount) at backup time.
+    for it in items.iter_mut() {
+        let p = it["path"].as_str().unwrap_or("").to_string();
+        if let Some((c, dst)) = container_of(&s.containers, &p) {
+            it["container"] = json!(format!("{c}:{dst}"));
+        }
+    }
     Ok(Json(json!({"path": dir, "items": items})))
+}
+
+/// Container whose mount source contains `path`, with the path inside the container.
+fn container_of(cs: &[crate::repo::Container], path: &str) -> Option<(String, String)> {
+    cs.iter()
+        .flat_map(|c| c.mounts.iter().map(move |(src, dst)| (c, src, dst)))
+        .filter(|(_, src, _)| {
+            let s = src.trim_end_matches('/');
+            !s.is_empty() && (path == s || (path.starts_with(s) && path.as_bytes().get(s.len()) == Some(&b'/')))
+        })
+        .max_by_key(|(_, src, _)| src.len())
+        .map(|(c, src, dst)| (c.name.clone(), format!("{}{}", dst, &path[src.trim_end_matches('/').len()..])))
 }
 
 async fn snap_search(State(app): St, _u: User, Path((host, id)): Path<(String, String)>, Query(q): Query<PathQ>) -> R<Json<Value>> {
@@ -932,6 +968,10 @@ struct RestoreReq {
     target_path: String,
     #[serde(default)]
     overwrite: String,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    no_meta: bool,
 }
 
 async fn restore(State(app): St, u: User, Json(r): Json<RestoreReq>) -> R<Json<Value>> {
@@ -955,7 +995,8 @@ async fn restore(State(app): St, u: User, Json(r): Json<RestoreReq>) -> R<Json<V
         &u,
         &r.target_host,
         "restore",
-        json!({"src_host": r.host, "snapshot": r.snapshot, "paths": r.paths, "target": r.target_path, "overwrite": ow}),
+        json!({"src_host": r.host, "snapshot": r.snapshot, "paths": r.paths, "target": r.target_path, "overwrite": ow,
+               "dry_run": r.dry_run, "no_meta": r.no_meta}),
     )
 }
 
@@ -1017,7 +1058,7 @@ struct JobsQ {
 
 async fn jobs(State(app): St, _u: User, Query(q): Query<JobsQ>) -> R<Json<Vec<Value>>> {
     let limit = if q.limit <= 0 { 100 } else { q.limit.min(1000) };
-    let sql = "SELECT id, host, kind, status, created, started, finished, progress, bytes_new, error, user, params FROM jobs WHERE (?1='' OR host=?1) ORDER BY id DESC LIMIT ?2";
+    let sql = "SELECT id, host, kind, status, created, started, finished, progress, bytes_new, bytes_read, error, user, params FROM jobs WHERE (?1='' OR host=?1) ORDER BY id DESC LIMIT ?2";
     Ok(Json(rows(&app.db(), sql, params![q.host, limit])?))
 }
 
@@ -1285,6 +1326,28 @@ mod tests {
         assert!(agent_supports("h", "", "rotate", &json!({})).is_err());
         assert!(agent_supports("h", "0.5.0", "rotate", &json!({})).is_ok());
         assert!(agent_supports("h", "0.4.0", "backup", &json!({})).is_ok());
+        // an old agent ignores dry_run and would really restore
+        assert!(agent_supports("h", "0.4.0", "restore", &json!({"dry_run": true})).is_err());
+        assert!(agent_supports("h", "0.4.0", "restore", &json!({"dry_run": false})).is_ok());
+    }
+
+    #[test]
+    fn containers_of_paths() {
+        let cs = vec![crate::repo::Container {
+            name: "db".into(),
+            image: "postgres".into(),
+            mounts: vec![
+                ("/srv/pg".into(), "/var/lib/postgresql/data".into()),
+                ("/srv/pg/conf".into(), "/etc/pg".into()),
+            ],
+        }];
+        assert_eq!(
+            container_of(&cs, "/srv/pg/base").unwrap(),
+            ("db".into(), "/var/lib/postgresql/data/base".into())
+        );
+        assert_eq!(container_of(&cs, "/srv/pg/conf/x").unwrap().1, "/etc/pg/x");
+        assert_eq!(container_of(&cs, "/srv/pg").unwrap().1, "/var/lib/postgresql/data");
+        assert!(container_of(&cs, "/srv/pgx").is_none());
     }
 
     #[test]

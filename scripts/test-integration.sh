@@ -9,7 +9,7 @@ IMAGE=${IMAGE:-rbackup:test}
 P=rbit$$
 NET=$P-net
 cleanup() {
-  docker rm -f $P-server $P-agent $P-pg $P-mdb $P-mail >/dev/null 2>&1 || true
+  docker rm -f $P-server $P-agent $P-pg $P-mdb $P-mail $P-cli >/dev/null 2>&1 || true
   docker network rm $NET >/dev/null 2>&1 || true
 }
 [ "${KEEP:-}" = 1 ] || trap cleanup EXIT
@@ -40,12 +40,15 @@ docker exec $P-agent sh -c '
   echo hello > /testdata/sub/hello.txt
   ln -s sub/hello.txt /testdata/link
   sqlite3 /testdata/app.db "PRAGMA journal_mode=WAL; CREATE TABLE k(v); INSERT INTO k VALUES (42);" >/dev/null
+  apk add -q attr >/dev/null
+  setfattr -n user.rbackup -v hello /testdata/sub/hello.txt 2>/dev/null || echo "no user xattrs on this filesystem"
+  truncate -s 64M /testdata/sparse.img && echo middle | dd of=/testdata/sparse.img bs=1M seek=20 conv=notrunc 2>/dev/null
   echo ready'
 
 TOKEN=$(docker exec $P-server rbackup host-add testhost)
 docker exec $P-agent rbackup enroll http://$P-server:8470 "$TOKEN"
 # Restart loop like systemd (Restart=always): self-update and rollback rely on it.
-docker exec -d $P-agent sh -c 'while true; do rbackup agent >>/var/log/agent.log 2>&1; sleep 1; done'
+docker exec -d $P-agent sh -c 'while true; do RBACKUP_CHECKPOINT_SECS=2 rbackup agent >>/var/log/agent.log 2>&1; sleep 1; done'
 
 docker run --rm -i --network $NET -e S=http://$P-server:8470 alpine:3.22 sh -s <<'CHECK'
 set -eu
@@ -79,7 +82,10 @@ SNAP=$(api GET /api/jobs/$J1 | jq -r '.result | fromjson | .snapshot')
 api GET /api/jobs/$J1 | jq -r .log | grep -q "dumped .*pg.*postgres" || fail "postgres not dumped"
 api GET /api/jobs/$J1 | jq -r .log | grep -q "dumped .*mdb.*mysql" || fail "mariadb not dumped"
 api GET /api/jobs/$J1 | jq -r .log | grep -q "SQLite databases copied" || fail "sqlite not copied via backup API"
+api GET /api/jobs/$J1 | jq -e '(.result | fromjson | .stats.files > 0 and .stats.new_files > 0) and .bytes_read > 0' >/dev/null || fail "file counts / bytes read missing"
 INFO=$(api GET /api/snapshots/testhost/$SNAP)
+[ "$(echo "$INFO" | jq '.containers | length')" -ge 2 ] || fail "docker containers not recorded"
+echo "$INFO" | jq -e '[.containers[] | tostring] | all(test("PASSWORD") | not)' >/dev/null || fail "container env leaked into the manifest"
 [ "$(echo "$INFO" | jq '.dbs | length')" -ge 2 ] || fail "expected >=2 db dumps"
 api GET "/api/snapshots/testhost/$SNAP/ls?path=/testdata" | jq -e '.items | map(.path) | index("/testdata/app.db")' >/dev/null || fail "app.db missing"
 
@@ -102,6 +108,11 @@ curl -fsS -b $J "$S/api/snapshots/testhost/$LAST/download?path=/testdata/sub/hel
 
 echo "== diff"
 api GET "/api/snapshots/testhost/$LAST/diff?other=$(api GET /api/hosts/testhost/snapshots | jq -r '.[1].id')" | jq -e '.counts' >/dev/null || fail diff
+
+echo "== dry-run restore writes nothing"
+R=$(api POST /api/restore -d "{\"host\":\"testhost\",\"snapshot\":\"$LAST\",\"paths\":[\"/testdata\"],\"target_host\":\"testhost\",\"target_path\":\"/restore-dry\",\"overwrite\":\"skip\",\"dry_run\":true}" | jq .job)
+[ "$(wait_job $R)" = success ] || fail "dry run"
+api GET /api/jobs/$R | jq -e '.result | fromjson | .dry_run and .new > 3' >/dev/null || { api GET /api/jobs/$R | jq -r .result; fail "dry run result"; }
 
 echo "== restore to alternate path"
 R=$(api POST /api/restore -d "{\"host\":\"testhost\",\"snapshot\":\"$LAST\",\"paths\":[\"/testdata\"],\"target_host\":\"testhost\",\"target_path\":\"/restore\",\"overwrite\":\"skip\"}" | jq .job)
@@ -129,8 +140,16 @@ docker exec $P-agent sh -c '
   diff /tmp/a /tmp/b
   [ "$(readlink /restore/testdata/link)" = sub/hello.txt ]
   [ "$(sqlite3 /restore/testdata/app.db "select v from k")" = 42 ]
-  [ ! -e /restore/testdata/app.db-wal ]'
-echo "restore content identical"
+  [ ! -e /restore/testdata/app.db-wal ]
+  [ ! -e /restore-dry ]
+  # sparse file restored with holes, extended attribute restored
+  [ "$(du -k /restore/testdata/sparse.img | cut -f1)" -lt 16384 ]
+  if getfattr -n user.rbackup /testdata/sub/hello.txt >/dev/null 2>&1; then
+    [ "$(getfattr --only-values -n user.rbackup /restore/testdata/sub/hello.txt)" = hello ]
+  fi
+  # the agent keeps the last committed manifest
+  test -s /var/lib/rbackup/parent.json.zst'
+echo "restore content identical (sparse file with holes, xattrs)"
 
 # DB reload: drop the table, load the dump, table is back.
 docker exec $P-pg psql -U app -d app -c "DROP TABLE t;" >/dev/null || true
@@ -237,6 +256,56 @@ CHECK
 docker exec -u 0 $P-server sh -c 'cp /tmp/good-agent /usr/local/share/rbackup/rbackup-x86_64'
 docker exec $P-agent rbackup version | grep -q "^[0-9]" || { echo "FAIL: agent binary damaged"; exit 1; }
 echo "agent lifecycle ok"
+
+# Chaos: server restart, network loss and a killed agent during backups.
+docker run -d --name $P-cli --network $NET -e S=http://$P-server:8470 alpine:3.22 sleep infinity >/dev/null
+docker exec $P-cli sh -c 'apk add -q curl jq >/dev/null && cat > /usr/local/bin/api <<EOF
+#!/bin/sh
+m=\$1; u=\$2; shift 2
+exec curl -fsS -b /tmp/j -c /tmp/j -X "\$m" -H "x-rbackup: 1" -H "Content-Type: application/json" "\$S\$u" "\$@"
+EOF
+chmod 755 /usr/local/bin/api && api POST /api/login -d "{\"user\":\"admin\",\"pass\":\"admin-pass-123\"}" >/dev/null'
+capi() { docker exec $P-cli api "$@"; }
+job_field() { (capi GET /api/jobs/$1 2>/dev/null || echo '{}') | docker exec -i $P-cli jq -r "$2 // empty"; }
+wait_read() { # wait until job $1 has read more than $2 MiB
+  for i in $(seq 300); do
+    [ "$(job_field $1 .status)" = running ] && [ "$(job_field $1 .bytes_read)" -gt $(( $2 << 20 )) ] 2>/dev/null && return 0
+    sleep 0.5
+  done; echo "FAIL: job $1 never got going"; exit 1; }
+wait_done() { for i in $(seq 300); do s=$(job_field $1 .status); case $s in queued|running|"") sleep 1;; *) echo $s; return;; esac; done; echo timeout; }
+chaos_files() { docker exec $P-agent sh -c "mkdir -p /testdata/$1 && for i in \$(seq 300); do head -c 1048576 /dev/urandom > /testdata/$1/f\$i; done"; }
+# 160 Mbit/s keeps each run long enough to interfere with
+capi PUT /api/hosts/testhost -d '{"schedule":"","tz":"","includes":["/testdata"],"excludes":[],"stop_services":[],"retention":14,"full_day":0,"paused":false,"bwlimit_kbit":160000}' >/dev/null
+
+chaos_files c1
+B=$(capi POST /api/hosts/testhost/run -d '{"full":false}' | docker exec -i $P-cli jq .job)
+wait_read $B 40
+docker restart -t 2 $P-server >/dev/null
+[ "$(wait_done $B)" = success ] || { job_field $B '.error, .log' | tail -20; echo "FAIL: backup across a server restart"; exit 1; }
+job_field $B .log | grep -q "upload limit 160000 kbit/s" || { echo "FAIL: bandwidth limit not applied"; exit 1; }
+echo "backup survived a server restart"
+
+chaos_files c2
+B=$(capi POST /api/hosts/testhost/run -d '{"full":false}' | docker exec -i $P-cli jq .job)
+wait_read $B 40
+docker network disconnect $NET $P-agent
+sleep 15
+docker network connect $NET $P-agent
+[ "$(wait_done $B)" = success ] || { job_field $B '.error, .log' | tail -20; echo "FAIL: backup across a network loss"; exit 1; }
+echo "backup survived 15 s without network"
+
+chaos_files c3
+B=$(capi POST /api/hosts/testhost/run -d '{"full":false}' | docker exec -i $P-cli jq .job)
+wait_read $B 80
+docker exec $P-agent pkill -x rbackup
+[ "$(wait_done $B)" = failed ] || { echo "FAIL: killed agent's job not failed"; exit 1; }
+job_field $B .error | grep -q "agent restarted" || { job_field $B .error; echo "FAIL: wrong error for a killed agent"; exit 1; }
+B=$(capi POST /api/hosts/testhost/run -d '{"full":false}' | docker exec -i $P-cli jq .job)
+[ "$(wait_done $B)" = success ] || { job_field $B '.error, .log' | tail -20; echo "FAIL: backup after agent kill"; exit 1; }
+job_field $B .log | grep -q "resuming: [1-9]" || { job_field $B .log | head -5; echo "FAIL: interrupted run not resumed"; exit 1; }
+docker exec $P-agent rm -rf /testdata/c1 /testdata/c2 /testdata/c3
+capi PUT /api/hosts/testhost -d '{"schedule":"","tz":"","includes":["/testdata"],"excludes":[],"stop_services":[],"retention":14,"full_day":0,"paused":false,"bwlimit_kbit":0}' >/dev/null
+echo "killed agent: job failed at once, next run resumed from the checkpoint"
 
 # Disaster recovery: restore straight from the repo with only the key.
 docker exec $P-server sh -c '

@@ -36,6 +36,7 @@ export async function pageSnap(host, id, path) {
   };
   q.addEventListener("keydown", (e) => { if (e.key === "Enter") doSearch(); });
   const dbs = info.dbs || [];
+  const ctrs = info.containers || [];
   const table = grid(ls.items, [
     ["", (e) => el("input", { type: "checkbox", "aria-label": "Select " + e.path, onclick: (ev) => ev.stopPropagation(), onchange: (ev) => (ev.target.checked ? selected.add(e.path) : selected.delete(e.path)) })],
     ["Name", (e) => {
@@ -47,6 +48,7 @@ export async function pageSnap(host, id, path) {
     ["Mode", (e) => el("span", { class: "mono" }, e.mode !== undefined ? (e.mode & 0o7777).toString(8) : "")],
     ["Owner", (e) => (e.uid !== undefined ? `${e.uid}:${e.gid}` : "")],
     ["Modified", (e) => fmtTime(e.mtime)],
+    ...(ctrs.length ? [["Container", (e) => (e.container ? el("span", { class: "muted mono", title: "Used by this container at backup time" }, e.container) : "")]] : []),
     ["", (e) => (e.kind !== "l" && a ? el("a", { class: "btn ghost", href: dl(e.path, e.kind === "d" ? "" : null), title: e.kind === "d" ? "Download folder as .tar.zst" : "Download file", "aria-label": "Download" }, icon("download")) : "")],
   ], { key: (e) => e.path, open: (e) => { if (e.kind === "d") location.hash = href(e.path); }, onSelect: () => {}, empty: "Empty folder" });
   render(g, el("div", { class: "page" },
@@ -59,6 +61,9 @@ export async function pageSnap(host, id, path) {
         a ? el("a", { class: "btn ghost", href: dl(d.path) }, "Download") : null,
         a ? el("button", { class: "ghost", onclick: () => dbRestoreWizard(host, id, d.path) }, "Restore to database…") : null)],
     ], {})) : null,
+    ctrs.length ? el("details", { class: "panel" }, el("summary", {}, `Docker containers at backup time (${ctrs.length})`),
+      grid(ctrs, [["Container", (c) => el("span", { class: "nm" }, icon("host"), c.name)], ["Image", (c) => el("span", { class: "mono" }, c.image)],
+        ["Volumes and bind mounts", (c) => el("div", {}, c.mounts.filter(([s]) => s).map(([s, d]) => el("div", { class: "mono" }, el("a", { href: href(s) }, s), ` → ${d}`)))]], {})) : null,
     el("div", { class: "row", style: "margin-bottom:8px" }, q, el("button", { class: "ghost", onclick: doSearch }, "Search")),
     results,
     el("h2", {}, crumbs),
@@ -77,19 +82,25 @@ export async function restoreWizard(host, id, paths) {
   mode.onchange = () => { tpField.hidden = mode.value === "orig"; };
   const ow = el("select", {}, el("option", { value: "skip" }, "Skip existing files"), el("option", { value: "rename" }, "Keep existing, write restored copy as *.rbackup-restored"), el("option", { value: "overwrite" }, "Overwrite existing files"));
   const target = () => (mode.value === "orig" ? "" : tp.value.trim());
+  const meta = el("input", { type: "checkbox", checked: true });
+  const dry = el("input", { type: "checkbox" });
   wizard("File restore", [
     { name: "Restore point", title: "Restore point", lead: "These items are restored from the selected restore point.",
       body: el("div", {}, el("dl", { class: "summary" }, el("dt", {}, "Host"), el("dd", {}, host), el("dt", {}, "Restore point"), el("dd", {}, snapId(id))),
         el("h3", { style: "margin-top:12px" }, `Items (${paths.length})`), el("div", { class: "mono warnlist" }, paths.map((p) => el("div", {}, p)))) },
     { name: "Target", title: "Target", lead: "Choose where to restore the items.", body: el("div", {}, field("Target host", th), field("Restore mode", mode), tpField),
       check: () => { if (mode.value === "alt" && !target().startsWith("/")) throw new Error("target directory must be an absolute path"); } },
-    { name: "Options", title: "Options", lead: "Choose how existing files are handled.", body: field("Existing files", ow) },
+    { name: "Options", title: "Options", lead: "Choose how existing files are handled.", body: el("div", {}, field("Existing files", ow),
+      el("label", { class: "row" }, meta, " Restore owner, permissions and extended attributes (ACLs, capabilities)"),
+      el("label", { class: "row" }, dry, " Dry run: only list what would be restored, write nothing")) },
   ], () => el("dl", { class: "summary" },
     el("dt", {}, "Source"), el("dd", {}, `${host} · ${snapId(id)}`), el("dt", {}, "Items"), el("dd", {}, paths.join(", ")),
     el("dt", {}, "Target host"), el("dd", {}, th.value), el("dt", {}, "Target"), el("dd", {}, target() || "original location"),
-    el("dt", {}, "Existing files"), el("dd", {}, ow.selectedOptions[0].textContent)),
+    el("dt", {}, "Existing files"), el("dd", {}, ow.selectedOptions[0].textContent),
+    el("dt", {}, "Metadata"), el("dd", {}, meta.checked ? "owner, permissions, extended attributes" : "not restored (default owner and permissions)"),
+    el("dt", {}, "Mode"), el("dd", {}, dry.checked ? "dry run (nothing is written)" : "restore")),
   "Restore", async () => {
-    const r = await api("POST", "/api/restore", { host, snapshot: id, paths, target_host: th.value, target_path: target(), overwrite: ow.value });
+    const r = await api("POST", "/api/restore", { host, snapshot: id, paths, target_host: th.value, target_path: target(), overwrite: ow.value, dry_run: dry.checked, no_meta: !meta.checked });
     location.hash = "#/job/" + r.job;
   });
 }
