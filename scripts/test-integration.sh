@@ -20,10 +20,11 @@ docker run -d --name $P-pg --network $NET -e POSTGRES_PASSWORD=pgpw -e POSTGRES_
 docker run -d --name $P-mdb --network $NET -e MARIADB_ROOT_PASSWORD=mdbpw mariadb:11 >/dev/null
 docker run -d --name $P-mail --network $NET axllent/mailpit:latest >/dev/null
 docker run -d --name $P-server --network $NET -e RBACKUP_ADMIN_PASSWORD=admin-pass-123 -e RBACKUP_LISTEN=0.0.0.0:8470 "$IMAGE" >/dev/null
-# Install both fixture tools in one foreground transaction before using them.
-docker run -d --name $P-agent --network $NET --user 0 -v /var/run/docker.sock:/var/run/docker.sock \
+# Privileged: the btrfs snapshot stage mounts a loop device (the docker socket gives root anyway).
+# Install the fixture tools in one foreground transaction before using them.
+docker run -d --name $P-agent --network $NET --user 0 --privileged -v /var/run/docker.sock:/var/run/docker.sock \
   --entrypoint sleep "$IMAGE" infinity >/dev/null
-docker exec $P-agent apk add -q docker-cli sqlite >/dev/null
+docker exec $P-agent apk add -q docker-cli sqlite attr acl btrfs-progs >/dev/null
 
 echo "waiting for databases"
 for i in $(seq 60); do
@@ -40,7 +41,7 @@ docker exec $P-agent sh -c '
   echo hello > /testdata/sub/hello.txt
   ln -s sub/hello.txt /testdata/link
   sqlite3 /testdata/app.db "PRAGMA journal_mode=WAL; CREATE TABLE k(v); INSERT INTO k VALUES (42);" >/dev/null
-  apk add -q attr >/dev/null
+  mkdir -p /restore && setfacl -d -m u:nobody:rwx /restore 2>/dev/null || echo "no ACL support on this filesystem"
   setfattr -n user.rbackup -v hello /testdata/sub/hello.txt 2>/dev/null || echo "no user xattrs on this filesystem"
   head -c 200000 /dev/urandom > /testdata/heal.bin   # one incompressible chunk, a loose chunk file
   truncate -s 64M /testdata/sparse.img && echo middle | dd of=/testdata/sparse.img bs=1M seek=20 conv=notrunc 2>/dev/null
@@ -49,7 +50,8 @@ docker exec $P-agent sh -c '
 TOKEN=$(docker exec $P-server rbackup host-add testhost)
 docker exec $P-agent rbackup enroll http://$P-server:8470 "$TOKEN"
 # Restart loop like systemd (Restart=always): self-update and rollback rely on it.
-docker exec -d $P-agent sh -c 'while true; do RBACKUP_CHECKPOINT_SECS=2 rbackup agent >>/var/log/agent.log 2>&1; sleep 1; done'
+# Only this run's containers count as databases (other projects may share the Docker host).
+docker exec -d -e RBACKUP_CONTAINER_PREFIX=$P- $P-agent sh -c 'while true; do RBACKUP_CHECKPOINT_SECS=2 rbackup agent >>/var/log/agent.log 2>&1; sleep 1; done'
 
 docker run --rm -i --network $NET -e S=http://$P-server:8470 -e P=$P alpine:3.22 sh -s <<'CHECK'
 set -eu
@@ -158,6 +160,10 @@ docker exec $P-agent sh -c '
   [ "$(du -k /restore/testdata/sparse.img | cut -f1)" -lt 16384 ]
   if getfattr -n user.rbackup /testdata/sub/hello.txt >/dev/null 2>&1; then
     [ "$(getfattr --only-values -n user.rbackup /restore/testdata/sub/hello.txt)" = hello ]
+  fi
+  # an inherited default ACL of the target is not added to restored files
+  if getfacl -d /restore 2>/dev/null | grep -q nobody; then
+    ! getfacl /restore/testdata/sub/hello.txt 2>/dev/null | grep -q "user:nobody"
   fi
   # the agent keeps the last committed manifest
   test -s /var/lib/rbackup/parent.json.zst'
@@ -328,6 +334,8 @@ echo "backup survived 15 s without network"
 chaos_files c3
 B=$(capi POST /api/hosts/testhost/run -d '{"full":false}' | docker exec -i $P-cli jq .job)
 wait_read $B 80
+# kill only once a checkpoint exists (progress is now reported before the first one)
+for i in $(seq 120); do docker exec $P-agent test -s /var/lib/rbackup/checkpoint.json.zst && break; sleep 0.5; done
 docker exec $P-agent pkill -x rbackup
 [ "$(wait_done $B)" = failed ] || { echo "FAIL: killed agent's job not failed"; exit 1; }
 job_field $B .error | grep -q "agent restarted" || { job_field $B .error; echo "FAIL: wrong error for a killed agent"; exit 1; }
@@ -337,6 +345,23 @@ job_field $B .log | grep -q "resuming: [1-9]" || { job_field $B .log | head -5; 
 docker exec $P-agent rm -rf /testdata/c1 /testdata/c2 /testdata/c3
 capi PUT /api/hosts/testhost -d '{"schedule":"","tz":"","includes":["/testdata"],"excludes":[],"stop_services":[],"retention":14,"full_day":0,"paused":false,"bwlimit_kbit":0}' >/dev/null
 echo "killed agent: job failed at once, next run resumed from the checkpoint"
+
+# Filesystem snapshots: a btrfs filesystem is read from a snapshot that is removed afterwards.
+if docker exec $P-agent sh -c 'truncate -s 300M /btr.img && mkfs.btrfs -q /btr.img && mkdir -p /btr && mount -o loop /btr.img /btr && mkdir -p /btr/data && head -c 300000 /dev/urandom > /btr/data/blob && echo snap > /btr/data/note.txt'; then
+capi PUT /api/hosts/testhost -d '{"schedule":"","tz":"","includes":["/testdata","/btr"],"excludes":[],"stop_services":[],"retention":14,"full_day":0,"paused":false,"fs_snapshot":true}' >/dev/null
+B=$(capi POST /api/hosts/testhost/run -d '{"full":false}' | docker exec -i $P-cli jq .job)
+[ "$(wait_done $B)" = success ] || { job_field $B '.error, .log' | tail -20; echo "FAIL: backup with btrfs snapshot"; exit 1; }
+job_field $B .log | grep -q "btrfs snapshot of /btr" || { job_field $B .log | tail -20; echo "FAIL: /btr not read from a snapshot"; exit 1; }
+docker exec $P-agent sh -c '! ls -d /btr/.rbackup-snap-* 2>/dev/null' || { echo "FAIL: btrfs snapshot left behind"; exit 1; }
+SN=$(capi GET /api/hosts/testhost/snapshots | docker exec -i $P-cli jq -r '.[0].id')
+capi GET "/api/snapshots/testhost/$SN/ls?path=/btr/data" | docker exec -i $P-cli jq -e '.items | map(.path) | index("/btr/data/note.txt")' >/dev/null || { echo "FAIL: snapshot content not under its live path"; exit 1; }
+capi PUT /api/hosts/testhost -d '{"schedule":"","tz":"","includes":["/testdata"],"excludes":[],"stop_services":[],"retention":14,"full_day":0,"paused":false,"fs_snapshot":false}' >/dev/null
+docker exec $P-agent sh -c 'umount /btr && rm -f /btr.img'
+echo "btrfs filesystem backed up from a snapshot, snapshot removed"
+else
+  docker exec $P-agent rm -f /btr.img
+  echo "btrfs not available on this Docker host (no kernel support): snapshot stage skipped"
+fi
 
 # Self-heal: a damaged chunk is removed by verification and uploaded again by the next backup.
 H=$(docker exec $P-agent sh -c 'apk add -q b3sum >/dev/null && b3sum /testdata/heal.bin' | cut -d' ' -f1)

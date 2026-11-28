@@ -550,8 +550,13 @@ struct RunReq {
 pub(super) fn min_agent_version(kind: &str, p: &Value) -> Option<&'static str> {
     match kind {
         "rotate" => Some("0.5.0"),
-        // older agents ignore both: a dry run would restore, no_meta would set owners anyway
-        "restore" if p["dry_run"].as_bool() == Some(true) || p["no_meta"].as_bool() == Some(true) => Some("0.5.0"),
+        // older agents ignore these: a dry run would restore, no_meta would set owners anyway,
+        // and inherited ACLs would stay on files the backup recorded without ACLs
+        "restore"
+            if p["dry_run"].as_bool() == Some(true) || p["no_meta"].as_bool() == Some(true) || p["strip_acls"].as_bool() == Some(true) =>
+        {
+            Some("0.5.0")
+        }
         "dbrestore" if p["engine"] == "pgrestore" => Some("0.5.0"),
         _ => None,
     }
@@ -1031,14 +1036,14 @@ async fn restore(State(app): St, u: User, Json(r): Json<RestoreReq>) -> R<Json<V
         "overwrite" | "rename" => r.overwrite.clone(),
         _ => "skip".into(),
     };
-    load(&app, r.host.clone(), r.snapshot.clone()).await?;
+    let snap = load(&app, r.host.clone(), r.snapshot.clone()).await?;
     queue(
         &app,
         &u,
         &r.target_host,
         "restore",
         json!({"src_host": r.host, "snapshot": r.snapshot, "paths": r.paths, "target": r.target_path, "overwrite": ow,
-               "dry_run": r.dry_run, "no_meta": r.no_meta}),
+               "dry_run": r.dry_run, "no_meta": r.no_meta, "strip_acls": snap.xattrs}),
     )
 }
 

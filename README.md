@@ -11,10 +11,11 @@ provides the server (scheduler, repository, web UI) and the agent that runs on e
 - **Backup types**:
   - Incremental (daily): files whose size, mtime, ctime and inode are unchanged reuse their previous chunk lists. The agent keeps the last committed manifest in `/var/lib/rbackup`, so the server sends it only when it is no longer the newest.
   - Full (weekly, Sunday by default): every file is read and hashed again.
+  - Memory: the agent reads the parent manifest once (no second copy) and sizes its upload buffers and worker count from the free memory (one worker and small batches on hosts with little RAM), so small VPSes do not swap during backups. Progress is reported from a separate thread every 5 s, also while one huge file is read; Stop takes effect within seconds.
   - Interrupted runs resume: every 5 minutes the agent saves the entries it has uploaded; a retried backup does not read those files again (as long as the server still has their chunks).
 
   Every restore point can be restored on its own.
-- **Captured per file**: content, owner, mode, times, symlink targets and extended attributes (POSIX ACLs, file capabilities, SELinux labels; also for unchanged files). Sparse files are restored with holes.
+- **Captured per file**: content, owner, mode, times, symlink targets and extended attributes (POSIX ACLs, file capabilities, SELinux labels; also for unchanged files). Sparse files are restored with holes. On restore, ACLs a file would inherit from the target directory's default ACL are removed when the backup recorded none (backups made by 0.5.0+).
 - **Per host** (Job settings → Storage and network):
   - bandwidth limit for uploads and restores;
   - stay on one filesystem (other filesystems mounted below an include are skipped);
@@ -36,7 +37,9 @@ Before every backup the agent detects databases running natively or in Docker an
 | MySQL / MariaDB | `mariadb-dump`/`mysqldump --single-transaction` (`--lock-all-tables` for Aria images) |
 | MongoDB | `mongodump --archive` |
 | Redis / Valkey | `BGSAVE` (password from env or `--requirepass`), then the fresh RDB file is backed up |
-| SQLite (any file with the SQLite header) | online backup API copy on every run (WAL writes do not change mtime, so these are never reused by incrementals); old `-wal`/`-shm` files are left out |
+| SQLite (any file with the SQLite header) | online backup API copy; incrementals reuse the copy while the database file and its `-wal` are unchanged (WAL writes change the `-wal`), otherwise it is copied again; old `-wal`/`-shm` files are left out |
+
+`RBACKUP_CONTAINER_PREFIX` (agent environment) limits detection to containers whose name starts with it, for hosts where unrelated projects share one Docker daemon (the integration test uses it).
 
 A container counts as a database only when a database **server process** runs in it; app or
 backup containers that merely ship `pg_dumpall` are ignored.
@@ -49,7 +52,8 @@ backup containers that merely ship `pg_dumpall` are ignored.
 
 - **Health:** with every poll the agent reports load, memory, root disk, uptime, OS, kernel, architecture and its clock. The host page shows them; a clock more than 30 s off and agents whose version differs from the server are flagged in the job grid and the status bar.
 - **Update agent:** the server signs the agent binaries it hands out (Ed25519, key in `<data>/keys/agent-sign.key`). Agents pin the public key at enrollment; agents enrolled before 0.5.0 pin it at their first update, so that one update is not verified. The signature protects the binary between server and agent; it does not protect against a compromised server. **Back up `agent-sign.key` together with the repository key**: a server rebuilt without it creates a new key, and agents then refuse updates until their `sign_key` in `/etc/rbackup/agent.json` is removed.
-- Before the new binary replaces the running agent it must run `version` and `rbackup check` (reads the config and authenticates one poll). The old binary is kept as `rbackup.old` until the new one has polled; if the new binary fails to start three times before that, the old one is put back.
+- Before the new binary replaces the running agent it must run `version` and `rbackup check` (reads the config and authenticates one poll). The old binary is kept as `rbackup.old` until the new one has polled; if the new binary fails to start three times in a quick restart loop before that, the old one is put back (starts far apart, such as reboots while the server is unreachable, do not count). Self-update never installs an older version than the running one (a replayed old signed binary); downgrade with `scripts/deploy-agent.sh`, which also clears an update in progress.
+- Agents older than 0.5.0 ignore the per-host bandwidth, one-filesystem, snapshot and per-database options; the session log says so until the agent is updated.
 - **Rotate key:** the new agent key travels with the command and is stored only as a hash. The old key keeps working until the agent uses the new one.
 - A restarted agent's running jobs are marked failed at once instead of after 30 minutes without progress.
 - Jobs an old agent would misread (unknown commands, options it would ignore) are refused with a message to update the agent first.
