@@ -52,7 +52,7 @@ Failures show up on the dashboard and are mailed via SMTP (Settings → E-mail a
 
 ## Web UI
 
-The UI is laid out like a backup console. Across the top is a ribbon of actions that apply to the selected item. On the left is a navigation tree with four workspaces (Home, History, Health, Settings). Most views split into a grid on top and a details pane below for the selected session, with a status bar at the bottom.
+The UI is laid out like a backup console. Views update live: the server pushes a change event (server-sent events, `/api/events`) whenever a session changes, so progress and results appear without waiting for a refresh. Across the top is a ribbon of actions that apply to the selected item. On the left is a navigation tree with four workspaces (Home, History, Health, Settings). Most views split into a grid on top and a details pane below for the selected session, with a status bar at the bottom.
 
 - **Home → Jobs · Backup:** one backup job per host, showing status, last result, next run, restore points and sizes. The ribbon has Start, Active Full, Stop, Retry, Edit, Disable/Enable, Delete, Update agent, Detect DBs, Enroll token and Add host. The details pane shows the selected host's last or current session: a progress bar, summary, data and status, and the action log.
 - **Home → Backups · Disk:** restore points per host. **Last 24 hours:** running, successful, warning and failed sessions.
@@ -113,9 +113,13 @@ If only the SQLite database is lost, the server rebuilds the restore-point list 
 ```sh
 # unit tests + clippy (in Docker)
 docker run --rm -v "$PWD:/src" -w /src rust:1.99.1-alpine sh -c 'apk add musl-dev && cargo clippy --all-targets -- -D warnings && cargo test'
-# image + end-to-end test (server, agent, Postgres, MariaDB, SQLite)
-docker build -t rbackup:test . && sh scripts/test-integration.sh
+# image + end-to-end test (server, agent, Postgres, MariaDB, SQLite, then the browser tests)
+docker build -t rbackup:test . && sh scripts/test-integration.sh   # Git Bash on Windows: MSYS_NO_PATHCONV=1
 ```
+
+The web UI is plain ES modules in `web/js/` (no build step), embedded into the binary and served at `/js/<name>`.
+`tests/ui/` holds Playwright tests (grid, wizards, roles); the integration script runs them in the
+Playwright Docker image against its test environment.
 
 CI runs on the self-hosted `docker-x64` runners: fmt, clippy, tests, cargo-deny, image build, end-to-end test and Trivy. On `main` it also publishes `ghcr.io/arumes31/rbackup`.
 

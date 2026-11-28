@@ -19,7 +19,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 const INDEX: &str = include_str!("../../web/index.html");
-const APP_JS: &str = include_str!("../../web/app.js");
+/// UI modules (plain ES modules, no build step), served at /js/<name>.
+const JS: &[(&str, &str)] = &[
+    ("core.js", include_str!("../../web/js/core.js")),
+    ("ui.js", include_str!("../../web/js/ui.js")),
+    ("session.js", include_str!("../../web/js/session.js")),
+    ("jobs.js", include_str!("../../web/js/jobs.js")),
+    ("restore.js", include_str!("../../web/js/restore.js")),
+    ("admin.js", include_str!("../../web/js/admin.js")),
+    ("main.js", include_str!("../../web/js/main.js")),
+];
 const APP_CSS: &str = include_str!("../../web/app.css");
 const SESSION_TTL: i64 = 12 * 3600;
 
@@ -121,18 +130,7 @@ pub fn routes() -> Router<Arc<App>> {
                 )
             }),
         )
-        .route(
-            "/app.js",
-            get(|| async {
-                (
-                    [
-                        (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
-                        (header::CACHE_CONTROL, "no-cache"),
-                    ],
-                    APP_JS,
-                )
-            }),
-        )
+        .route("/js/{name}", get(js_module))
         .route(
             "/app.css",
             get(|| async {
@@ -149,6 +147,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/me", get(me))
+        .route("/api/events", get(events))
         .route("/api/dashboard", get(dashboard))
         .route("/api/hosts", get(hosts).post(host_add))
         .route("/api/hosts/{name}", get(host_get).put(host_put).delete(host_delete))
@@ -177,6 +176,21 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/key", post(key_export))
         .route("/api/audit", get(audit_list))
         .route("/api/alerts", get(alerts_list))
+}
+
+async fn js_module(Path(name): Path<String>) -> R<Response> {
+    let (_, body) = JS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "no such module"))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        *body,
+    )
+        .into_response())
 }
 
 fn rows(c: &Connection, sql: &str, p: impl rusqlite::Params) -> R<Vec<Value>> {
@@ -250,6 +264,60 @@ async fn logout(State(app): St, headers: HeaderMap) -> impl IntoResponse {
 
 async fn me(u: User) -> Json<Value> {
     Json(json!({"user": u.name, "role": u.role, "version": env!("CARGO_PKG_VERSION"), "agent_url": agent_url()}))
+}
+
+/// Server-sent events: "change" whenever a job changes, a comment every 25 s as keep-alive.
+async fn events(State(app): St, _u: User) -> Response {
+    use tokio::io::AsyncWriteExt;
+    let mut changes = app.events.subscribe();
+    let mut stop = app.shutdown.subscribe();
+    let (rd, mut wr) = tokio::io::duplex(4096);
+    tokio::spawn(async move {
+        if wr
+            .write_all(
+                b"retry: 5000
+
+",
+            )
+            .await
+            .is_err()
+        {
+            return;
+        }
+        loop {
+            let msg: &[u8] = tokio::select! {
+                r = changes.changed() => if r.is_err() { break } else { b"event: change
+data: {}
+
+" },
+                _ = stop.wait_for(|s| *s) => break,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(25)) => b": ping
+
+",
+            };
+            // Ends when the browser went away, stops reading for 30 s, or the server shuts down.
+            let sent = tokio::select! {
+                r = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    wr.write_all(msg).await?;
+                    wr.flush().await
+                }) => matches!(r, Ok(Ok(()))),
+                _ = stop.wait_for(|s| *s) => false,
+            };
+            if !sent {
+                break;
+            }
+        }
+    });
+    (
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-cache"),
+            // nginx (the reverse proxy in front of the UI) must not buffer the stream
+            (header::HeaderName::from_static("x-accel-buffering"), "no"),
+        ],
+        Body::from_stream(tokio_util::io::ReaderStream::new(rd)),
+    )
+        .into_response()
 }
 
 /// URL agents use to reach the server: the UI may be opened through a reverse proxy
@@ -921,7 +989,7 @@ async fn job_get(State(app): St, _u: User, Path(id): Path<i64>) -> R<Json<Value>
 async fn job_cancel(State(app): St, u: User, Path(id): Path<i64>) -> R<StatusCode> {
     u.admin()?;
     let c = app.db();
-    c.execute("UPDATE jobs SET cancel=1 WHERE id=?1", [id])?;
+    c.execute("UPDATE jobs SET cancel=1, last_update=?1 WHERE id=?2", params![db::now(), id])?;
     c.execute(
         "UPDATE jobs SET status='cancelled', finished=?1 WHERE id=?2 AND status='queued'",
         params![db::now(), id],
@@ -1155,6 +1223,20 @@ mod tests {
         assert_eq!(parent_of("/etc"), "/");
         assert_eq!(parent_of("/etc/ssh/sshd_config"), "/etc/ssh");
         assert_eq!(parent_of("/"), "");
+    }
+
+    #[test]
+    fn every_ui_module_is_served() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/web/js");
+        let mut on_disk: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".js"))
+            .collect();
+        on_disk.sort();
+        let mut served: Vec<String> = JS.iter().map(|(n, _)| n.to_string()).collect();
+        served.sort();
+        assert_eq!(on_disk, served);
     }
 
     #[test]

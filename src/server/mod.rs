@@ -26,6 +26,10 @@ pub struct App {
     /// Set while GC runs; no backup is dispatched and no chunk accepted meanwhile.
     pub gc_running: AtomicBool,
     pub snap_cache: Mutex<Vec<(String, Arc<Snapshot>)>>,
+    /// Changes whenever a job changes (one DB query per second, shared by all /api/events streams).
+    pub events: tokio::sync::watch::Sender<String>,
+    /// Flipped on shutdown so long-lived event streams end and graceful shutdown can finish.
+    pub shutdown: tokio::sync::watch::Sender<bool>,
 }
 
 pub type St = State<Arc<App>>;
@@ -139,7 +143,10 @@ pub async fn run_server() -> Result<()> {
         data,
         gc_running: AtomicBool::new(false),
         snap_cache: Mutex::new(vec![]),
+        events: tokio::sync::watch::channel(String::new()).0,
+        shutdown: tokio::sync::watch::channel(false).0,
     });
+    tokio::spawn(watch_changes(app.clone()));
     let a = app.clone();
     tokio::task::spawn_blocking(move || match a.repo.check_recent(std::time::Duration::from_secs(24 * 3600)) {
         Ok((n, bad)) => eprintln!("startup check: {n} recent chunks verified, {bad} damaged removed"),
@@ -165,17 +172,45 @@ pub async fn run_server() -> Result<()> {
         .route("/agent/binary", get(agent_binary))
         .merge(web::routes())
         .layer(DefaultBodyLimit::max(512 << 20))
-        .with_state(app);
+        .with_state(app.clone());
     let l = tokio::net::TcpListener::bind(&listen)
         .await
         .with_context(|| format!("bind {listen}"))?;
     eprintln!("rbackup server {} listening on {listen}", env!("CARGO_PKG_VERSION"));
     axum::serve(l, router)
-        .with_graceful_shutdown(async {
+        .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
+            app.shutdown.send_replace(true);
         })
         .await?;
     Ok(())
+}
+
+/// Publish a fingerprint of the job table once a second; event streams wake up when it changes.
+async fn watch_changes(app: Arc<App>) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    loop {
+        tick.tick().await;
+        let a = app.clone();
+        let fp = tokio::task::spawn_blocking(move || {
+            a.db()
+                .query_row(
+                    "SELECT coalesce(max(last_update),0) || ':' || count(*) || ':' || total(finished) || ':' || (SELECT count(*) FROM snapshots) FROM jobs",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+        app.events.send_if_modified(|cur| {
+            let changed = *cur != fp;
+            if changed {
+                *cur = fp;
+            }
+            changed
+        });
+    }
 }
 
 /// Rebuild snapshot rows from the repo (e.g. after the database was lost).
