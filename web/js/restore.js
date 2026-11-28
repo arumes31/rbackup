@@ -111,18 +111,26 @@ export async function dbRestoreWizard(host, id, path) {
   const guess = path.split("/")[2];
   const ct = el("input", { value: guess === "host" ? "" : guess, placeholder: "container name (empty = native service)" });
   const conf = el("input", { required: true, "aria-label": "Confirmation" });
-  const expect = () => `${th.value}/${ct.value.trim() || "native"}`;
+  // Per-database dump (pg_dump -Fc): one database, or one table of it, instead of the whole server.
+  const single = /\/postgres\/[^/]+\.dump$/.test(path);
+  const dbn = el("input", { value: single ? path.split("/").pop().replace(/\.dump$/, "") : "" });
+  const tbl = el("input", { placeholder: "empty = the whole database, or schema.table" });
+  const expect = () => `${th.value}/${ct.value.trim() || "native"}${single ? "/" + dbn.value.trim() : ""}`;
   const hint = el("p", {});
   wizard("Database restore", [
     { name: "Dump", title: "Database dump", lead: "This dump is loaded into the target database.",
       body: el("dl", { class: "summary" }, el("dt", {}, "Host"), el("dd", {}, host), el("dt", {}, "Restore point"), el("dd", {}, snapId(id)), el("dt", {}, "Dump"), el("dd", { class: "mono" }, path)) },
-    { name: "Target", title: "Target database", lead: "Choose the host and container that run the database.", body: el("div", {}, field("Target host", th), field("Target container", ct)),
+    { name: "Target", title: "Target database", lead: single ? "Choose where the database runs. The target database must exist; restored objects replace their current versions." : "Choose the host and container that run the database.",
+      body: el("div", {}, field("Target host", th), field("Target container", ct), single ? [field("Target database", dbn), field("Only this table (optional)", tbl)] : null),
       check: () => { hint.textContent = `Type ${expect()} to confirm. The current contents of that database are OVERWRITTEN.`; } },
     { name: "Confirm", title: "Confirmation", lead: "Loading a dump replaces the data in the target database.", body: el("div", {}, hint, field("Confirm", conf)),
       check: () => { if (conf.value.trim() !== expect()) throw new Error("confirmation does not match " + expect()); } },
-  ], () => el("dl", { class: "summary" }, el("dt", {}, "Dump"), el("dd", {}, path), el("dt", {}, "Target"), el("dd", {}, expect()), el("dt", {}, "Effect"), el("dd", {}, "overwrites the current contents")),
+  ], () => el("dl", { class: "summary" }, el("dt", {}, "Dump"), el("dd", {}, path), el("dt", {}, "Target"), el("dd", {}, expect()),
+    single && tbl.value.trim() ? [el("dt", {}, "Table"), el("dd", {}, tbl.value.trim())] : null,
+    el("dt", {}, "Effect"), el("dd", {}, single && tbl.value.trim() ? "replaces that table" : "overwrites the current contents")),
   "Restore", async () => {
-    const r = await api("POST", "/api/dbrestore", { host, snapshot: id, path, target_host: th.value, container: ct.value.trim(), confirm: conf.value.trim() });
+    const r = await api("POST", "/api/dbrestore", { host, snapshot: id, path, target_host: th.value, container: ct.value.trim(), confirm: conf.value.trim(),
+      database: single ? dbn.value.trim() : "", table: single ? tbl.value.trim() : "" });
     location.hash = "#/job/" + r.job;
   });
 }

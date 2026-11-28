@@ -328,6 +328,7 @@ fn execute(c: &Client, cmd: &Command, rep: &mut Reporter) -> Result<serde_json::
             bwlimit_kbit,
             one_fs,
             fs_snapshot,
+            per_db_dumps,
         } => backup(
             c,
             *job,
@@ -339,6 +340,7 @@ fn execute(c: &Client, cmd: &Command, rep: &mut Reporter) -> Result<serde_json::
             *bwlimit_kbit,
             *one_fs,
             *fs_snapshot,
+            *per_db_dumps,
             rep,
         ),
         Command::Restore {
@@ -360,7 +362,13 @@ fn execute(c: &Client, cmd: &Command, rep: &mut Reporter) -> Result<serde_json::
             },
             rep,
         ),
-        Command::DbRestore { job, engine, container } => db_restore(c, *job, engine, container, rep),
+        Command::DbRestore {
+            job,
+            engine,
+            container,
+            database,
+            table,
+        } => db_restore(c, *job, engine, container, database, table, rep),
         Command::Detect { .. } => {
             let ctrs = db::containers();
             Ok(serde_json::json!({
@@ -828,6 +836,7 @@ struct Stats {
 
 struct Opts<'a> {
     full: bool,
+    per_db_dumps: bool,
     one_fs: bool,
     fs_snapshot: bool,
     tag: String,
@@ -847,6 +856,7 @@ fn backup(
     bwlimit_kbit: u64,
     one_fs: bool,
     fs_snapshot: bool,
+    per_db_dumps: bool,
     rep: &mut Reporter,
 ) -> Result<serde_json::Value> {
     let started = crate::clock::now();
@@ -884,6 +894,7 @@ fn backup(
     fs::create_dir_all(&tmpdir)?;
     let o = Opts {
         full,
+        per_db_dumps,
         one_fs,
         fs_snapshot,
         tag: job.to_string(),
@@ -977,6 +988,9 @@ fn backup_inner(
                 Ok(e) => {
                     rep.log(format!("dumped {label}: {} bytes", e.size));
                     entries.push(e);
+                    if d.engine == "postgres" && o.per_db_dumps {
+                        dump_each_db(up, d, &ctrs, tcp, tmpdir, now, rep, &mut entries, &mut warnings);
+                    }
                     if !d.data_dir.is_empty() {
                         db_excludes.push(d.data_dir.clone());
                     }
@@ -1084,6 +1098,83 @@ fn dump_one(up: &mut Uploader, d: &DbInfo, ctrs: &[db::Ctr], tcp: bool, tmpdir: 
         xattrs: vec![],
         sparse: false,
     })
+}
+
+/// Every database of a Postgres server on its own (pg_dump -Fc), next to the full
+/// pg_dumpall: lets one database or one table be restored. Failures are warnings only.
+#[allow(clippy::too_many_arguments)]
+fn dump_each_db(
+    up: &mut Uploader,
+    d: &DbInfo,
+    ctrs: &[db::Ctr],
+    tcp: bool,
+    tmpdir: &Path,
+    now: i64,
+    rep: &mut Reporter,
+    entries: &mut Vec<Entry>,
+    warnings: &mut Vec<String>,
+) {
+    let names = match db::pg_list_cmd(d, ctrs, tcp).and_then(|a| {
+        let args: Vec<&str> = a.iter().map(String::as_str).collect();
+        db::run(&args)
+    }) {
+        Ok(out) => out,
+        Err(e) => {
+            warnings.push(format!("listing databases of {}: {e:#}", d.container));
+            return;
+        }
+    };
+    let who = if d.container.is_empty() { "host" } else { d.container.as_str() };
+    for name in names.lines().map(str::trim).filter(|n| !n.is_empty()) {
+        if !db::valid_db_name(name) {
+            rep.log(format!("database {name:?} has an unusual name: only in the full dump"));
+            continue;
+        }
+        let r = db::pg_dump_db_cmd(d, ctrs, tcp, name).and_then(|args| stream_cmd(up, &args, tmpdir));
+        match r {
+            Ok((chunks, hash, size)) => {
+                entries.push(Entry {
+                    path: format!("/_db/{who}/postgres/{name}.dump"),
+                    kind: 'f',
+                    mode: 0o600,
+                    uid: 0,
+                    gid: 0,
+                    mtime: now,
+                    ctime: now,
+                    ino: 0,
+                    size,
+                    target: None,
+                    chunks,
+                    hash: Some(hash),
+                    sqlite: false,
+                    xattrs: vec![],
+                    sparse: false,
+                });
+            }
+            Err(e) => warnings.push(format!("pg_dump {name} in {who}: {e:#} (still in the full dump)")),
+        }
+    }
+}
+
+/// Run a command and chunk its stdout; fails on a non-zero exit (a partial dump is useless).
+fn stream_cmd(up: &mut Uploader, args: &[String], tmpdir: &Path) -> Result<(Vec<String>, String, u64)> {
+    let errf = tmpdir.join(format!("cmd-err-{}", rand::random::<u32>()));
+    let mut child = std::process::Command::new(&args[0])
+        .args(&args[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(fs::File::create(&errf)?)
+        .spawn()?;
+    let out = child.stdout.take().context("no stdout")?;
+    let streamed = up.stream(out);
+    let status = child.wait()?;
+    let err = fs::read_to_string(&errf).unwrap_or_default();
+    let _ = fs::remove_file(&errf);
+    let r = streamed?;
+    if !status.success() {
+        bail!("exit {status}: {}", err.lines().rev().take(3).collect::<Vec<_>>().join(" | "));
+    }
+    Ok(r)
 }
 
 /// Unchanged since `p` was captured (same size, times and inode): its chunks can be reused.
@@ -1583,18 +1674,36 @@ fn restore_plan(entries: &[Entry], o: &RestoreOpts, rep: &mut Reporter) -> Resul
     Ok(serde_json::json!({"dry_run": true, "new": new, "overwrite": replace, "rename": rename, "skip": skip, "bytes": bytes}))
 }
 
-fn db_restore(c: &Client, job: i64, engine: &str, container: &str, rep: &mut Reporter) -> Result<serde_json::Value> {
+fn db_restore(
+    c: &Client,
+    job: i64,
+    engine: &str,
+    container: &str,
+    database: &str,
+    table: &str,
+    rep: &mut Reporter,
+) -> Result<serde_json::Value> {
     let entries = fetch_entries(c, job)?;
     let [e] = entries.as_slice() else {
         bail!("expected exactly one dump file")
     };
     let ctrs = db::containers();
-    let args = db::load_cmd(engine, container, &ctrs)?;
+    let args = db::load_cmd(engine, container, &ctrs, database, table)?;
     rep.log(format!(
-        "loading {} ({} bytes) into {} {engine}",
+        "loading {} ({} bytes) into {} {engine}{}{}",
         e.path,
         e.size,
-        if container.is_empty() { "native" } else { container }
+        if container.is_empty() { "native" } else { container },
+        if database.is_empty() {
+            String::new()
+        } else {
+            format!(", database {database}")
+        },
+        if table.is_empty() {
+            String::new()
+        } else {
+            format!(", table {table} only")
+        }
     ));
     let mut child = std::process::Command::new(&args[0])
         .args(&args[1..])

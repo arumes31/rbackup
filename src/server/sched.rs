@@ -211,6 +211,8 @@ fn dump_header_ok(path: &str, head: &[u8]) -> bool {
         s.contains("PostgreSQL database")
     } else if path.ends_with("/mysql.sql") {
         s.contains("MySQL dump") || s.contains("MariaDB dump")
+    } else if path.ends_with(".dump") {
+        head.starts_with(b"PGDMP")
     } else if path.ends_with(".archive") {
         head.len() >= 4 && head[..4] == [0x6d, 0xe2, 0x99, 0x81]
     } else {
@@ -263,10 +265,16 @@ pub fn maintenance(app: &Arc<App>, full_verify: bool, test_restore: bool, user: 
     };
     if locked {
         let r = app.repo.gc();
+        let packed = app.repo.repack_loose();
         app.gc_running.store(false, Ordering::SeqCst);
         match r {
             Ok((n, b)) => log(format!("gc: removed {n} unreferenced chunks ({} MiB)", b >> 20)),
             Err(e) => problems.push(format!("gc: {e:#}")),
+        }
+        match packed {
+            Ok(0) => {}
+            Ok(n) => log(format!("moved {n} small chunk files into packs")),
+            Err(e) => problems.push(format!("repack: {e:#}")),
         }
     } else {
         log("gc skipped: a backup is running".into());
@@ -282,15 +290,30 @@ pub fn maintenance(app: &Arc<App>, full_verify: bool, test_restore: bool, user: 
     chunks.shuffle(&mut rand::thread_rng());
     let n = (chunks.len() * pct).div_ceil(100);
     let mut bad = 0;
+    let mut removed = vec![];
     for h in chunks.iter().take(n) {
         if let Err(e) = app.repo.get_chunk(h) {
             bad += 1;
-            problems.push(format!("chunk {h}: {e:#}"));
+            problems.push(format!(
+                "chunk {h}: {e:#} (removed; the next backups upload it again where the file still exists)"
+            ));
+            match app.repo.remove_chunk(h) {
+                Ok(()) => removed.push(h.clone()),
+                Err(e) => problems.push(format!("removing damaged chunk {h}: {e:#}")),
+            }
         }
     }
+    db::record_bad_chunks(&app.db(), &removed, "failed verification");
     log(format!("verify: checked {n} of {} chunks ({pct}%), {bad} bad", chunks.len()));
+    let (packs, packed) = app.repo.pack_stats();
+    log(format!("{packed} chunks stored in {packs} packs"));
     let size = app.repo.size();
     db::set_setting(&app.db(), "repo_size", &size.to_string())?;
+    // One sample per day for the disk forecast.
+    app.db().execute(
+        "INSERT OR REPLACE INTO stats(day, ts, repo, free) VALUES (?1, ?2, ?3, ?4)",
+        params![clock::utc("%Y-%m-%d").to_string(), db::now(), size as i64, app.free_bytes() as i64],
+    )?;
     db::set_setting(
         &app.db(),
         "last_verify",
@@ -373,6 +396,36 @@ pub fn test_restore_snapshot(app: &Arc<App>, host: &str, id: &str) -> Result<Str
     Ok(format!("{n} files and {} DB dumps restored and hash-verified", dumps.len()))
 }
 
+/// Days until the backup disk is full, from the free space of the last 30 daily samples
+/// (least-squares slope). None while there are fewer than 3 samples or space is not shrinking.
+pub fn forecast(samples: &[(i64, i64)]) -> serde_json::Value {
+    let n = samples.len() as f64;
+    if samples.len() < 3 {
+        return serde_json::json!({"samples": samples.len()});
+    }
+    let mx = samples.iter().map(|s| s.0 as f64).sum::<f64>() / n;
+    let my = samples.iter().map(|s| s.1 as f64).sum::<f64>() / n;
+    let (mut sxy, mut sxx) = (0.0, 0.0);
+    for (x, y) in samples {
+        sxy += (*x as f64 - mx) * (*y as f64 - my);
+        sxx += (*x as f64 - mx).powi(2);
+    }
+    let per_day = if sxx > 0.0 { sxy / sxx * 86400.0 } else { 0.0 }; // bytes of free space per day
+    let free = samples.last().map(|s| s.1).unwrap_or(0) as f64;
+    let days = (per_day < 0.0).then(|| (free / -per_day).floor() as i64);
+    serde_json::json!({"samples": samples.len(), "free_change_per_day": per_day as i64, "days_until_full": days})
+}
+
+pub fn forecast_from_db(c: &rusqlite::Connection) -> serde_json::Value {
+    let rows: Vec<(i64, i64)> = c
+        .prepare("SELECT ts, free FROM stats ORDER BY day DESC LIMIT 30")
+        .and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+        .unwrap_or_default();
+    let mut rows = rows;
+    rows.reverse();
+    forecast(&rows)
+}
+
 /// Record an alert (once per key and day) and mail it when SMTP is configured.
 pub async fn alert(app: &Arc<App>, key: &str, subject: &str, body: &str) {
     let day = clock::utc("%Y-%m-%d").to_string();
@@ -451,7 +504,22 @@ mod tests {
     }
 
     #[test]
+    fn disk_forecast() {
+        let day = 86400;
+        // 10 GB free, shrinking by 1 GB a day
+        let s: Vec<(i64, i64)> = (0..5).map(|i| (i * day, (14 - i) << 30)).collect();
+        let f = forecast(&s);
+        assert_eq!(f["days_until_full"], 10);
+        assert_eq!(f["free_change_per_day"].as_i64().unwrap() >> 20, -1024);
+        let growing: Vec<(i64, i64)> = (0..5).map(|i| (i * day, (10 + i) << 30)).collect();
+        assert!(forecast(&growing)["days_until_full"].is_null());
+        assert!(forecast(&s[..2])["days_until_full"].is_null());
+    }
+
+    #[test]
     fn dump_headers() {
+        assert!(dump_header_ok("/_db/x/postgres/app.dump", b"PGDMP"));
+        assert!(!dump_header_ok("/_db/x/postgres/app.dump", b"-- SQL"));
         assert!(dump_header_ok("/_db/x/postgres.sql", b"--\n-- PostgreSQL database cluster dump\n"));
         assert!(dump_header_ok("/_db/x/mysql.sql", b"-- MariaDB dump 10.19"));
         assert!(!dump_header_ok("/_db/x/mysql.sql", b"ERROR 1045"));

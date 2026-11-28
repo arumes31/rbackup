@@ -30,6 +30,8 @@ CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY, ts INTEGER, key TEXT, day TEXT, subject TEXT, body TEXT, mailed TEXT, UNIQUE(key, day));
 CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, user TEXT NOT NULL, expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, ts INTEGER, user TEXT, action TEXT, detail TEXT);
+CREATE TABLE IF NOT EXISTS bad_chunks(hash TEXT PRIMARY KEY, ts INTEGER, reason TEXT);
+CREATE TABLE IF NOT EXISTS stats(day TEXT PRIMARY KEY, ts INTEGER, repo INTEGER, free INTEGER);
 "#;
 
 pub const DEFAULT_EXCLUDES: &str = r#"["/proc","/sys","/dev","/run","/tmp","/var/tmp","/mnt","/media","/lost+found",
@@ -49,7 +51,19 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     // read from btrfs/ZFS/LVM snapshots where possible
     ("hosts", "fs_snapshot", "INTEGER NOT NULL DEFAULT 0"),
     ("jobs", "bytes_read", "INTEGER NOT NULL DEFAULT 0"),
+    // pg_dump -Fc per database next to pg_dumpall (selective restores)
+    ("hosts", "per_db_dumps", "INTEGER NOT NULL DEFAULT 1"),
 ];
+
+/// Chunks found damaged and removed: agents re-read the files that used them.
+pub fn record_bad_chunks(c: &Connection, hashes: &[String], reason: &str) {
+    for h in hashes {
+        let _ = c.execute(
+            "INSERT OR REPLACE INTO bad_chunks(hash, ts, reason) VALUES (?1, ?2, ?3)",
+            params![h, now(), reason],
+        );
+    }
+}
 
 fn add_column(c: &Connection, table: &str, col: &str, decl: &str) -> Result<()> {
     let exists: bool = c

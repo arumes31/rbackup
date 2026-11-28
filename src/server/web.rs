@@ -391,6 +391,7 @@ async fn dashboard(State(app): St, _u: User) -> R<Json<Value>> {
     Ok(Json(json!({
         "hosts": hosts, "failures": failures, "default_tz": db::setting(&c, "tz"),
         "server_version": env!("CARGO_PKG_VERSION"),
+        "forecast": sched::forecast_from_db(&c),
         "disk": {"free": free, "total": total, "repo": db::setting(&c, "repo_size").parse::<u64>().unwrap_or(0)},
         "last_verify": serde_json::from_str::<Value>(&db::setting(&c, "last_verify")).unwrap_or(Value::Null),
     })))
@@ -425,7 +426,7 @@ async fn host_get(State(app): St, _u: User, Path(name): Path<String>) -> R<Json<
     let c = app.db();
     let mut v = rows(
         &c,
-        "SELECT name, schedule, tz, includes, excludes, stop_services, retention, full_day, paused, bwlimit_kbit, one_fs, fs_snapshot, last_seen, agent_version, agent_hostname, detect, health, enroll_token IS NOT NULL AS pending_enroll, agent_key_hash IS NOT NULL AS enrolled FROM hosts WHERE name=?1",
+        "SELECT name, schedule, tz, includes, excludes, stop_services, retention, full_day, paused, bwlimit_kbit, one_fs, fs_snapshot, per_db_dumps, last_seen, agent_version, agent_hostname, detect, health, enroll_token IS NOT NULL AS pending_enroll, agent_key_hash IS NOT NULL AS enrolled FROM hosts WHERE name=?1",
         [&name],
     )?;
     let mut h = v.pop().ok_or_else(|| err(StatusCode::NOT_FOUND, "no such host"))?;
@@ -457,6 +458,8 @@ struct HostCfg {
     one_fs: Option<bool>,
     #[serde(default)]
     fs_snapshot: Option<bool>,
+    #[serde(default)]
+    per_db_dumps: Option<bool>,
 }
 
 fn clean_paths(v: Vec<String>) -> R<Vec<String>> {
@@ -514,8 +517,8 @@ async fn host_put(State(app): St, u: User, Path(name): Path<String>, Json(h): Js
     }
     // Options sent as null/absent keep their value.
     c.execute(
-        "UPDATE hosts SET bwlimit_kbit=coalesce(?1, bwlimit_kbit), one_fs=coalesce(?2, one_fs), fs_snapshot=coalesce(?3, fs_snapshot) WHERE name=?4",
-        params![h.bwlimit_kbit, h.one_fs, h.fs_snapshot, name],
+        "UPDATE hosts SET bwlimit_kbit=coalesce(?1, bwlimit_kbit), one_fs=coalesce(?2, one_fs), fs_snapshot=coalesce(?3, fs_snapshot), per_db_dumps=coalesce(?4, per_db_dumps) WHERE name=?5",
+        params![h.bwlimit_kbit, h.one_fs, h.fs_snapshot, h.per_db_dumps, name],
     )?;
     db::audit(&c, &u.name, "host-edit", &name);
     Ok(StatusCode::NO_CONTENT)
@@ -549,6 +552,7 @@ pub(super) fn min_agent_version(kind: &str, p: &Value) -> Option<&'static str> {
         "rotate" => Some("0.5.0"),
         // older agents ignore both: a dry run would restore, no_meta would set owners anyway
         "restore" if p["dry_run"].as_bool() == Some(true) || p["no_meta"].as_bool() == Some(true) => Some("0.5.0"),
+        "dbrestore" if p["engine"] == "pgrestore" => Some("0.5.0"),
         _ => None,
     }
 }
@@ -694,12 +698,13 @@ async fn snap_ls(State(app): St, _u: User, Path((host, id)): Path<(String, Strin
     if dir == "/" && s.entries.iter().any(|e| e.path.starts_with("/_db/")) && !s.entries.iter().any(|e| e.path == "/_db") {
         items.push(json!({"path": "/_db", "kind": "d", "size": 0, "mode": 0o700, "mtime": s.finished}));
     }
-    let virt: std::collections::BTreeSet<String> = if dir == "/_db" {
+    // Dump folders below /_db only exist as path prefixes of the dump files.
+    let virt: std::collections::BTreeSet<String> = if dir == "/_db" || dir.starts_with("/_db/") {
+        let prefix = format!("{dir}/");
         s.entries
             .iter()
-            .filter(|e| e.path.starts_with("/_db/"))
-            .map(|e| parent_of(&e.path).to_string())
-            .filter(|p| p != "/_db")
+            .filter_map(|e| e.path.strip_prefix(&prefix))
+            .filter_map(|rest| rest.split_once('/').map(|(first, _)| format!("{prefix}{first}")))
             .collect()
     } else {
         Default::default()
@@ -840,7 +845,13 @@ fn write_archive(repo: Arc<crate::repo::Repo>, entries: Vec<Entry>, base: String
     Ok(())
 }
 
-async fn snap_download(State(app): St, u: User, Path((host, id)): Path<(String, String)>, Query(q): Query<PathQ>) -> R<Response> {
+async fn snap_download(
+    State(app): St,
+    u: User,
+    headers: HeaderMap,
+    Path((host, id)): Path<(String, String)>,
+    Query(q): Query<PathQ>,
+) -> R<Response> {
     // Downloads hand out backup contents (incl. DB dumps and secrets): admins only.
     u.admin()?;
     let s = load(&app, host.clone(), id.clone()).await?;
@@ -849,12 +860,24 @@ async fn snap_download(State(app): St, u: User, Path((host, id)): Path<(String, 
     if sel.is_empty() && path != "/_db" {
         return Err(err(StatusCode::NOT_FOUND, "path not in snapshot"));
     }
-    db::audit(&app.db(), &u.name, "download", &format!("{host}/{id}:{path}"));
+    let single = sel.len() == 1 && sel[0].kind == 'f';
+    // Single files can be resumed (HTTP range requests); archives are generated on the fly.
+    let range = if single {
+        headers
+            .get(header::RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|h| crate::repo::parse_range(h, sel[0].size))
+    } else {
+        None
+    };
+    if range.is_none_or(|(a, _)| a == 0) {
+        db::audit(&app.db(), &u.name, "download", &format!("{host}/{id}:{path}"));
+    }
     let name = path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("root").to_string();
     let repo = app.repo.clone();
     let (rd, wr) = tokio::io::duplex(256 * 1024);
-    let single = sel.len() == 1 && sel[0].kind == 'f';
     let zip = q.fmt == "zip";
+    let size = if single { sel[0].size } else { 0 };
     let filename = if single {
         name.clone()
     } else if zip {
@@ -864,7 +887,9 @@ async fn snap_download(State(app): St, u: User, Path((host, id)): Path<(String, 
     };
     tokio::task::spawn_blocking(move || {
         let mut w = tokio_util::io::SyncIoBridge::new(wr);
-        let r = if single {
+        let r = if let Some((a, b)) = range {
+            crate::repo::restore_range(&repo, &sel[0], a, b, &mut w)
+        } else if single {
             crate::repo::restore_file(&repo, &sel[0], &mut w)
         } else {
             write_archive(repo, sel, path, zip, &mut w)
@@ -879,14 +904,31 @@ async fn snap_download(State(app): St, u: User, Path((host, id)): Path<(String, 
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' })
         .collect();
-    Ok((
+    let mut resp = (
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
             (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{safe}\"")),
         ],
         body,
     )
-        .into_response())
+        .into_response();
+    if single {
+        let h = resp.headers_mut();
+        h.insert(header::ACCEPT_RANGES, header::HeaderValue::from_static("bytes"));
+        let (len, status) = match range {
+            Some((a, b)) => {
+                h.insert(
+                    header::CONTENT_RANGE,
+                    header::HeaderValue::from_str(&format!("bytes {a}-{b}/{size}")).map_err(anyhow::Error::from)?,
+                );
+                (b - a + 1, StatusCode::PARTIAL_CONTENT)
+            }
+            None => (size, StatusCode::OK),
+        };
+        h.insert(header::CONTENT_LENGTH, header::HeaderValue::from(len));
+        *resp.status_mut() = status;
+    }
+    Ok(resp)
 }
 
 async fn snap_diff(State(app): St, _u: User, Path((host, id)): Path<(String, String)>, Query(q): Query<PathQ>) -> R<Json<Value>> {
@@ -1009,22 +1051,42 @@ struct DbRestoreReq {
     #[serde(default)]
     container: String,
     confirm: String,
+    /// per-database dumps (.dump): target database, default the dumped one
+    #[serde(default)]
+    database: String,
+    /// per-database dumps: restore only this table ([schema.]table)
+    #[serde(default)]
+    table: String,
 }
 
 async fn dbrestore(State(app): St, u: User, Json(r): Json<DbRestoreReq>) -> R<Json<Value>> {
     u.admin()?;
-    let want = if r.container.is_empty() {
+    let per_db = r.path.ends_with(".dump") && r.path.contains("/postgres/");
+    let database = if per_db && r.database.is_empty() {
+        r.path.rsplit('/').next().unwrap_or("").trim_end_matches(".dump").to_string()
+    } else {
+        r.database.clone()
+    };
+    if per_db && (!crate::agent::db::valid_db_name(&database) || !(r.table.is_empty() || crate::agent::db::valid_db_name(&r.table))) {
+        return Err(err(StatusCode::BAD_REQUEST, "invalid database or table name"));
+    }
+    let mut want = if r.container.is_empty() {
         format!("{}/native", r.target_host)
     } else {
         format!("{}/{}", r.target_host, r.container)
     };
+    if per_db {
+        want = format!("{want}/{database}");
+    }
     if r.confirm != want {
         return Err(err(
             StatusCode::BAD_REQUEST,
             format!("type \"{want}\" to confirm overwriting that database"),
         ));
     }
-    let engine = if r.path.ends_with("/postgres.sql") {
+    let engine = if per_db {
+        "pgrestore"
+    } else if r.path.ends_with("/postgres.sql") {
         "postgres"
     } else if r.path.ends_with("/mysql.sql") {
         "mysql"
@@ -1042,7 +1104,8 @@ async fn dbrestore(State(app): St, u: User, Json(r): Json<DbRestoreReq>) -> R<Js
         &u,
         &r.target_host,
         "dbrestore",
-        json!({"src_host": r.host, "snapshot": r.snapshot, "path": r.path, "engine": engine, "container": r.container}),
+        json!({"src_host": r.host, "snapshot": r.snapshot, "path": r.path, "engine": engine, "container": r.container,
+               "database": database, "table": r.table}),
     )
 }
 
@@ -1094,8 +1157,13 @@ async fn health(State(app): St, _u: User) -> R<Json<Value>> {
         [],
     )?;
     let alerts = rows(&c, "SELECT ts, subject, mailed FROM alerts ORDER BY id DESC LIMIT 30", [])?;
+    let bad_chunks: i64 = c.query_row("SELECT count(*) FROM bad_chunks", [], |r| r.get(0))?;
+    let packs = app.repo.pack_stats();
     Ok(Json(json!({
         "maintenance": maint, "test_restores": verify, "alerts": alerts,
+        "forecast": sched::forecast_from_db(&c),
+        "bad_chunks": bad_chunks,
+        "packs": {"packs": packs.0, "chunks": packs.1},
         "disk": {"free": app.free_bytes(), "total": super::total_bytes(app.repo.root()), "repo": db::setting(&c, "repo_size").parse::<u64>().unwrap_or(0)},
         "last_verify": serde_json::from_str::<Value>(&db::setting(&c, "last_verify")).unwrap_or(Value::Null),
     })))

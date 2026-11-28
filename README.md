@@ -7,7 +7,7 @@ provides the server (scheduler, repository, web UI) and the agent that runs on e
 
 - **Server**: a Docker container on backup-server that keeps its data in `/srv/rbackup`. The web UI and API listen on the private (VPN) address only, `http://192.0.2.10:8470`.
 - **Agent**: a static binary run by systemd or OpenRC on each host, for x86_64 and aarch64. It dials out to the server and long-polls for commands from a closed set: backup, restore, DB reload, detect, update, key rotation. Hosts need no open ports. It runs at the lowest CPU and idle I/O priority (set by the agent itself, so OpenRC hosts get it too).
-- **Data path**: the agent splits files into content-defined chunks (FastCDC, about 1 MiB), hashes them with BLAKE3 and uploads only chunks the server doesn't have yet, zstd-compressed. Existence checks, compression and uploads run in three worker threads; data that does not compress (media, archives) is stored with the fastest zstd level. The server re-checks each hash, encrypts the chunk with XChaCha20-Poly1305 and stores it under `repo/chunks/`. Snapshot manifests are stored encrypted under `repo/snapshots/<host>/`.
+- **Data path**: the agent splits files into content-defined chunks (FastCDC, about 1 MiB), hashes them with BLAKE3 and uploads only chunks the server doesn't have yet, zstd-compressed. Existence checks, compression and uploads run in three worker threads; data that does not compress (media, archives) is stored with the fastest zstd level. The server re-checks each hash, encrypts the chunk with XChaCha20-Poly1305 and stores it under `repo/chunks/`; chunks smaller than 64 KiB (typically small files) are appended to pack files under `repo/packs/` to keep the file count down. Small chunk files of older repositories are moved into packs by the next maintenance run. **Repositories with packs cannot be read by versions before 0.5.0.** Snapshot manifests are stored encrypted under `repo/snapshots/<host>/`.
 - **Backup types**:
   - Incremental (daily): files whose size, mtime, ctime and inode are unchanged reuse their previous chunk lists. The agent keeps the last committed manifest in `/var/lib/rbackup`, so the server sends it only when it is no longer the newest.
   - Full (weekly, Sunday by default): every file is read and hashed again.
@@ -31,7 +31,7 @@ Before every backup the agent detects databases running natively or in Docker an
 
 | Engine | Method |
 |---|---|
-| PostgreSQL (incl. Immich) | `pg_dumpall --clean --if-exists`, streamed into the snapshot as `/_db/<container>/postgres.sql` |
+| PostgreSQL (incl. Immich) | `pg_dumpall --clean --if-exists`, streamed into the snapshot as `/_db/<container>/postgres.sql`; in addition each database as `/_db/<container>/postgres/<db>.dump` (`pg_dump -Fc -Z0`, per host option, on by default) so one database or one table can be restored |
 | PostgreSQL under Patroni | same, connecting with `connect_address`, superuser and TLS settings from the Patroni config (read at dump time, never stored) |
 | MySQL / MariaDB | `mariadb-dump`/`mysqldump --single-transaction` (`--lock-all-tables` for Aria images) |
 | MongoDB | `mongodump --archive` |
@@ -63,7 +63,8 @@ backup containers that merely ship `pg_dumpall` are ignored.
    - GC;
    - decrypting and re-hashing a random 5% of all chunks (100% on the 1st of the month).
 3. **Weekly test restore (Sunday):** for each host, 25 random files plus every DB dump are restored and hash-verified, and each dump's header is checked.
-4. **Continuous:** agent online status, no successful backup for more than 26 h, and free space on the backup disk. Uploads are refused below `min_free_gb` so other services on the disk are not starved.
+4. **Self-healing:** a chunk that fails verification (or the check after an unclean shutdown) is removed and recorded. Until it is back, the server leaves the files that used it out of the parent it sends, so the next backup reads them again and uploads the chunk anew; that also repairs older restore points that share it.
+5. **Continuous:** agent online status, no successful backup for more than 26 h, and free space on the backup disk. Uploads are refused below `min_free_gb` so other services on the disk are not starved.
 
 Failures show up on the dashboard and are mailed via SMTP (Settings → E-mail alerts).
 
@@ -85,9 +86,10 @@ The UI is laid out like a backup console. Views update live: the server pushes a
   - folders, search and per-entry metadata;
   - download a file, or a folder as `.tar.zst` or `.zip`;
   - restore selected paths to the original location or an alternate directory, on the same host or another one, with an overwrite policy; optionally without owner/permissions/extended attributes, or as a dry run that only lists what would happen. Progress shows bytes, percentage and time left;
-  - load a DB dump into a container or native service, after a typed confirmation.
+  - load a DB dump into a container or native service, after a typed confirmation; a per-database dump restores one database (which must exist) or a single table of it.
+  - single files download with HTTP range support, so interrupted downloads resume (`curl -C -`); folder archives are generated on the fly and are not resumable.
 - **Sessions:** live log and progress, stop. Backups show bytes read and uploaded with their rates, and how many files were unchanged, resumed, new, changed or deleted.
-- **Health:** maintenance runs, test restores, alerts, "verify now".
+- **Health:** maintenance runs, test restores, alerts, "verify now", a forecast of when the backup disk is full (from the daily free-space samples of the last 30 days; also in the status bar below 60 days), packed chunks and damaged chunks waiting to be re-uploaded.
 - **Settings:** defaults, SMTP with a test mail, users (admin / viewer), repository key export (re-asks for the password), audit log.
 
 Viewers can browse everything but cannot download, restore or change anything. Sessions are stored

@@ -62,6 +62,8 @@ export function renderStatus() {
     const bad = d.hosts.filter((h) => h.status.state === "red").length;
     kids.push(el("span", {}, `Repository: ${fmtBytes(d.disk.repo)}`), el("span", {}, `Disk free: ${fmtBytes(d.disk.free)} of ${fmtBytes(d.disk.total)}`),
       el("span", {}, `Hosts: ${d.hosts.length}${bad ? ` · ${bad} failing` : ""}`));
+    const fc = d.forecast;
+    if (fc && fc.days_until_full !== null && fc.days_until_full !== undefined && fc.days_until_full < 60) kids.push(el("span", { class: "warn" }, `Disk full in ~${fc.days_until_full} days`));
     const old = d.hosts.filter(outdated).length;
     if (old) kids.push(el("span", { class: "warn" }, `${old} agents outdated`));
   }

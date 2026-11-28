@@ -42,6 +42,7 @@ docker exec $P-agent sh -c '
   sqlite3 /testdata/app.db "PRAGMA journal_mode=WAL; CREATE TABLE k(v); INSERT INTO k VALUES (42);" >/dev/null
   apk add -q attr >/dev/null
   setfattr -n user.rbackup -v hello /testdata/sub/hello.txt 2>/dev/null || echo "no user xattrs on this filesystem"
+  head -c 200000 /dev/urandom > /testdata/heal.bin   # one incompressible chunk, a loose chunk file
   truncate -s 64M /testdata/sparse.img && echo middle | dd of=/testdata/sparse.img bs=1M seek=20 conv=notrunc 2>/dev/null
   echo ready'
 
@@ -50,7 +51,7 @@ docker exec $P-agent rbackup enroll http://$P-server:8470 "$TOKEN"
 # Restart loop like systemd (Restart=always): self-update and rollback rely on it.
 docker exec -d $P-agent sh -c 'while true; do RBACKUP_CHECKPOINT_SECS=2 rbackup agent >>/var/log/agent.log 2>&1; sleep 1; done'
 
-docker run --rm -i --network $NET -e S=http://$P-server:8470 alpine:3.22 sh -s <<'CHECK'
+docker run --rm -i --network $NET -e S=http://$P-server:8470 -e P=$P alpine:3.22 sh -s <<'CHECK'
 set -eu
 apk add -q curl jq >/dev/null
 J=/tmp/jar
@@ -85,6 +86,9 @@ api GET /api/jobs/$J1 | jq -r .log | grep -q "SQLite databases copied" || fail "
 api GET /api/jobs/$J1 | jq -e '(.result | fromjson | .stats.files > 0 and .stats.new_files > 0) and .bytes_read > 0' >/dev/null || fail "file counts / bytes read missing"
 INFO=$(api GET /api/snapshots/testhost/$SNAP)
 [ "$(echo "$INFO" | jq '.containers | length')" -ge 2 ] || fail "docker containers not recorded"
+echo "$INFO" | jq -e --arg p "/_db/$P-pg/postgres/app.dump" '.dbs | map(.path) | index($p)' >/dev/null || { echo "$INFO" | jq .dbs; fail "per-database dump missing"; }
+PGC="$P-pg"
+api GET "/api/snapshots/testhost/$SNAP/ls?path=/_db/$PGC" | jq -e '.items | map(.path) | index("/_db/'"$PGC"'/postgres")' >/dev/null || fail "dump folder not listed"
 echo "$INFO" | jq -e '[.containers[] | tostring] | all(test("PASSWORD") | not)' >/dev/null || fail "container env leaked into the manifest"
 [ "$(echo "$INFO" | jq '.dbs | length')" -ge 2 ] || fail "expected >=2 db dumps"
 api GET "/api/snapshots/testhost/$SNAP/ls?path=/testdata" | jq -e '.items | map(.path) | index("/testdata/app.db")' >/dev/null || fail "app.db missing"
@@ -105,6 +109,14 @@ curl -fsS -b $J "$S/api/snapshots/testhost/$LAST/download?path=/testdata" -o /tm
 curl -fsS -b $J "$S/api/snapshots/testhost/$LAST/download?path=/testdata&fmt=zip" -o /tmp/d.zip
 unzip -l /tmp/d.zip | grep -q sub/hello.txt || fail "zip content"
 curl -fsS -b $J "$S/api/snapshots/testhost/$LAST/download?path=/testdata/sub/hello.txt" | grep -q hello || fail "single file download"
+echo "== resumable single-file download (HTTP range)"
+U="$S/api/snapshots/testhost/$LAST/download?path=/testdata/big.bin"
+curl -fsS -b $J "$U" -o /tmp/full
+code=$(curl -sS -b $J -r 1048500-1048699 -o /tmp/part -w '%{http_code}' "$U")
+[ "$code" = 206 ] && [ "$(stat -c %s /tmp/part)" = 200 ] || fail "range request ($code)"
+dd if=/tmp/full bs=1 skip=1048500 count=200 2>/dev/null | cmp -s - /tmp/part || fail "range content"
+head -c 3000000 /tmp/full > /tmp/resumed && curl -fsS -b $J -C - -o /tmp/resumed "$U" && cmp -s /tmp/full /tmp/resumed || fail "resumed download differs"
+api GET /api/health | jq -e '.packs.chunks > 0' >/dev/null || fail "small chunks not packed"
 
 echo "== diff"
 api GET "/api/snapshots/testhost/$LAST/diff?other=$(api GET /api/hosts/testhost/snapshots | jq -r '.[1].id')" | jq -e '.counts' >/dev/null || fail diff
@@ -170,6 +182,25 @@ for i in $(seq 120); do st=$(api GET /api/jobs/$D | jq -r .status); case $st in 
 CHECK
 [ "$(docker exec $P-pg psql -U app -d app -tAc 'select count(*) from t')" = 3 ] || { echo "FAIL: table not restored"; exit 1; }
 echo "database reload ok"
+
+# One table from the per-database dump (pg_dump -Fc), the rest of the database untouched.
+docker exec $P-pg psql -U app -d app -c "DROP TABLE t; CREATE TABLE keep_me(x int);" >/dev/null
+docker run --rm -i --network $NET -e S=http://$P-server:8470 -e P=$P alpine:3.22 sh -s <<'CHECK'
+set -eu
+apk add -q curl jq >/dev/null
+J=/tmp/jar
+api() { m=$1; u=$2; shift 2; curl -fsS -b $J -c $J -X "$m" -H 'x-rbackup: 1' -H 'Content-Type: application/json' "$S$u" "$@"; }
+api POST /api/login -d '{"user":"admin","pass":"admin-pass-123"}' >/dev/null
+LAST=$(api GET /api/hosts/testhost/snapshots | jq -r '.[0].id')
+DUMP="/_db/$P-pg/postgres/app.dump"
+CT=$(echo "$DUMP" | cut -d/ -f3)
+D=$(api POST /api/dbrestore -d "{\"host\":\"testhost\",\"snapshot\":\"$LAST\",\"path\":\"$DUMP\",\"target_host\":\"testhost\",\"container\":\"$CT\",\"database\":\"app\",\"table\":\"public.t\",\"confirm\":\"testhost/$CT/app\"}" | jq .job)
+for i in $(seq 120); do st=$(api GET /api/jobs/$D | jq -r .status); case $st in queued|running) sleep 2;; *) break;; esac; done
+[ "$st" = success ] || { api GET /api/jobs/$D | jq -r '.error, .log'; echo "FAIL table restore $st"; exit 1; }
+CHECK
+[ "$(docker exec $P-pg psql -U app -d app -tAc 'select count(*) from t')" = 3 ] || { echo "FAIL: table not restored from the per-database dump"; exit 1; }
+docker exec $P-pg psql -U app -d app -tAc "select 1 from keep_me" >/dev/null || { echo "FAIL: table restore touched other tables"; exit 1; }
+echo "single table restored from the per-database dump"
 
 # Live SQLite in WAL mode: a write that only lands in the -wal file leaves the main file's
 # mtime/ctime unchanged. The next incremental must still capture it.
@@ -306,6 +337,25 @@ job_field $B .log | grep -q "resuming: [1-9]" || { job_field $B .log | head -5; 
 docker exec $P-agent rm -rf /testdata/c1 /testdata/c2 /testdata/c3
 capi PUT /api/hosts/testhost -d '{"schedule":"","tz":"","includes":["/testdata"],"excludes":[],"stop_services":[],"retention":14,"full_day":0,"paused":false,"bwlimit_kbit":0}' >/dev/null
 echo "killed agent: job failed at once, next run resumed from the checkpoint"
+
+# Self-heal: a damaged chunk is removed by verification and uploaded again by the next backup.
+H=$(docker exec $P-agent sh -c 'apk add -q b3sum >/dev/null && b3sum /testdata/heal.bin' | cut -d' ' -f1)
+docker exec -u 0 $P-server sh -c "f=/data/repo/chunks/\$(echo $H | cut -c1-2)/$H; test -f \$f && printf X | dd of=\$f bs=1 seek=100 conv=notrunc 2>/dev/null" || { echo "FAIL: test setup, chunk of heal.bin not found"; exit 1; }
+wait_maint() {
+  sleep 3
+  for i in $(seq 120); do s=$(capi GET /api/health | docker exec -i $P-cli jq -r '.maintenance[0].status'); [ "$s" = running ] || break; sleep 2; done
+  echo "$s"
+}
+capi POST /api/health/verify -d '{"full":true}' >/dev/null
+[ "$(wait_maint)" = failed ] || { echo "FAIL: damaged chunk not detected"; exit 1; }
+[ "$(capi GET /api/health | docker exec -i $P-cli jq .bad_chunks)" -ge 1 ] || { echo "FAIL: damaged chunk not recorded"; exit 1; }
+B=$(capi POST /api/hosts/testhost/run -d '{"full":false}' | docker exec -i $P-cli jq .job)
+[ "$(wait_done $B)" = success ] || { job_field $B '.error, .log' | tail -20; echo "FAIL: backup after damage"; exit 1; }
+job_field $B .log | grep -q "healed" || { echo "FAIL: chunk not uploaded again"; exit 1; }
+[ "$(capi GET /api/health | docker exec -i $P-cli jq .bad_chunks)" = 0 ] || { echo "FAIL: bad chunk still pending"; exit 1; }
+capi POST /api/health/verify -d '{"full":true}' >/dev/null
+[ "$(wait_maint)" = success ] || { capi GET /api/health | docker exec -i $P-cli jq '.maintenance[0]'; echo "FAIL: verification after healing"; exit 1; }
+echo "damaged chunk removed, re-uploaded and verified"
 
 # Disaster recovery: restore straight from the repo with only the key.
 docker exec $P-server sh -c '

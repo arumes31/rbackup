@@ -386,9 +386,88 @@ pub fn dump_cmd(db: &DbInfo, ctrs: &[Ctr], tcp: bool) -> Result<Vec<String>> {
     Ok(a)
 }
 
-/// Argument vector that loads a dump from stdin.
-pub fn load_cmd(engine: &str, container: &str, ctrs: &[Ctr]) -> Result<Vec<String>> {
+/// Database and table names that may be used as path components and arguments.
+pub fn valid_db_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 63 * 2 + 1
+        && !s.starts_with(['-', '.'])
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
+/// Prefix for running a Postgres client tool (psql, pg_dump, pg_restore) against `db`:
+/// returns (argv up to the tool name, connection arguments).
+fn pg_tool(db: &DbInfo, ctrs: &[Ctr], tcp: bool, tool: &str, stdin: bool) -> Result<(Vec<String>, Vec<String>)> {
     let s = |x: &str| x.to_string();
+    if db.container.is_empty() {
+        return Ok((["runuser", "-u", "postgres", "--", tool].map(s).to_vec(), vec![]));
+    }
+    let c = ctrs.iter().find(|c| c.name == db.container).context("container is not running")?;
+    let mut a = vec![s("docker"), s("exec")];
+    if stdin {
+        a.push(s("-i"));
+    }
+    let (env, conn) = pg_conn(c, tcp);
+    for e in env {
+        a.extend([s("-e"), e]);
+    }
+    a.extend([c.name.clone(), s(tool)]);
+    Ok((a, conn))
+}
+
+/// Lists the databases worth dumping one by one.
+pub fn pg_list_cmd(db: &DbInfo, ctrs: &[Ctr], tcp: bool) -> Result<Vec<String>> {
+    let (mut a, conn) = pg_tool(db, ctrs, tcp, "psql", false)?;
+    a.extend(conn);
+    a.extend(
+        [
+            "-d",
+            "postgres",
+            "-At",
+            "-c",
+            "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY 1",
+        ]
+        .map(String::from),
+    );
+    Ok(a)
+}
+
+/// One database in pg_dump custom format, uncompressed: the chunk store compresses and
+/// deduplicates it (built-in compression would defeat deduplication).
+pub fn pg_dump_db_cmd(db: &DbInfo, ctrs: &[Ctr], tcp: bool, name: &str) -> Result<Vec<String>> {
+    if !valid_db_name(name) {
+        bail!("unsupported database name {name:?}");
+    }
+    let (mut a, conn) = pg_tool(db, ctrs, tcp, "pg_dump", false)?;
+    a.extend(conn);
+    a.extend(["-Fc", "-Z0", "-d", name].map(String::from));
+    Ok(a)
+}
+
+/// Argument vector that loads a dump from stdin.
+pub fn load_cmd(engine: &str, container: &str, ctrs: &[Ctr], database: &str, table: &str) -> Result<Vec<String>> {
+    let s = |x: &str| x.to_string();
+    if engine == "pgrestore" {
+        // One database (or one table of it) from a pg_dump -Fc file; replaces what it restores.
+        if !valid_db_name(database) || !(table.is_empty() || valid_db_name(table)) {
+            bail!("invalid database or table name");
+        }
+        let info = DbInfo {
+            engine: "postgres".into(),
+            container: container.into(),
+            method: "dump".into(),
+            data_dir: String::new(),
+        };
+        let (mut a, conn) = pg_tool(&info, ctrs, false, "pg_restore", true)?;
+        a.extend(conn);
+        a.extend(["-d", database, "--clean", "--if-exists", "--exit-on-error"].map(s));
+        // pg_restore -t takes a bare table name; a schema goes to -n.
+        match table.split_once('.') {
+            Some((schema, t)) => a.extend([s("-n"), s(schema), s("-t"), s(t)]),
+            None if !table.is_empty() => a.extend([s("-t"), s(table)]),
+            None => {}
+        }
+        return Ok(a);
+    }
     if container.is_empty() {
         return Ok(match engine {
             "postgres" => ["runuser", "-u", "postgres", "--", "psql", "-d", "postgres", "-q"].map(s).to_vec(),
@@ -559,6 +638,33 @@ crond"
         assert_eq!(data_dir(&ls, "mysql"), "/opt/mdb/databases");
         let none = ctr("postgres:16", &[], &[]);
         assert_eq!(data_dir(&none, "postgres"), "");
+    }
+
+    #[test]
+    fn per_database_args() {
+        assert!(valid_db_name("immich") && valid_db_name("public.assets") && valid_db_name("app_2"));
+        assert!(!valid_db_name("-c") && !valid_db_name("a b") && !valid_db_name("") && !valid_db_name("x;y"));
+        let p = Ctr {
+            name: "pg".into(),
+            ..ctr("postgres:16", &[("POSTGRES_USER", "app"), ("POSTGRES_PASSWORD", "pw")], &[])
+        };
+        let db = DbInfo {
+            engine: "postgres".into(),
+            container: "pg".into(),
+            method: "dump".into(),
+            data_dir: String::new(),
+        };
+        let a = pg_dump_db_cmd(&db, std::slice::from_ref(&p), false, "app").unwrap();
+        assert_eq!(&a[a.len() - 4..], ["-Fc", "-Z0", "-d", "app"]);
+        assert!(pg_dump_db_cmd(&db, std::slice::from_ref(&p), false, "--help").is_err());
+        let l = load_cmd("pgrestore", "pg", std::slice::from_ref(&p), "app", "public.t").unwrap();
+        assert_eq!(&l[..3], ["docker", "exec", "-i"]);
+        assert!(l.contains(&"PGPASSWORD=pw".to_string()));
+        assert_eq!(
+            &l[l.len() - 9..],
+            ["-d", "app", "--clean", "--if-exists", "--exit-on-error", "-n", "public", "-t", "t"]
+        );
+        assert!(load_cmd("pgrestore", "pg", &[p], "app", "x;drop").is_err());
     }
 
     #[test]

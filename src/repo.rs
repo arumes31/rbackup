@@ -2,7 +2,11 @@
 //!
 //! Layout (everything needed for disaster recovery lives here, SQLite is only a cache):
 //!   chunks/<2 hex>/<64 hex>        = MAGIC | nonce(24) | XChaCha20-Poly1305(zstd(chunk)), AAD = hash
+//!   packs/<8 digits>.pack          = records of small chunks: PACK_MAGIC | 64 hex hash | u32 BE len | sealed chunk
 //!   snapshots/<host>/<id>.snap     = MAGIC | nonce(24) | XChaCha20-Poly1305(zstd(json Snapshot)), AAD = "snap:<host>/<id>"
+//! Packs keep the file count down (each small file is its own chunk). They are self-describing:
+//! the index is rebuilt by reading the record headers when the repo is opened. Versions before
+//! 0.5.0 cannot read packed chunks.
 //! The key (32 bytes, hex) is kept outside the repo directory.
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -10,12 +14,40 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 const MAGIC: &[u8; 4] = b"RBK1";
+const PACK_MAGIC: &[u8; 4] = b"RBP1";
+const PACK_HEADER: u64 = 4 + 64 + 4;
+/// Sealed chunks below this size go into packs.
+pub const PACK_BELOW: usize = 64 * 1024;
+/// A pack is closed and a new one started at this size.
+const PACK_MAX: u64 = 64 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Loc {
+    pack: u32,
+    /// offset of the sealed bytes (after the record header)
+    off: u64,
+    len: u32,
+}
+
+#[derive(Default)]
+struct Packs {
+    index: HashMap<[u8; 32], Loc>,
+    /// pack currently appended to
+    writer: Option<(u32, fs::File, u64)>,
+    next: u32,
+}
+
+fn key_of(h: &str) -> Option<[u8; 32]> {
+    hex::decode(h).ok()?.try_into().ok()
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Entry {
@@ -92,6 +124,7 @@ pub fn valid_name(s: &str) -> bool {
 pub struct Repo {
     root: PathBuf,
     cipher: XChaCha20Poly1305,
+    packs: Mutex<Packs>,
 }
 
 pub fn load_or_create_key(path: &Path) -> Result<[u8; 32]> {
@@ -145,10 +178,196 @@ impl Repo {
     pub fn open(root: &Path, key: [u8; 32]) -> Result<Repo> {
         fs::create_dir_all(root.join("chunks"))?;
         fs::create_dir_all(root.join("snapshots"))?;
-        Ok(Repo {
+        fs::create_dir_all(root.join("packs"))?;
+        let r = Repo {
             root: root.to_path_buf(),
             cipher: XChaCha20Poly1305::new(&key.into()),
-        })
+            packs: Mutex::new(Packs::default()),
+        };
+        r.load_packs()?;
+        Ok(r)
+    }
+
+    fn packs(&self) -> std::sync::MutexGuard<'_, Packs> {
+        self.packs.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn pack_path(&self, id: u32) -> PathBuf {
+        self.root.join("packs").join(format!("{id:08}.pack"))
+    }
+
+    fn pack_ids(&self) -> Result<Vec<u32>> {
+        let mut v = vec![];
+        for e in fs::read_dir(self.root.join("packs"))? {
+            let n = e?.file_name().to_string_lossy().into_owned();
+            if let Some(id) = n.strip_suffix(".pack").and_then(|s| s.parse().ok()) {
+                v.push(id);
+            }
+        }
+        v.sort();
+        Ok(v)
+    }
+
+    /// Records of one pack: (hash, location). A damaged or truncated tail (a crash while
+    /// appending, before the chunk was ever committed) is cut off.
+    fn scan_pack(&self, id: u32) -> Result<Vec<(String, Loc)>> {
+        let p = self.pack_path(id);
+        // Read-only, so disaster recovery also works from a read-only copy of the repo.
+        let mut f = fs::File::open(&p)?;
+        let size = f.metadata()?.len();
+        let mut out = vec![];
+        let mut off = 0u64;
+        let mut head = [0u8; PACK_HEADER as usize];
+        while off + PACK_HEADER <= size {
+            f.seek(SeekFrom::Start(off))?;
+            f.read_exact(&mut head)?;
+            let h = String::from_utf8_lossy(&head[4..68]).into_owned();
+            let len = u32::from_be_bytes(head[68..72].try_into()?);
+            if &head[..4] != PACK_MAGIC || !valid_hash(&h) || off + PACK_HEADER + len as u64 > size {
+                break;
+            }
+            out.push((
+                h,
+                Loc {
+                    pack: id,
+                    off: off + PACK_HEADER,
+                    len,
+                },
+            ));
+            off += PACK_HEADER + len as u64;
+        }
+        if off < size {
+            eprintln!("pack {}: cutting {} damaged trailing bytes", p.display(), size - off);
+            if let Err(e) = fs::OpenOptions::new().write(true).open(&p).and_then(|w| w.set_len(off)) {
+                eprintln!("pack {}: cannot cut ({e}), ignoring the tail", p.display());
+            }
+        }
+        Ok(out)
+    }
+
+    fn load_packs(&self) -> Result<()> {
+        let mut index = HashMap::new();
+        let ids = self.pack_ids()?;
+        for id in &ids {
+            for (h, loc) in self.scan_pack(*id)? {
+                if let Some(k) = key_of(&h) {
+                    index.insert(k, loc);
+                }
+            }
+        }
+        let mut p = self.packs();
+        p.index = index;
+        p.next = ids.last().map(|i| i + 1).unwrap_or(0);
+        p.writer = None; // never append to a pack written by an earlier process
+        Ok(())
+    }
+
+    /// Append sealed bytes for `h` to the open pack (caller holds the lock).
+    fn pack_append(&self, p: &mut Packs, h: &str, sealed: &[u8]) -> Result<()> {
+        if p.writer.as_ref().is_none_or(|(_, _, len)| *len >= PACK_MAX) {
+            let id = p.next;
+            p.next += 1;
+            let f = fs::OpenOptions::new().create_new(true).append(true).open(self.pack_path(id))?;
+            p.writer = Some((id, f, 0));
+        }
+        let Some((id, f, len)) = p.writer.as_mut() else {
+            bail!("no pack writer")
+        };
+        let mut rec = Vec::with_capacity(PACK_HEADER as usize + sealed.len());
+        rec.extend_from_slice(PACK_MAGIC);
+        rec.extend_from_slice(h.as_bytes());
+        rec.extend_from_slice(&(sealed.len() as u32).to_be_bytes());
+        rec.extend_from_slice(sealed);
+        f.write_all(&rec)?;
+        let loc = Loc {
+            pack: *id,
+            off: *len + PACK_HEADER,
+            len: sealed.len() as u32,
+        };
+        *len += rec.len() as u64;
+        if let Some(k) = key_of(h) {
+            p.index.insert(k, loc);
+        }
+        Ok(())
+    }
+
+    fn read_packed(&self, loc: Loc) -> Result<Vec<u8>> {
+        let f = fs::File::open(self.pack_path(loc.pack))?;
+        let mut buf = vec![0u8; loc.len as usize];
+        f.read_exact_at(&mut buf, loc.off)?;
+        Ok(buf)
+    }
+
+    fn packed(&self, h: &str) -> Option<Loc> {
+        key_of(h).and_then(|k| self.packs().index.get(&k).copied())
+    }
+
+    /// Rewrite every pack that holds a record failing `keep`: the kept records move to a new
+    /// pack, the old pack is deleted after a sync. Returns (records dropped, bytes freed).
+    /// Caller must hold the repo write lock (no uploads meanwhile).
+    fn rewrite_packs(&self, keep: impl Fn(&str, Loc) -> bool) -> Result<(u64, u64)> {
+        // Close the open pack so every existing pack is immutable while we work.
+        self.packs().writer = None;
+        let (mut dropped, mut freed) = (0u64, 0u64);
+        let mut old = vec![];
+        for id in self.pack_ids()? {
+            let recs = self.scan_pack(id)?;
+            if recs.iter().all(|(h, l)| keep(h, *l)) {
+                continue;
+            }
+            for (h, l) in &recs {
+                if keep(h, *l) {
+                    let sealed = self.read_packed(*l)?;
+                    let mut p = self.packs();
+                    self.pack_append(&mut p, h, &sealed)?;
+                } else {
+                    dropped += 1;
+                    freed += PACK_HEADER + l.len as u64;
+                    if let Some(k) = key_of(h) {
+                        let mut p = self.packs();
+                        if p.index.get(&k) == Some(l) {
+                            p.index.remove(&k);
+                        }
+                    }
+                }
+            }
+            old.push(id);
+        }
+        if !old.is_empty() {
+            self.packs().writer = None;
+            self.sync()?; // the moved records are durable before the originals go
+            for id in old {
+                fs::remove_file(self.pack_path(id))?;
+            }
+        }
+        Ok((dropped, freed))
+    }
+
+    /// Move small loose chunk files into packs (repositories written before 0.5.0).
+    /// Caller must hold the repo write lock. Returns the number of chunks moved.
+    pub fn repack_loose(&self) -> Result<u64> {
+        let mut moved = vec![];
+        for e in walkdir::WalkDir::new(self.root.join("chunks")).min_depth(2).max_depth(2) {
+            let e = e?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !valid_hash(&name) || e.metadata()?.len() as usize >= PACK_BELOW {
+                continue;
+            }
+            let sealed = fs::read(e.path())?;
+            let mut p = self.packs();
+            if !key_of(&name).is_some_and(|k| p.index.contains_key(&k)) {
+                self.pack_append(&mut p, &name, &sealed)?;
+            }
+            moved.push(e.path().to_path_buf());
+        }
+        if !moved.is_empty() {
+            self.packs().writer = None;
+            self.sync()?;
+            for p in &moved {
+                fs::remove_file(p)?;
+            }
+        }
+        Ok(moved.len() as u64)
     }
 
     pub fn root(&self) -> &Path {
@@ -195,10 +414,11 @@ impl Repo {
     }
 
     /// After an unclean shutdown, chunks written since the last sync may be damaged. Check
-    /// every chunk modified within `max_age` and delete broken ones (they get re-uploaded).
-    pub fn check_recent(&self, max_age: std::time::Duration) -> Result<(u64, u64)> {
+    /// every chunk modified within `max_age` and delete broken ones; returns (checked, removed
+    /// hashes). Removed chunks must be re-uploaded (the server lets agents re-read those files).
+    pub fn check_recent(&self, max_age: std::time::Duration) -> Result<(u64, Vec<String>)> {
         let cutoff = std::time::SystemTime::now() - max_age;
-        let (mut checked, mut removed) = (0, 0);
+        let (mut checked, mut removed) = (0, vec![]);
         for e in walkdir::WalkDir::new(self.root.join("chunks")).min_depth(2).max_depth(2) {
             let e = e?;
             let name = e.file_name().to_string_lossy().into_owned();
@@ -212,10 +432,57 @@ impl Repo {
             checked += 1;
             if self.get_chunk(&name).is_err() {
                 fs::remove_file(e.path())?;
-                removed += 1;
+                removed.push(name);
             }
         }
+        // Packs written recently: drop records that fail to decrypt or hash.
+        let recent: HashSet<u32> = self
+            .pack_ids()?
+            .into_iter()
+            .filter(|id| {
+                fs::metadata(self.pack_path(*id))
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t >= cutoff)
+            })
+            .collect();
+        let mut bad = HashSet::new();
+        for id in &recent {
+            for (h, l) in self.scan_pack(*id)? {
+                checked += 1;
+                if self.open_chunk(&h, &self.read_packed(l)?).is_err() {
+                    bad.insert(h);
+                }
+            }
+        }
+        if !bad.is_empty() {
+            self.rewrite_packs(|h, l| !(recent.contains(&l.pack) && bad.contains(h)))?;
+            removed.extend(bad);
+        }
         Ok((checked, removed))
+    }
+
+    /// Remove a chunk that failed verification (its data is useless); it can be uploaded again.
+    /// Caller must hold the repo write lock.
+    pub fn remove_chunk(&self, h: &str) -> Result<()> {
+        if !valid_hash(h) {
+            bail!("invalid hash");
+        }
+        let p = self.chunk_path(h);
+        if p.exists() {
+            fs::remove_file(p)?;
+        }
+        if let Some(bad) = self.packed(h) {
+            self.rewrite_packs(|x, l| !(x == h && l == bad))?;
+        }
+        Ok(())
+    }
+
+    fn open_chunk(&self, h: &str, sealed: &[u8]) -> Result<Vec<u8>> {
+        let plain = zstd::decode_all(&self.open_sealed(sealed, h.as_bytes())?[..])?;
+        if hash_hex(&plain) != h {
+            bail!("chunk {h} is corrupt");
+        }
+        Ok(plain)
     }
 
     pub fn chunk_path(&self, h: &str) -> PathBuf {
@@ -223,7 +490,7 @@ impl Repo {
     }
 
     pub fn has_chunk(&self, h: &str) -> bool {
-        valid_hash(h) && self.chunk_path(h).exists()
+        valid_hash(h) && (self.packed(h).is_some() || self.chunk_path(h).exists())
     }
 
     /// Store a zstd-compressed chunk after checking it really hashes to `h`.
@@ -236,12 +503,19 @@ impl Repo {
         if hash_hex(&plain) != h {
             bail!("chunk content does not match its hash");
         }
-        let p = self.chunk_path(h);
-        if p.exists() {
+        if self.has_chunk(h) {
             return Ok(0);
         }
         let sealed = self.seal(compressed, h.as_bytes())?;
-        write_file(&p, &sealed, false)?;
+        if sealed.len() < PACK_BELOW {
+            let mut p = self.packs();
+            if key_of(h).is_some_and(|k| p.index.contains_key(&k)) {
+                return Ok(0); // uploaded concurrently
+            }
+            self.pack_append(&mut p, h, &sealed)?;
+        } else {
+            write_file(&self.chunk_path(h), &sealed, false)?;
+        }
         Ok(sealed.len() as u64)
     }
 
@@ -249,7 +523,13 @@ impl Repo {
         if !valid_hash(h) {
             bail!("invalid hash");
         }
-        let data = fs::read(self.chunk_path(h)).with_context(|| format!("chunk {h} missing"))?;
+        let data = match fs::read(self.chunk_path(h)) {
+            Ok(d) => d,
+            Err(_) => match self.packed(h) {
+                Some(l) => self.read_packed(l)?,
+                None => bail!("chunk {h} missing"),
+            },
+        };
         self.open_sealed(&data, h.as_bytes())
     }
 
@@ -259,6 +539,11 @@ impl Repo {
             bail!("chunk {h} is corrupt");
         }
         Ok(plain)
+    }
+
+    /// Number of packs and packed chunks.
+    pub fn pack_stats(&self) -> (usize, usize) {
+        (self.pack_ids().map(|v| v.len()).unwrap_or(0), self.packs().index.len())
     }
 
     fn snap_path(&self, host: &str, id: &str) -> Result<PathBuf> {
@@ -341,12 +626,15 @@ impl Repo {
                 n += 1;
             }
         }
-        Ok((n, bytes))
+        // Packed chunks: also drop duplicates (a record superseded by a later copy).
+        let (pn, pb) =
+            self.rewrite_packs(|h, l| referenced.contains(h) && key_of(h).is_some_and(|k| self.packs().index.get(&k) == Some(&l)))?;
+        Ok((n + pn, bytes + pb))
     }
 
     /// All chunk hashes currently stored.
     pub fn all_chunks(&self) -> Result<Vec<String>> {
-        let mut v = vec![];
+        let mut v: Vec<String> = self.packs().index.keys().map(hex::encode).collect();
         for e in walkdir::WalkDir::new(self.root.join("chunks")).min_depth(2).max_depth(2) {
             let n = e?.file_name().to_string_lossy().into_owned();
             if valid_hash(&n) {
@@ -356,10 +644,11 @@ impl Repo {
         Ok(v)
     }
 
-    /// Total bytes used by chunks.
+    /// Total bytes used by chunks (loose and packed).
     pub fn size(&self) -> u64 {
         walkdir::WalkDir::new(self.root.join("chunks"))
             .into_iter()
+            .chain(walkdir::WalkDir::new(self.root.join("packs")))
             .filter_map(|e| e.ok())
             .filter_map(|e| e.metadata().ok())
             .filter(|m| m.is_file())
@@ -384,9 +673,101 @@ pub fn restore_file(repo: &Repo, e: &Entry, out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
+/// Bytes `start..=end` of a file (for HTTP range requests). Each chunk is still verified
+/// against its hash; the whole-file hash cannot be checked for a part.
+pub fn restore_range(repo: &Repo, e: &Entry, start: u64, end: u64, out: &mut dyn Write) -> Result<()> {
+    let mut pos = 0u64;
+    for c in &e.chunks {
+        if pos > end {
+            break;
+        }
+        let data = repo.get_chunk(c)?;
+        let (a, b) = (pos, pos + data.len() as u64); // this chunk covers a..b
+        pos = b;
+        if b <= start {
+            continue;
+        }
+        let from = start.saturating_sub(a) as usize;
+        let to = ((end + 1).min(b) - a) as usize;
+        out.write_all(&data[from..to])?;
+    }
+    Ok(())
+}
+
+/// Parse a single "bytes=a-b" / "bytes=a-" / "bytes=-n" range against `size`; None when the
+/// header is absent, malformed, unsatisfiable or asks for several ranges (then the whole file is sent).
+pub fn parse_range(h: &str, size: u64) -> Option<(u64, u64)> {
+    let spec = h.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') || size == 0 {
+        return None;
+    }
+    let (a, b) = spec.split_once('-')?;
+    let (start, end) = if a.is_empty() {
+        let n: u64 = b.parse().ok()?;
+        (size.saturating_sub(n), size - 1)
+    } else {
+        let start: u64 = a.parse().ok()?;
+        let end = if b.is_empty() {
+            size - 1
+        } else {
+            b.parse::<u64>().ok()?.min(size - 1)
+        };
+        (start, end)
+    };
+    (start <= end && start < size).then_some((start, end))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranges() {
+        assert_eq!(parse_range("bytes=0-99", 1000), Some((0, 99)));
+        assert_eq!(parse_range("bytes=900-", 1000), Some((900, 999)));
+        assert_eq!(parse_range("bytes=-100", 1000), Some((900, 999)));
+        assert_eq!(parse_range("bytes=990-2000", 1000), Some((990, 999)));
+        assert_eq!(parse_range("bytes=1000-", 1000), None);
+        assert_eq!(parse_range("bytes=0-1,5-6", 1000), None);
+        assert_eq!(parse_range("items=0-1", 1000), None);
+    }
+
+    #[test]
+    fn partial_reads_across_chunks() {
+        let (_d, r) = repo();
+        let parts: Vec<Vec<u8>> = (0..3u8).map(|i| vec![b'a' + i; 100_000]).collect();
+        let chunks: Vec<String> = parts
+            .iter()
+            .map(|p| {
+                let h = hash_hex(p);
+                r.put_chunk(&h, &zstd::encode_all(&p[..], 1).unwrap()).unwrap();
+                h
+            })
+            .collect();
+        let whole: Vec<u8> = parts.concat();
+        let e = Entry {
+            path: "/f".into(),
+            kind: 'f',
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            ctime: 0,
+            ino: 1,
+            size: whole.len() as u64,
+            target: None,
+            chunks,
+            hash: Some(hash_hex(&whole)),
+            sqlite: false,
+            xattrs: vec![],
+            sparse: false,
+        };
+        for (a, b) in [(0, 0), (99_990, 100_010), (150_000, 299_999), (0, 299_999), (250_000, 250_001)] {
+            let mut out = vec![];
+            restore_range(&r, &e, a, b, &mut out).unwrap();
+            assert_eq!(out, &whole[a as usize..=b as usize], "{a}-{b}");
+        }
+    }
 
     fn repo() -> (tempfile::TempDir, Repo) {
         let d = tempfile::tempdir().unwrap();
@@ -397,7 +778,7 @@ mod tests {
     #[test]
     fn chunk_roundtrip_and_tamper() {
         let (_d, r) = repo();
-        let data = b"hello world".repeat(100);
+        let data = noise(200_000, 5); // incompressible: stays a loose chunk file
         let h = hash_hex(&data);
         let z = zstd::encode_all(&data[..], 3).unwrap();
         assert!(r.put_chunk(&h, &z).unwrap() > 0);
@@ -414,8 +795,122 @@ mod tests {
         assert!(r.get_chunk(&h).is_err());
         // the startup check removes it so it gets re-uploaded
         r.sync().unwrap();
-        assert_eq!(r.check_recent(std::time::Duration::from_secs(3600)).unwrap(), (1, 1));
+        assert_eq!(r.check_recent(std::time::Duration::from_secs(3600)).unwrap(), (1, vec![h.clone()]));
         assert!(!r.has_chunk(&h));
+    }
+
+    fn put(r: &Repo, data: &[u8]) -> String {
+        let h = hash_hex(data);
+        r.put_chunk(&h, &zstd::encode_all(data, 3).unwrap()).unwrap();
+        h
+    }
+
+    fn noise(n: usize, seed: u32) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn small_chunks_are_packed_and_survive_reopen_and_truncation() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("repo");
+        let r = Repo::open(&root, [7u8; 32]).unwrap();
+        let small: Vec<String> = (0..20).map(|i| put(&r, format!("small chunk {i}").as_bytes())).collect();
+        let big = put(&r, &noise(200_000, 3)); // incompressible, above PACK_BELOW: loose file
+        assert!(r.chunk_path(&big).exists());
+        assert!(!r.chunk_path(&small[0]).exists());
+        assert_eq!(r.pack_stats(), (1, 20));
+        assert_eq!(
+            r.put_chunk(&small[3], &zstd::encode_all(&b"small chunk 3"[..], 3).unwrap())
+                .unwrap(),
+            0
+        );
+        r.sync().unwrap();
+        drop(r);
+        // a crash mid-append leaves a partial record at the end
+        let pack = root.join("packs/00000000.pack");
+        let mut f = fs::OpenOptions::new().append(true).open(&pack).unwrap();
+        f.write_all(b"RBP1deadbeef").unwrap();
+        drop(f);
+        let r = Repo::open(&root, [7u8; 32]).unwrap();
+        for (i, h) in small.iter().enumerate() {
+            assert_eq!(r.get_chunk(h).unwrap(), format!("small chunk {i}").as_bytes());
+        }
+        assert_eq!(r.all_chunks().unwrap().len(), 21);
+        // new chunks go to a new pack, never appended after the cut
+        put(&r, b"after reopen");
+        assert_eq!(r.pack_stats(), (2, 21));
+    }
+
+    #[test]
+    fn gc_and_verification_handle_packed_chunks() {
+        let (_d, r) = repo();
+        let keep = put(&r, b"keep me");
+        let drop = put(&r, b"drop me");
+        let e = Entry {
+            path: "/f".into(),
+            kind: 'f',
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            ctime: 0,
+            ino: 1,
+            size: 7,
+            target: None,
+            chunks: vec![keep.clone()],
+            hash: None,
+            sqlite: false,
+            xattrs: vec![],
+            sparse: false,
+        };
+        r.save_snapshot(&Snapshot {
+            id: "20260101T000000Z".into(),
+            host: "h".into(),
+            entries: vec![e],
+            ..Default::default()
+        })
+        .unwrap();
+        let (n, _) = r.gc().unwrap();
+        assert_eq!(n, 1);
+        assert!(r.has_chunk(&keep) && !r.has_chunk(&drop));
+        assert_eq!(r.get_chunk(&keep).unwrap(), b"keep me");
+        // a damaged packed record is found by the recent check and removed
+        let (id, _) = (r.pack_ids().unwrap().pop().unwrap(), ());
+        let p = r.pack_path(id);
+        let mut raw = fs::read(&p).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 1;
+        fs::write(&p, raw).unwrap();
+        assert!(r.get_chunk(&keep).is_err());
+        let (_, removed) = r.check_recent(std::time::Duration::from_secs(3600)).unwrap();
+        assert_eq!(removed, vec![keep.clone()]);
+        assert!(!r.has_chunk(&keep));
+        // re-upload heals it
+        put(&r, b"keep me");
+        assert_eq!(r.get_chunk(&keep).unwrap(), b"keep me");
+        r.remove_chunk(&keep).unwrap();
+        assert!(!r.has_chunk(&keep));
+    }
+
+    #[test]
+    fn loose_small_chunks_are_repacked() {
+        let (_d, r) = repo();
+        // as written by 0.4.0: a small chunk as its own file
+        let data = b"old small chunk".to_vec();
+        let h = hash_hex(&data);
+        let sealed = r.seal(&zstd::encode_all(&data[..], 3).unwrap(), h.as_bytes()).unwrap();
+        write_file(&r.chunk_path(&h), &sealed, true).unwrap();
+        assert_eq!(r.repack_loose().unwrap(), 1);
+        assert!(!r.chunk_path(&h).exists());
+        assert_eq!(r.get_chunk(&h).unwrap(), data);
     }
 
     #[test]

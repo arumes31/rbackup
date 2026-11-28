@@ -153,7 +153,10 @@ pub async fn run_server() -> Result<()> {
     tokio::spawn(watch_changes(app.clone()));
     let a = app.clone();
     tokio::task::spawn_blocking(move || match a.repo.check_recent(std::time::Duration::from_secs(24 * 3600)) {
-        Ok((n, bad)) => eprintln!("startup check: {n} recent chunks verified, {bad} damaged removed"),
+        Ok((n, bad)) => {
+            eprintln!("startup check: {n} recent chunks verified, {} damaged removed", bad.len());
+            db::record_bad_chunks(&a.db(), &bad, "damaged after an unclean shutdown");
+        }
         Err(e) => eprintln!("startup check failed: {e:#}"),
     });
     let a = app.clone();
@@ -435,10 +438,19 @@ fn dispatch(app: &App, host: &str) -> R<Option<Command>> {
             if running >= max {
                 return Ok(None);
             }
-            let (includes, excludes, stop, bwlimit, one_fs, fs_snapshot): (String, String, String, i64, bool, bool) = c.query_row(
-                "SELECT includes, excludes, stop_services, bwlimit_kbit, one_fs, fs_snapshot FROM hosts WHERE name=?1",
+            #[allow(clippy::type_complexity)]
+            let (includes, excludes, stop, bwlimit, one_fs, fs_snapshot, per_db): (
+                String,
+                String,
+                String,
+                i64,
+                bool,
+                bool,
+                bool,
+            ) = c.query_row(
+                "SELECT includes, excludes, stop_services, bwlimit_kbit, one_fs, fs_snapshot, per_db_dumps FROM hosts WHERE name=?1",
                 [host],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
             )?;
             let mut ex = json_list(&db::setting(&c, "default_excludes"));
             ex.extend(json_list(&excludes));
@@ -453,6 +465,7 @@ fn dispatch(app: &App, host: &str) -> R<Option<Command>> {
                 bwlimit_kbit: bwlimit.max(0) as u64,
                 one_fs,
                 fs_snapshot,
+                per_db_dumps: per_db,
             }
         }
         "restore" => Command::Restore {
@@ -469,6 +482,8 @@ fn dispatch(app: &App, host: &str) -> R<Option<Command>> {
             job: id,
             engine: p["engine"].as_str().unwrap_or("").into(),
             container: p["container"].as_str().unwrap_or("").into(),
+            database: p["database"].as_str().unwrap_or("").into(),
+            table: p["table"].as_str().unwrap_or("").into(),
         },
         "detect" => Command::Detect { job: id },
         "rotate" => {
@@ -521,12 +536,24 @@ async fn agent_parent(State(app): St, headers: HeaderMap, Query(q): Query<Parent
     let Some(id) = last else {
         return Ok(Vec::<u8>::new().into_response());
     };
-    if !q.have.is_empty() && q.have == id {
+    // Chunks lost to damage: entries using them are left out of the parent, so the agent reads
+    // those files again and uploads the chunks anew (healing older restore points as well).
+    let bad: HashSet<String> = app
+        .db()
+        .prepare("SELECT hash FROM bad_chunks")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    if bad.is_empty() && !q.have.is_empty() && q.have == id {
         return Ok(StatusCode::NO_CONTENT.into_response()); // the agent's cached copy is current
     }
     let app2 = app.clone();
     Ok(tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
         let s = app2.snapshot(&host, &id)?;
+        if !bad.is_empty() {
+            let mut healed = (*s).clone();
+            healed.entries.retain(|e| !e.chunks.iter().any(|h| bad.contains(h)));
+            return Ok(zstd::encode_all(&serde_json::to_vec(&healed)?[..], 3)?);
+        }
         Ok(zstd::encode_all(&serde_json::to_vec(&*s)?[..], 3)?)
     })
     .await
@@ -679,6 +706,19 @@ async fn agent_snapshot(State(app): St, headers: HeaderMap, Path(id): Path<i64>,
         app2.repo.sync()?;
         app2.repo.save_snapshot(&s)?;
         let c = app2.db();
+        let healed: Vec<String> = c
+            .prepare("SELECT hash FROM bad_chunks")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?
+            .into_iter()
+            .filter(|h| app2.repo.has_chunk(h))
+            .collect();
+        for h in &healed {
+            c.execute("DELETE FROM bad_chunks WHERE hash=?1", [h])?;
+        }
+        if !healed.is_empty() {
+            db::append_log(&c, id, &[format!("{} damaged chunks uploaded again (healed)", healed.len())])?;
+        }
         let bytes_new: i64 = c.query_row("SELECT bytes_new FROM jobs WHERE id=?1", [id], |r| r.get(0))?;
         insert_snapshot_row(&c, &s, id, bytes_new as u64)?;
         db::append_log(
