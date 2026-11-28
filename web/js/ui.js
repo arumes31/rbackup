@@ -18,8 +18,8 @@ export function ribbon(groups) {
 // ---------- navigation tree & workspaces ----------
 export const WS = [["home", "Home", "home", "#/"], ["history", "History", "history", "#/history"], ["health", "Health", "health", "#/health"], ["settings", "Settings", "gear", "#/settings"]];
 
-export function node(level, ic, label, href, count) {
-  const on = level > 0 && href === S.hash; // section headers only navigate
+export function node(level, ic, label, href, count, page) {
+  const on = (level > 0 || page) && href === S.hash; // section headers only navigate, unless they are a page of their own
   return el("a", { class: `node l${level}${on ? " on" : ""}`, href, role: "treeitem", "aria-level": level + 1, "aria-selected": on ? "true" : "false", "aria-current": on ? "page" : null },
     ic ? icon(ic) : null, el("span", {}, label), count !== undefined ? el("span", { class: "cnt" }, `(${count})`) : null);
 }
@@ -44,8 +44,8 @@ export function renderNav() {
   if (S.ws === "home") {
     head = "Home";
     kids = [
-      node(0, "job", "Backup jobs", "#/", hosts.length),
-      node(0, "disk", "Restore points", "#/backups", hosts.reduce((a, h) => a + h.snapshots, 0)),
+      node(0, "job", "Backup jobs", "#/", hosts.length, true),
+      node(0, "disk", "Restore points", "#/backups", hosts.reduce((a, h) => a + h.snapshots, 0), true),
       hosts.map((h) => node(1, "host", h.name, `#/host/${enc(h.name)}`)),
       node(0, "history", "Last 24 hours", "#/history?f=24h"),
       node(1, null, "Running", "#/history?f=running", c.running), node(1, null, "Success", "#/history?f=success", c.success),
