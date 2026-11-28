@@ -1891,7 +1891,7 @@ mod tests {
         let ex = Excludes::new(["/mnt".to_string(), "/mnt/usb1/qbit".into(), "/proc".into()]);
         let sub = ex.for_include("/mnt/usb1");
         assert!(!sub.matches("/mnt/usb1"));
-        assert!(!sub.matches("/mnt/usb1/sso"));
+        assert!(!sub.matches("/mnt/usb1/other"));
         assert!(sub.matches("/mnt/usb1/qbit/x"));
         assert!(ex.for_include("/").matches("/mnt/usb1"));
     }

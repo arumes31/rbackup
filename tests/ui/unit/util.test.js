@@ -53,7 +53,7 @@ test("paths in warnings", () => {
 
 test("maintenance phases", () => {
   const log = [
-    "04:59:00 pruned arm-01: 20261101T000000Z",
+    "04:59:00 pruned web-01: 20261101T000000Z",
     "04:59:10 gc: removed 12 unreferenced chunks (40 MiB)",
     "04:59:11 moved 300 small chunk files into packs",
     "04:59:30 verify: checked 100 of 2000 chunks (5%), 1 bad",

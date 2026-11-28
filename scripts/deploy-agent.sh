@@ -5,8 +5,8 @@
 set -eu
 SSH_HOST=$1
 NAME=${2:-$1}
-SERVER_SSH=${SERVER_SSH:-backup-server}
-SERVER_URL=${SERVER_URL:-http://192.0.2.10:8470}
+SERVER_SSH=${SERVER_SSH:?set SERVER_SSH (ssh alias of the server host)}
+SERVER_URL=${SERVER_URL:?set SERVER_URL (agent URL of the server, e.g. http://<private-ip>:8470)}
 here=$(cd "$(dirname "$0")/.." && pwd)
 
 if ssh "$SSH_HOST" 'sudo -n test -f /etc/rbackup/agent.json'; then
