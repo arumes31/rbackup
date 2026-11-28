@@ -154,6 +154,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/hosts/{name}/run", post(host_run))
         .route("/api/hosts/{name}/detect", post(host_detect))
         .route("/api/hosts/{name}/token", post(host_token))
+        .route("/api/hosts/{name}/rotate-key", post(host_rotate))
         .route("/api/hosts/{name}/update-agent", post(host_update))
         .route("/api/hosts/{name}/snapshots", get(host_snapshots))
         .route("/api/snapshots/{host}/{id}", get(snap_info).delete(snap_delete))
@@ -365,7 +366,7 @@ async fn dashboard(State(app): St, _u: User) -> R<Json<Value>> {
     let c = app.db();
     let mut hosts = rows(
         &c,
-        "SELECT h.name, h.paused, h.last_seen, h.agent_version, h.schedule, h.tz, h.agent_key_hash IS NOT NULL AS enrolled,
+        "SELECT h.name, h.paused, h.last_seen, h.agent_version, h.schedule, h.tz, h.health, h.agent_key_hash IS NOT NULL AS enrolled,
            (SELECT count(*) FROM snapshots s WHERE s.host=h.name) AS snapshots,
            (SELECT coalesce(sum(bytes_new),0) FROM snapshots s WHERE s.host=h.name) AS stored,
            (SELECT size FROM snapshots s WHERE s.host=h.name ORDER BY id DESC LIMIT 1) AS size
@@ -375,6 +376,10 @@ async fn dashboard(State(app): St, _u: User) -> R<Json<Value>> {
     for h in hosts.iter_mut() {
         let name = h["name"].as_str().unwrap_or("").to_string();
         h["status"] = host_status(&c, &name, h["paused"].as_i64().unwrap_or(0), h["last_seen"].as_i64())?;
+        h["health"] = h["health"]
+            .as_str()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or(Value::Null);
     }
     let failures = rows(
         &c,
@@ -385,6 +390,7 @@ async fn dashboard(State(app): St, _u: User) -> R<Json<Value>> {
     let total = super::total_bytes(app.repo.root());
     Ok(Json(json!({
         "hosts": hosts, "failures": failures, "default_tz": db::setting(&c, "tz"),
+        "server_version": env!("CARGO_PKG_VERSION"),
         "disk": {"free": free, "total": total, "repo": db::setting(&c, "repo_size").parse::<u64>().unwrap_or(0)},
         "last_verify": serde_json::from_str::<Value>(&db::setting(&c, "last_verify")).unwrap_or(Value::Null),
     })))
@@ -419,11 +425,11 @@ async fn host_get(State(app): St, _u: User, Path(name): Path<String>) -> R<Json<
     let c = app.db();
     let mut v = rows(
         &c,
-        "SELECT name, schedule, tz, includes, excludes, stop_services, retention, full_day, paused, last_seen, agent_version, agent_hostname, detect, enroll_token IS NOT NULL AS pending_enroll, agent_key_hash IS NOT NULL AS enrolled FROM hosts WHERE name=?1",
+        "SELECT name, schedule, tz, includes, excludes, stop_services, retention, full_day, paused, last_seen, agent_version, agent_hostname, detect, health, enroll_token IS NOT NULL AS pending_enroll, agent_key_hash IS NOT NULL AS enrolled FROM hosts WHERE name=?1",
         [&name],
     )?;
     let mut h = v.pop().ok_or_else(|| err(StatusCode::NOT_FOUND, "no such host"))?;
-    for k in ["includes", "excludes", "stop_services", "detect"] {
+    for k in ["includes", "excludes", "stop_services", "detect", "health"] {
         if let Some(s) = h[k].as_str() {
             h[k] = serde_json::from_str(s).unwrap_or(Value::Null);
         }
@@ -522,16 +528,40 @@ struct RunReq {
     full: bool,
 }
 
+/// Oldest agent that understands a job. Older agents ignore unknown fields (a dry-run restore
+/// would really restore) and cannot parse unknown commands, so such jobs are refused up front.
+fn min_agent_version(kind: &str, _p: &Value) -> Option<&'static str> {
+    match kind {
+        "rotate" => Some("0.5.0"),
+        _ => None,
+    }
+}
+
+fn agent_supports(host: &str, have: &str, kind: &str, p: &Value) -> R<()> {
+    if let Some(min) = min_agent_version(kind, p)
+        && crate::proto::version(have) < crate::proto::version(min)
+    {
+        return Err(err(
+            StatusCode::CONFLICT,
+            format!("the agent on {host} is version {have}; this needs {min} or newer (update the agent first)"),
+        ));
+    }
+    Ok(())
+}
+
 fn queue(app: &App, u: &User, host: &str, kind: &str, p: Value) -> R<Json<Value>> {
     let c = app.db();
-    let enrolled: Option<i64> = c
-        .query_row("SELECT 1 FROM hosts WHERE name=?1 AND agent_key_hash IS NOT NULL", [host], |r| {
-            r.get(0)
-        })
+    let agent: Option<Option<String>> = c
+        .query_row(
+            "SELECT agent_version FROM hosts WHERE name=?1 AND agent_key_hash IS NOT NULL",
+            [host],
+            |r| r.get(0),
+        )
         .optional()?;
-    if enrolled.is_none() {
+    let Some(agent_version) = agent else {
         return Err(err(StatusCode::BAD_REQUEST, "host has no enrolled agent"));
-    }
+    };
+    agent_supports(host, agent_version.as_deref().unwrap_or(""), kind, &p)?;
     let id = db::create_job(&c, host, kind, &p, &u.name, None, None)?;
     db::audit(&c, &u.name, kind, &format!("{host} job {id} {p}"));
     Ok(Json(json!({"job": id})))
@@ -552,11 +582,21 @@ async fn host_update(State(app): St, u: User, Path(name): Path<String>) -> R<Jso
     queue(&app, &u, &name, "update", json!({}))
 }
 
+async fn host_rotate(State(app): St, u: User, Path(name): Path<String>) -> R<Json<Value>> {
+    u.admin()?;
+    queue(&app, &u, &name, "rotate", json!({}))
+}
+
 async fn host_token(State(app): St, u: User, Path(name): Path<String>) -> R<Json<Value>> {
     u.admin()?;
     let tok = hex::encode(rand::random::<[u8; 24]>());
     let c = app.db();
-    if c.execute("UPDATE hosts SET enroll_token=?1 WHERE name=?2", params![tok, name])? == 0 {
+    // A new enrollment revokes a pending rotated key too.
+    if c.execute(
+        "UPDATE hosts SET enroll_token=?1, agent_key_hash_new=NULL WHERE name=?2",
+        params![tok, name],
+    )? == 0
+    {
         return Err(err(StatusCode::NOT_FOUND, "no such host"));
     }
     db::audit(&c, &u.name, "host-token", &name);
@@ -1237,6 +1277,14 @@ mod tests {
         let mut served: Vec<String> = JS.iter().map(|(n, _)| n.to_string()).collect();
         served.sort();
         assert_eq!(on_disk, served);
+    }
+
+    #[test]
+    fn old_agents_get_no_jobs_they_misunderstand() {
+        assert!(agent_supports("h", "0.4.0", "rotate", &json!({})).is_err());
+        assert!(agent_supports("h", "", "rotate", &json!({})).is_err());
+        assert!(agent_supports("h", "0.5.0", "rotate", &json!({})).is_ok());
+        assert!(agent_supports("h", "0.4.0", "backup", &json!({})).is_ok());
     }
 
     #[test]

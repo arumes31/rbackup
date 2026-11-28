@@ -12,6 +12,7 @@ const USAGE: &str = "rbackup <command>
   host-add <name>                create a host on the server and print its enrollment token
   agent                          run the agent (reads /etc/rbackup/agent.json)
   enroll <server-url> <token>    enroll this machine with the server
+  check                          start check of the agent (config + one authenticated poll)
   version
 Disaster recovery (reads the repo directly, no server needed):
   dr-list <repo> <keyfile> [host]
@@ -25,6 +26,7 @@ fn main() -> Result<()> {
         "host-add" => host_add(a(1)),
         "agent" => agent::run_agent(),
         "enroll" => agent::enroll(a(1), a(2)),
+        "check" => agent::check(),
         "version" => {
             println!("{}", env!("CARGO_PKG_VERSION"));
             Ok(())

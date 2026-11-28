@@ -3,19 +3,21 @@
 
 pub mod db;
 
-use crate::proto::{Command, DbInfo, Enroll, EnrollReply, Finish, Progress, ProgressReply};
+use crate::proto::{Command, DbInfo, Enroll, EnrollReply, Finish, Health, Progress, ProgressReply};
 use crate::repo::{Entry, Snapshot, hash_hex};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 pub const CONFIG: &str = "/etc/rbackup/agent.json";
+/// Agent state (update probation, later caches). Excluded from backups.
+pub const STATE_DIR: &str = "/var/lib/rbackup";
 const MIN_CHUNK: u32 = 256 * 1024;
 const AVG_CHUNK: u32 = 1024 * 1024;
 const MAX_CHUNK: u32 = 4 * 1024 * 1024;
@@ -25,11 +27,38 @@ const IN_MEMORY: u64 = 16 * 1024 * 1024;
 pub struct Config {
     pub server: String,
     pub key: String,
+    /// Server public key (hex) for agent binary signatures, pinned at enrollment or first update.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sign_key: String,
+}
+
+fn load_config() -> Result<Config> {
+    Ok(serde_json::from_slice(
+        &fs::read(CONFIG).context("agent not enrolled (run `rbackup enroll`)")?,
+    )?)
+}
+
+/// Write the config through a temp file and rename: a crash never leaves a half-written key.
+fn save_config(cfg: &Config) -> Result<()> {
+    fs::create_dir_all("/etc/rbackup")?;
+    let tmp = format!("{CONFIG}.tmp");
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(&serde_json::to_vec_pretty(cfg)?)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, CONFIG)?;
+    Ok(())
 }
 
 pub struct Client {
     base: String,
-    key: String,
+    key: std::sync::Mutex<String>,
     http: ureq::Agent,
 }
 
@@ -41,13 +70,17 @@ impl Client {
             .new_agent();
         Client {
             base: base.trim_end_matches('/').to_string(),
-            key: key.to_string(),
+            key: std::sync::Mutex::new(key.to_string()),
             http,
         }
     }
 
     fn auth(&self) -> String {
-        format!("Bearer {}", self.key)
+        format!("Bearer {}", self.key.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    fn set_key(&self, key: &str) {
+        *self.key.lock().unwrap_or_else(|p| p.into_inner()) = key.to_string();
     }
 
     fn read(mut r: ureq::http::Response<ureq::Body>) -> Result<Vec<u8>> {
@@ -115,10 +148,14 @@ impl Client {
         })
     }
 
-    fn poll(&self) -> Result<Option<Command>> {
+    fn poll(&self, start: bool, probation: bool) -> Result<Option<Command>> {
         let r = self
             .http
-            .get(format!("{}/api/agent/poll?version={}", self.base, env!("CARGO_PKG_VERSION")))
+            .get(format!("{}/api/agent/poll", self.base))
+            .query("version", env!("CARGO_PKG_VERSION"))
+            .query("health", serde_json::to_string(&health())?)
+            .query("start", start.to_string())
+            .query("probation", probation.to_string())
             .header("Authorization", self.auth())
             .call()?;
         if r.status() == 204 {
@@ -138,26 +175,91 @@ pub fn enroll(server: &str, token: &str) -> Result<()> {
             hostname,
         },
     )?;
-    fs::create_dir_all("/etc/rbackup")?;
-    let cfg = serde_json::to_vec_pretty(&Config {
+    save_config(&Config {
         server: server.into(),
         key: r.key,
+        sign_key: r.sign_key,
     })?;
-    fs::write(CONFIG, cfg)?;
-    fs::set_permissions(CONFIG, fs::Permissions::from_mode(0o600))?;
     println!("enrolled as {}", r.host);
     Ok(())
 }
 
+/// Facts about this host for the UI (all cheap: /proc and one statvfs).
+fn health() -> Health {
+    let read = |p: &str| fs::read_to_string(p).unwrap_or_default();
+    let mut h = Health {
+        t: crate::clock::now(),
+        disk_free: crate::server::free_bytes(Path::new("/")),
+        disk_total: crate::server::total_bytes(Path::new("/")),
+        kernel: read("/proc/sys/kernel/osrelease").trim().to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        ..Default::default()
+    };
+    for (i, v) in read("/proc/loadavg").split_whitespace().take(3).enumerate() {
+        h.load[i] = v.parse().unwrap_or(0.0);
+    }
+    h.uptime = read("/proc/uptime")
+        .split('.')
+        .next()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    for l in read("/proc/meminfo").lines() {
+        let kib = || l.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * 1024;
+        if l.starts_with("MemTotal:") {
+            h.mem_total = kib();
+        } else if l.starts_with("MemAvailable:") {
+            h.mem_avail = kib();
+        }
+    }
+    h.os = read("/etc/os-release")
+        .lines()
+        .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+        .map(|v| v.trim_matches('"').to_string())
+        .unwrap_or_default();
+    h
+}
+
+/// Backups should not slow down the services on the host: lowest CPU and idle I/O priority,
+/// inherited by every thread and child process (systemd sets the same; OpenRC does not).
+fn lower_priority() {
+    // SAFETY: plain syscalls on the calling process; failures only leave the default priority.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS as _, 0, 10);
+        // ioprio_set(IOPRIO_WHO_PROCESS, self, IOPRIO_CLASS_BE << 13 | 7): lowest best-effort.
+        // Not "idle": on a busy disk that could starve the walk while services are stopped.
+        libc::syscall(libc::SYS_ioprio_set, 1, 0, (2 << 13) | 7);
+    }
+}
+
+/// `rbackup check`: what a new binary must manage before it replaces the running agent:
+/// read the config and authenticate one poll.
+pub fn check() -> Result<()> {
+    let cfg = load_config()?;
+    Client::new(&cfg.server, &cfg.key).poll(false, true)?;
+    println!("ok");
+    Ok(())
+}
+
 pub fn run_agent() -> Result<()> {
-    let cfg: Config = serde_json::from_slice(&fs::read(CONFIG).context("agent not enrolled (run `rbackup enroll`)")?)?;
+    let exe = std::env::current_exe()?;
+    update_probation(&exe);
+    lower_priority();
+    let cfg = load_config()?;
     let c = Client::new(&cfg.server, &cfg.key);
     eprintln!("rbackup agent {} -> {}", env!("CARGO_PKG_VERSION"), cfg.server);
+    let mut start = true;
     loop {
-        match c.poll() {
+        let polled = c.poll(start, false);
+        if polled.is_ok() {
+            if start {
+                confirm_update(&exe);
+            }
+            start = false;
+        }
+        match polled {
             Ok(Some(cmd)) => {
                 let job = cmd.job();
-                eprintln!("job {job}: {cmd:?}");
+                eprintln!("job {job}: {}", describe(&cmd));
                 let mut rep = Reporter::new(&c, job);
                 let res = execute(&c, &cmd, &mut rep);
                 let fin = match res {
@@ -193,6 +295,14 @@ pub fn run_agent() -> Result<()> {
     }
 }
 
+/// Command for the log, without secrets (the rotated key).
+fn describe(cmd: &Command) -> String {
+    match cmd {
+        Command::RotateKey { job, .. } => format!("RotateKey {{ job: {job}, key: <redacted> }}"),
+        other => format!("{other:?}"),
+    }
+}
+
 fn execute(c: &Client, cmd: &Command, rep: &mut Reporter) -> Result<serde_json::Value> {
     match cmd {
         Command::Backup {
@@ -213,22 +323,128 @@ fn execute(c: &Client, cmd: &Command, rep: &mut Reporter) -> Result<serde_json::
                 "version": env!("CARGO_PKG_VERSION"),
             }))
         }
-        Command::Update { .. } => {
-            let bin = c.get(&format!("/agent/binary?arch={}", std::env::consts::ARCH))?;
-            if bin.len() < 1_000_000 {
-                bail!("downloaded binary looks wrong ({} bytes)", bin.len());
+        Command::Update { .. } => self_update(c, rep),
+        Command::RotateKey { key, .. } => {
+            if key.len() < 32 {
+                bail!("rotated key too short");
             }
-            let exe = std::env::current_exe()?;
-            let tmp = exe.with_extension("new");
-            fs::write(&tmp, &bin)?;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
-            let out = std::process::Command::new(&tmp).arg("version").output()?;
-            if !out.status.success() {
-                bail!("new binary does not run");
-            }
-            fs::rename(&tmp, &exe)?;
-            Ok(serde_json::json!({"version": String::from_utf8_lossy(&out.stdout).trim()}))
+            let mut cfg = load_config()?;
+            cfg.key = key.clone();
+            save_config(&cfg)?;
+            // The finish report already uses the new key; the server then retires the old one.
+            c.set_key(key);
+            rep.log("agent key rotated");
+            Ok(serde_json::json!({"rotated": true}))
         }
+    }
+}
+
+const UPDATE_STATE: &str = "/var/lib/rbackup/update.json";
+
+/// Download, verify and install the server's agent build. The running agent then exits and
+/// the service manager starts the new binary.
+fn self_update(c: &Client, rep: &mut Reporter) -> Result<serde_json::Value> {
+    let arch = std::env::consts::ARCH;
+    let bin = c.get(&format!("/agent/binary?arch={arch}"))?;
+    if bin.len() < 1_000_000 {
+        bail!("downloaded binary looks wrong ({} bytes)", bin.len());
+    }
+    // Signature against the pinned server key (pinned now on first use for older enrollments).
+    let mut cfg = load_config()?;
+    if cfg.sign_key.is_empty() {
+        cfg.sign_key = String::from_utf8(c.get("/api/agent/sign-key")?)?.trim().to_string();
+        save_config(&cfg)?;
+        rep.log("pinned the server signing key (first use)");
+    }
+    let sig = String::from_utf8(c.get(&format!("/agent/binary.sig?arch={arch}"))?)?;
+    verify_binary(&cfg.sign_key, &bin, sig.trim())?;
+    rep.log(format!("downloaded {} bytes, signature ok", bin.len()));
+
+    let exe = std::env::current_exe()?;
+    let tmp = exe.with_extension("new");
+    let res = (|| -> Result<String> {
+        fs::write(&tmp, &bin)?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+        let out = std::process::Command::new(&tmp).arg("version").output()?;
+        if !out.status.success() {
+            bail!("new binary does not run");
+        }
+        // The new binary must read the config and authenticate before it may replace us.
+        let mut child = std::process::Command::new(&tmp)
+            .arg("check")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(s) = child.try_wait()? {
+                break s;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("new binary failed its start check: no answer within 60 s");
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        if !status.success() {
+            let mut err = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                let _ = e.read_to_string(&mut err);
+            }
+            bail!("new binary failed its start check: {}", err.trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    })();
+    let version = match res {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
+    // Keep the old binary until the new one has polled once after its restart.
+    fs::copy(&exe, exe.with_extension("old"))?;
+    fs::create_dir_all(STATE_DIR)?;
+    fs::write(UPDATE_STATE, "0")?;
+    fs::rename(&tmp, &exe)?;
+    Ok(serde_json::json!({"version": version}))
+}
+
+pub fn verify_binary(pub_hex: &str, bin: &[u8], sig_hex: &str) -> Result<()> {
+    let pk: [u8; 32] = hex::decode(pub_hex)?
+        .try_into()
+        .map_err(|_| anyhow!("signing key must be 32 bytes"))?;
+    let sig: [u8; 64] = hex::decode(sig_hex)?
+        .try_into()
+        .map_err(|_| anyhow!("signature must be 64 bytes"))?;
+    ed25519_dalek::VerifyingKey::from_bytes(&pk)?
+        .verify_strict(bin, &ed25519_dalek::Signature::from_bytes(&sig))
+        .map_err(|_| anyhow!("agent binary signature does not match the pinned server key"))
+}
+
+/// Starts of a freshly updated binary that never reached a successful poll. After three, the
+/// previous binary is put back and the service manager restarts it.
+fn update_probation(exe: &Path) {
+    let Ok(s) = fs::read_to_string(UPDATE_STATE) else { return };
+    let attempts = s.trim().parse::<u32>().unwrap_or(0) + 1;
+    let old = exe.with_extension("old");
+    if attempts > 3 && old.exists() {
+        eprintln!("updated agent failed to start {} times, rolling back", attempts - 1);
+        let _ = fs::remove_file(UPDATE_STATE);
+        if fs::rename(&old, exe).is_ok() {
+            std::process::exit(1);
+        }
+        return;
+    }
+    let _ = fs::write(UPDATE_STATE, attempts.to_string());
+}
+
+fn confirm_update(exe: &Path) {
+    if fs::remove_file(UPDATE_STATE).is_ok() {
+        let _ = fs::remove_file(exe.with_extension("old"));
+        eprintln!("update to {} confirmed", env!("CARGO_PKG_VERSION"));
     }
 }
 
@@ -656,6 +872,7 @@ fn backup_inner(
     ex.extend(db_excludes);
     ex.push(tmpdir.to_string_lossy().into_owned());
     ex.push("/etc/rbackup".into());
+    ex.push(STATE_DIR.into());
     let ex = Excludes::new(ex);
     let walk_res = walk(up, prev, full, includes, &ex, tmpdir, rep, &mut entries, &mut warnings);
 
@@ -1065,6 +1282,22 @@ mod tests {
         let b = up.stream(&data[..]).unwrap();
         assert_eq!(a, b);
         assert!(a.0.len() > 3, "expected several chunks");
+    }
+
+    #[test]
+    fn binary_signatures() {
+        use ed25519_dalek::Signer;
+        let k = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let pk = hex::encode(k.verifying_key().as_bytes());
+        let bin = b"agent binary".repeat(1000);
+        let sig = hex::encode(k.sign(&bin).to_bytes());
+        verify_binary(&pk, &bin, &sig).unwrap();
+        let mut bad = bin.clone();
+        bad[5] ^= 1;
+        assert!(verify_binary(&pk, &bad, &sig).is_err());
+        let other = hex::encode(ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]).verifying_key().as_bytes());
+        assert!(verify_binary(&other, &bin, &sig).is_err());
+        assert!(verify_binary(&pk, &bin, "zz").is_err());
     }
 
     #[test]
