@@ -1103,6 +1103,8 @@ fn backup_inner(
     ex.push(STATE_DIR.into());
     let ex = Excludes::new(ex);
     let mut stats = Stats::default();
+    // status for the time until the first file is done (one huge file can take minutes)
+    rep.tick("reading files".into(), up.bytes_new(), up.bytes_read)?;
     let walk_res = walk(up, o, includes, &ex, tmpdir, rep, &mut entries, &mut warnings, &mut stats);
 
     let downtime = stop_started.elapsed().as_secs();

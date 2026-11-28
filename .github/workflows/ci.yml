@@ -33,6 +33,19 @@ jobs:
       - name: Tests
         run: cargo test --locked --no-fail-fast
 
+  web-ui:
+    name: web UI (ESLint, unit tests)
+    runs-on: [self-hosted, docker-x64]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: ESLint and node --test (Node in Docker, working copy not touched)
+        run: |
+          docker run --rm -v "$PWD:/src:ro" node:24-alpine sh -c '
+            mkdir -p /w/tests && cp -r /src/web /src/eslint.config.mjs /w/ && cp -r /src/tests/ui /w/tests/ &&
+            cd /w/tests/ui && npm ci --silent --no-audit --no-fund &&
+            cd /w && tests/ui/node_modules/.bin/eslint web/js && node --test "tests/ui/unit/*.test.js"'
+
   supply-chain:
     name: supply chain (cargo deny)
     runs-on: [self-hosted, docker-x64]
@@ -72,7 +85,7 @@ jobs:
 
   publish:
     name: publish image to GHCR
-    needs: [integration, supply-chain]
+    needs: [integration, supply-chain, web-ui]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, docker-x64]
     timeout-minutes: 60

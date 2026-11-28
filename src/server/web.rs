@@ -28,6 +28,9 @@ const JS: &[(&str, &str)] = &[
     ("restore.js", include_str!("../../web/js/restore.js")),
     ("admin.js", include_str!("../../web/js/admin.js")),
     ("main.js", include_str!("../../web/js/main.js")),
+    ("util.js", include_str!("../../web/js/util.js")),
+    ("charts.js", include_str!("../../web/js/charts.js")),
+    ("calendar.js", include_str!("../../web/js/calendar.js")),
 ];
 const APP_CSS: &str = include_str!("../../web/app.css");
 const SESSION_TTL: i64 = 12 * 3600;
@@ -177,6 +180,11 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/key", post(key_export))
         .route("/api/audit", get(audit_list))
         .route("/api/alerts", get(alerts_list))
+        .route("/api/alerts/{id}", get(alert_get))
+        .route("/api/alerts/{id}/ack", post(alert_ack))
+        .route("/api/hosts/{name}/history", get(file_history))
+        .route("/api/snapshots/{host}/{id}/estimate", post(snap_estimate))
+        .route("/api/snapshots/{host}/{id}/preview", get(snap_preview))
 }
 
 async fn js_module(Path(name): Path<String>) -> R<Response> {
@@ -391,6 +399,8 @@ async fn dashboard(State(app): St, _u: User) -> R<Json<Value>> {
     Ok(Json(json!({
         "hosts": hosts, "failures": failures, "default_tz": db::setting(&c, "tz"),
         "server_version": env!("CARGO_PKG_VERSION"),
+        // never exported: the UI reminds admins (without the key the backups are unreadable)
+        "key_exported": c.query_row("SELECT count(*) FROM audit WHERE action='key-export'", [], |r| r.get::<_, i64>(0))? > 0,
         "forecast": sched::forecast_from_db(&c),
         "disk": {"free": free, "total": total, "repo": db::setting(&c, "repo_size").parse::<u64>().unwrap_or(0)},
         "last_verify": serde_json::from_str::<Value>(&db::setting(&c, "last_verify")).unwrap_or(Value::Null),
@@ -1161,11 +1171,27 @@ async fn health(State(app): St, _u: User) -> R<Json<Value>> {
         "SELECT host, id, verify FROM snapshots WHERE verify != '' ORDER BY id DESC LIMIT 50",
         [],
     )?;
-    let alerts = rows(&c, "SELECT ts, subject, mailed FROM alerts ORDER BY id DESC LIMIT 30", [])?;
+    let alerts = rows(
+        &c,
+        "SELECT id, ts, key, subject, mailed, ack_by, ack_ts, ack_note FROM alerts ORDER BY id DESC LIMIT 30",
+        [],
+    )?;
+    let stats = rows(
+        &c,
+        "SELECT day, ts, repo, free FROM (SELECT * FROM stats ORDER BY day DESC LIMIT 90) ORDER BY day",
+        [],
+    )?;
+    let logical_all: i64 = c.query_row("SELECT coalesce(sum(size), 0) FROM snapshots", [], |r| r.get(0))?;
+    let logical_latest: i64 = c.query_row(
+        "SELECT coalesce(sum(size), 0) FROM snapshots s WHERE id = (SELECT max(id) FROM snapshots WHERE host = s.host)",
+        [],
+        |r| r.get(0),
+    )?;
     let bad_chunks: i64 = c.query_row("SELECT count(*) FROM bad_chunks", [], |r| r.get(0))?;
     let packs = app.repo.pack_stats();
     Ok(Json(json!({
-        "maintenance": maint, "test_restores": verify, "alerts": alerts,
+        "maintenance": maint, "test_restores": verify, "alerts": alerts, "stats": stats,
+        "logical": {"all": logical_all, "latest": logical_latest},
         "forecast": sched::forecast_from_db(&c),
         "bad_chunks": bad_chunks,
         "packs": {"packs": packs.0, "chunks": packs.1},
@@ -1363,9 +1389,171 @@ async fn audit_list(State(app): St, u: User) -> R<Json<Vec<Value>>> {
 async fn alerts_list(State(app): St, _u: User) -> R<Json<Vec<Value>>> {
     Ok(Json(rows(
         &app.db(),
-        "SELECT ts, key, subject, body, mailed FROM alerts ORDER BY id DESC LIMIT 100",
+        "SELECT id, ts, key, subject, body, mailed, ack_by, ack_ts, ack_note FROM alerts ORDER BY id DESC LIMIT 300",
         [],
     )?))
+}
+
+async fn alert_get(State(app): St, _u: User, Path(id): Path<i64>) -> R<Json<Value>> {
+    let mut v = rows(
+        &app.db(),
+        "SELECT id, ts, key, subject, body, mailed, ack_by, ack_ts, ack_note FROM alerts WHERE id=?1",
+        [id],
+    )?;
+    v.pop().map(Json).ok_or_else(|| err(StatusCode::NOT_FOUND, "no such alert"))
+}
+
+#[derive(Deserialize)]
+struct AckReq {
+    #[serde(default)]
+    note: String,
+}
+
+async fn alert_ack(State(app): St, u: User, Path(id): Path<i64>, Json(a): Json<AckReq>) -> R<StatusCode> {
+    u.admin()?;
+    let note: String = a.note.chars().take(500).collect();
+    let c = app.db();
+    let n = c.execute(
+        "UPDATE alerts SET ack_by=?1, ack_ts=?2, ack_note=?3 WHERE id=?4 AND ack_ts IS NULL",
+        params![u.name, db::now(), note, id],
+    )?;
+    if n == 0 {
+        return Err(err(StatusCode::CONFLICT, "no such alert or already acknowledged"));
+    }
+    db::audit(&c, &u.name, "alert-ack", &id.to_string());
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct HistoryQ {
+    path: String,
+}
+
+/// One file across all restore points of a host, newest first.
+async fn file_history(State(app): St, _u: User, Path(host): Path<String>, Query(q): Query<HistoryQ>) -> R<Json<Vec<Value>>> {
+    if !valid_name(&host) || !q.path.starts_with('/') {
+        return Err(err(StatusCode::BAD_REQUEST, "bad host or path"));
+    }
+    let ids: Vec<String> = app
+        .db()
+        .prepare("SELECT id FROM snapshots WHERE host=?1 ORDER BY id DESC")?
+        .query_map([&host], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let repo = app.repo.clone();
+    let out = tokio::task::spawn_blocking(move || -> Result<Vec<Value>> {
+        let mut out = vec![];
+        for id in ids {
+            // read directly: walking every manifest must not evict the browsing cache
+            let s = repo.load_snapshot(&host, &id)?;
+            out.push(match s.entries.iter().find(|e| e.path == q.path) {
+                Some(e) => json!({"snapshot": id, "exists": true, "kind": e.kind.to_string(), "size": e.size,
+                                  "mtime": e.mtime / 1_000_000_000, "hash": e.hash}),
+                None => json!({"snapshot": id, "exists": false}),
+            });
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!(e))??;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct EstimateReq {
+    paths: Vec<String>,
+}
+
+/// Files, folders and bytes a restore of these paths would write.
+async fn snap_estimate(State(app): St, _u: User, Path((host, id)): Path<(String, String)>, Json(r): Json<EstimateReq>) -> R<Json<Value>> {
+    let s = load(&app, host, id).await?;
+    let sel = select_entries(&s, &r.paths);
+    let files = sel.iter().filter(|e| e.kind == 'f').count();
+    let dirs = sel.iter().filter(|e| e.kind == 'd').count();
+    let bytes: u64 = sel.iter().filter(|e| e.kind == 'f').map(|e| e.size).sum();
+    Ok(Json(json!({"files": files, "dirs": dirs, "bytes": bytes})))
+}
+
+/// Content type for an inline preview. Only types a browser shows without running anything
+/// from the file: raster images, PDF, and plain text (HTML, SVG and the like are shown as
+/// text). None for binary files.
+pub fn preview_type(path: &str, head: &[u8]) -> Option<&'static str> {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => return Some("image/png"),
+        "jpg" | "jpeg" => return Some("image/jpeg"),
+        "gif" => return Some("image/gif"),
+        "webp" => return Some("image/webp"),
+        "bmp" => return Some("image/bmp"),
+        "ico" => return Some("image/x-icon"),
+        "pdf" => return Some("application/pdf"),
+        _ => {}
+    }
+    let sample = &head[..head.len().min(8192)];
+    if sample.contains(&0) {
+        return None;
+    }
+    // a multi-byte character may be cut at the end of the sample
+    match std::str::from_utf8(sample) {
+        Ok(_) => Some("text/plain; charset=utf-8"),
+        Err(e) if e.valid_up_to() + 4 > sample.len() && e.error_len().is_none() => Some("text/plain; charset=utf-8"),
+        Err(_) => None,
+    }
+}
+
+/// Inline preview of one file (admins: it shows backup contents). Text: the first 512 KiB.
+async fn snap_preview(State(app): St, u: User, Path((host, id)): Path<(String, String)>, Query(q): Query<PathQ>) -> R<Response> {
+    u.admin()?;
+    let s = load(&app, host.clone(), id.clone()).await?;
+    let e = s
+        .entries
+        .iter()
+        .find(|e| e.path == q.path && e.kind == 'f')
+        .cloned()
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "file not in this restore point"))?;
+    let repo = app.repo.clone();
+    let path = e.path.clone();
+    let (ctype, data) = tokio::task::spawn_blocking(move || -> R<(&'static str, Vec<u8>)> {
+        let mut head = vec![];
+        if e.size > 0 {
+            crate::repo::restore_range(&repo, &e, 0, e.size.min(8192) - 1, &mut head)?;
+        }
+        let ctype =
+            preview_type(&path, &head).ok_or_else(|| err(StatusCode::UNSUPPORTED_MEDIA_TYPE, "binary file: download it instead"))?;
+        let limit: u64 = if ctype.starts_with("text/") {
+            512 << 10
+        } else if ctype == "application/pdf" {
+            50 << 20
+        } else {
+            20 << 20
+        };
+        if !ctype.starts_with("text/") && e.size > limit {
+            return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "too large to preview: download it instead"));
+        }
+        let mut data = vec![];
+        if e.size > 0 {
+            crate::repo::restore_range(&repo, &e, 0, e.size.min(limit) - 1, &mut data)?;
+        }
+        Ok((ctype, data))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!(e))??;
+    db::audit(&app.db(), &u.name, "preview", &format!("{host}/{id}:{}", q.path));
+    let csp = if ctype == "application/pdf" {
+        "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'"
+    } else {
+        "sandbox; default-src 'none'; img-src 'self'"
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, ctype.to_string()),
+            (header::CONTENT_DISPOSITION, "inline".to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::CONTENT_SECURITY_POLICY, csp.to_string()),
+            (header::CACHE_CONTROL, "private, no-store".to_string()),
+        ],
+        data,
+    )
+        .into_response())
 }
 
 #[cfg(test)]
@@ -1421,6 +1609,28 @@ mod tests {
         assert_eq!(container_of(&cs, "/srv/pg/conf/x").unwrap().1, "/etc/pg/x");
         assert_eq!(container_of(&cs, "/srv/pg").unwrap().1, "/var/lib/postgresql/data");
         assert!(container_of(&cs, "/srv/pgx").is_none());
+    }
+
+    #[test]
+    fn preview_types() {
+        assert_eq!(preview_type("/a/photo.JPG", b"\xff\xd8"), Some("image/jpeg"));
+        assert_eq!(preview_type("/a/doc.pdf", b"%PDF"), Some("application/pdf"));
+        assert_eq!(
+            preview_type("/etc/nginx.conf", b"server { listen 80; }"),
+            Some("text/plain; charset=utf-8")
+        );
+        // markup is shown as text, never rendered
+        assert_eq!(
+            preview_type("/srv/x.svg", b"<svg onload=alert(1)>"),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(preview_type("/srv/x.html", b"<script>"), Some("text/plain; charset=utf-8"));
+        assert_eq!(preview_type("/bin/ls", b"\x7fELF\x02\x01\x01\x00"), None);
+        // UTF-8 cut in the middle of a character at the end of the sample is still text
+        let mut s = "ä".repeat(10).into_bytes();
+        s.pop();
+        assert_eq!(preview_type("/notes.txt", &s), Some("text/plain; charset=utf-8"));
+        assert_eq!(preview_type("/x.dat", &[0xff, 0xfe, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41]), None);
     }
 
     #[test]

@@ -3,6 +3,7 @@ import { defineConfig } from "@playwright/test";
 // BASE_URL points at the server of the integration test environment.
 export default defineConfig({
   testDir: ".",
+  testMatch: "*.spec.js", // unit/*.test.js run with node --test
   timeout: 120_000,
   workers: 1, // tests share one server and change its state
   reporter: [["line"]],

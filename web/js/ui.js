@@ -1,4 +1,5 @@
-import { $, SEL, el, icon, api, toast, act, fmtBytes, now, isAdmin, enc, active, field, hooks, stopRefresh, outdated, S } from "./core.js";
+import { $, SEL, el, icon, api, toast, act, fmtBytes, now, isAdmin, enc, active, field, hooks, stopRefresh, outdated, dashboard, pref, S } from "./core.js";
+import { sortRows, banners } from "./util.js";
 import { route, boot } from "./main.js";
 
 // ---------- ribbon ----------
@@ -19,8 +20,21 @@ export const WS = [["home", "Home", "home", "#/"], ["history", "History", "histo
 
 export function node(level, ic, label, href, count) {
   const on = level > 0 && href === S.hash; // section headers only navigate
-  return el("a", { class: `node l${level}${on ? " on" : ""}`, href, "aria-current": on ? "page" : null }, ic ? icon(ic) : null, el("span", {}, label), count !== undefined ? el("span", { class: "cnt" }, `(${count})`) : null);
+  return el("a", { class: `node l${level}${on ? " on" : ""}`, href, role: "treeitem", "aria-level": level + 1, "aria-selected": on ? "true" : "false", "aria-current": on ? "page" : null },
+    ic ? icon(ic) : null, el("span", {}, label), count !== undefined ? el("span", { class: "cnt" }, `(${count})`) : null);
 }
+
+// Arrow keys move between tree items (Home/End jump to the ends), Enter follows the link.
+$("#tree").setAttribute("role", "tree");
+$("#tree").addEventListener("keydown", (e) => {
+  const items = [...$("#tree").querySelectorAll(".node")];
+  const i = items.indexOf(document.activeElement);
+  if (i < 0) return;
+  const to = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: items.length - 1 }[e.key];
+  if (to === undefined || !items[to]) return;
+  e.preventDefault();
+  items[to].focus();
+});
 
 export function renderNav() {
   const hosts = (S.DASH && S.DASH.hosts) || [];
@@ -40,19 +54,50 @@ export function renderNav() {
   } else if (S.ws === "history") {
     head = "History";
     kids = [node(0, "history", "Jobs", "#/history"), node(1, "list", "All sessions", "#/history"), node(1, "job", "Backup", "#/history?k=backup"), node(1, "restore", "Restore", "#/history?k=restore"),
-      node(1, "shield", "Maintenance", "#/history?k=maintenance"), node(1, "list", "Other", "#/history?k=other")];
+      node(1, "shield", "Maintenance", "#/history?k=maintenance"), node(1, "list", "Other", "#/history?k=other"),
+      node(0, "calendar", "Calendar", "#/calendar"), node(1, "calendar", "Runs by day", "#/calendar")];
   } else if (S.ws === "health") {
     head = "Health";
-    kids = [node(0, "health", "Health", "#/health"), node(1, "shield", "Repository health", "#/health")];
+    kids = [node(0, "health", "Health", "#/health"), node(1, "shield", "Repository health", "#/health"), node(1, "mail", "Alerts", "#/health/alerts")];
   } else {
     head = "Settings";
     kids = [node(0, "gear", "Settings", "#/settings/general"), node(1, "gear", "General", "#/settings/general"), node(1, "mail", "E-mail alerts", "#/settings/mail"),
       node(1, "user", "Users", "#/settings/users"), node(1, "key", "Repository key", "#/settings/key"), node(1, "list", "Audit log", "#/settings/audit")];
   }
   $("#treehead").textContent = head;
+  const focused = document.activeElement && document.activeElement.closest && document.activeElement.closest("#tree") ? document.activeElement.getAttribute("href") : null;
   $("#tree").replaceChildren(...kids.flat());
+  // keep keyboard focus on the same item across refreshes
+  if (focused) { const n = $("#tree").querySelector(`.node[href="${CSS.escape(focused)}"]`); if (n) n.focus(); }
   $("#ws").replaceChildren(...WS.map(([k, label, ic, href]) => el("a", { class: "wsbtn" + (k === S.ws ? " on" : ""), href, role: "tab", "aria-selected": k === S.ws ? "true" : "false" }, icon(ic), label)));
   renderStatus();
+  renderBanners();
+}
+
+// ---------- banners (disk forecast, key export, versions, live connection) ----------
+// Storage may be blocked by browser policy (SecurityError): banners then just stay dismissible per page.
+const dismissed = (() => { try { return new Set(JSON.parse(sessionStorage.getItem("rb.dismissed") || "[]")); } catch (_) { return new Set(); } })();
+const saveDismissed = () => { try { sessionStorage.setItem("rb.dismissed", JSON.stringify([...dismissed])); } catch (_) { /* storage blocked */ } };
+export function renderBanners() {
+  const list = banners(S.DASH, { uiVersion: S.uiVersion, outdated: ((S.DASH && S.DASH.hosts) || []).filter(outdated).length, liveDown: S.liveDown })
+    .filter((b) => !dismissed.has(b.id));
+  $("#banners").replaceChildren(...list.map((b) => el("div", { class: "banner " + b.level, role: b.level === "error" ? "alert" : "status" },
+    el("span", {}, b.text),
+    b.action === "reload" ? el("button", { type: "button", class: "ghost", onclick: () => location.reload() }, "Reload") : null,
+    b.action === "key" ? el("a", { class: "btn ghost", href: "#/settings/key" }, "Export the key") : null,
+    b.id === "live" ? null : el("button", { type: "button", class: "icon", title: "Hide until the next login", "aria-label": "Dismiss",
+      onclick: () => { dismissed.add(b.id); saveDismissed(); renderBanners(); } }, "×"))));
+}
+
+// ---------- breadcrumbs ----------
+// items: [[label, href?]]; the last one is the current page.
+export function crumbs(items) {
+  const c = $("#crumbs");
+  c.replaceChildren(...items.flatMap(([label, href], i) => {
+    const last = i === items.length - 1;
+    const node = last || !href ? el("span", { "aria-current": last ? "page" : null }, label) : el("a", { href }, label);
+    return i ? [el("span", { class: "sep", "aria-hidden": "true" }, "›"), node] : [node];
+  }));
 }
 
 export function renderStatus() {
@@ -72,8 +117,7 @@ export function renderStatus() {
 
 export async function refreshNav() {
   try {
-    const [d, jobs] = await Promise.all([api("GET", "/api/dashboard"), api("GET", "/api/jobs?limit=300")]);
-    S.DASH = d;
+    const [, jobs] = await Promise.all([dashboard(), api("GET", "/api/jobs?limit=300")]);
     const since = now() - 86400;
     S.JOBS24 = jobs.filter((j) => active(j) || (j.finished || j.created) > since);
     renderNav();
@@ -156,11 +200,53 @@ export function showLogin() {
 hooks.unauthorized = showLogin;
 $("#logout").onclick = async () => { await act(() => api("POST", "/api/logout")); S.ME = null; showLogin(); };
 $("#navtoggle").onclick = () => $("#app").classList.toggle("navopen");
+$("#back").append(icon("back"));
+$("#fwd").append(icon("forward"));
+$("#back").onclick = () => history.back();
+$("#fwd").onclick = () => history.forward();
+
+// Compact ribbon: icons only (labels as tooltips), remembered.
+function applyRibbon() {
+  const compact = pref.get("ribbonCompact", false);
+  $("#app").classList.toggle("ribbon-compact", compact);
+  const b = $("#ribbonbtn");
+  b.replaceChildren(icon(compact ? "expand" : "collapse"));
+  b.title = compact ? "Show ribbon labels" : "Compact ribbon (icons only)";
+  b.setAttribute("aria-label", b.title);
+  b.setAttribute("aria-pressed", compact ? "true" : "false");
+}
+$("#ribbonbtn").onclick = () => { pref.set("ribbonCompact", !pref.get("ribbonCompact", false)); applyRibbon(); };
+applyRibbon();
+
+// Theme: automatic (follows the system), light or dark.
+const THEMES = ["auto", "light", "dark"];
+function applyTheme() {
+  const t = pref.get("theme", "auto");
+  if (t === "auto") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = t;
+  const next = THEMES[(THEMES.indexOf(t) + 1) % THEMES.length];
+  const b = $("#themebtn");
+  b.replaceChildren(icon("theme"));
+  b.title = `Theme: ${t} (click for ${next})`;
+  b.setAttribute("aria-label", b.title);
+}
+$("#themebtn").onclick = () => { const t = pref.get("theme", "auto"); pref.set("theme", THEMES[(THEMES.indexOf(t) + 1) % THEMES.length]); applyTheme(); };
+applyTheme();
 
 // ---------- grid helper ----------
-// cols: [[header, cell(row) => node, "num"?]]; key(row) identifies the selection; open(row) on double click / Enter.
-export function grid(rows, cols, { key, selected, onSelect, open, empty }) {
+// cols: [[header, cell(row) => node, "num"?, sortValue(row)?]]; key(row) identifies the selection;
+// open(row) on double click / Enter. With an id, headers sort the rows (remembered per id);
+// sortValue false makes a column unsortable, otherwise the cell text is used.
+const textOf = (v) => (v instanceof Node ? v.textContent : v === null || v === undefined ? "" : String(v));
+export function grid(rows, cols, opts) {
+  const { key, selected, onSelect, open, empty, id } = opts;
   if (!rows.length) return el("div", { class: "empty" }, empty || "Nothing here.");
+  let current = selected;
+  const order = id ? pref.get("sort." + id, null) : null;
+  const sortable = (c) => id && c[0] && c[3] !== false;
+  if (order && cols[order.col] && sortable(cols[order.col])) {
+    const c = cols[order.col];
+    rows = sortRows(rows, (r) => (c[3] ? c[3](r) : textOf(c[1](r))), order.dir);
+  }
   const trs = rows.map((r) => {
     const tr = el("tr", { tabindex: 0, class: key && key(r) === selected ? "sel" : "", "aria-selected": key && key(r) === selected ? "true" : "false",
       onclick: () => select(tr, r), ondblclick: () => open && open(r),
@@ -176,13 +262,74 @@ export function grid(rows, cols, { key, selected, onSelect, open, empty }) {
   function select(tr, r) {
     trs.forEach((t) => { t.classList.remove("sel"); t.setAttribute("aria-selected", "false"); });
     tr.classList.add("sel"); tr.setAttribute("aria-selected", "true");
+    if (key) current = key(r);
     if (onSelect) onSelect(r);
   }
-  return el("table", { class: "grid" }, el("thead", {}, el("tr", {}, cols.map(([h, , cls]) => el("th", { class: cls || null }, h)))), el("tbody", {}, trs));
+  const head = cols.map((c, i) => {
+    if (!sortable(c)) return el("th", { class: c[2] || null }, c[0]);
+    const dir = order && order.col === i ? order.dir : null;
+    return el("th", { class: c[2] || null, "aria-sort": dir === "asc" ? "ascending" : dir === "desc" ? "descending" : "none" },
+      el("button", { type: "button", class: "sort", onclick: () => {
+        pref.set("sort." + id, { col: i, dir: dir === "asc" ? "desc" : "asc" });
+        const t = grid(rows, cols, Object.assign({}, opts, { selected: current }));
+        table.replaceWith(t);
+        const b = t.querySelectorAll("th")[i].querySelector("button");
+        if (b) b.focus();
+      } }, c[0], el("span", { class: "sortmark", "aria-hidden": "true" }, dir === "asc" ? " ▲" : dir === "desc" ? " ▼" : "")));
+  });
+  const table = el("table", { class: "grid" }, el("thead", {}, el("tr", {}, head)), el("tbody", {}, trs));
+  return table;
+}
+
+// Grid on top, details below, with a draggable (and keyboard-resizable) divider.
+export function splitView(top, bottom) {
+  let pct = pref.get("split", 55);
+  const apply = () => { top.style.flex = `0 0 ${pct}%`; bar.setAttribute("aria-valuenow", Math.round(pct)); };
+  const bar = el("div", { class: "splitter", role: "separator", tabindex: 0, "aria-orientation": "horizontal", "aria-valuemin": 15, "aria-valuemax": 85,
+    "aria-label": "Resize the details pane", title: "Drag to resize (or use the arrow keys)" });
+  const wrap = el("div", { class: "split" }, top, bar, bottom);
+  bar.addEventListener("pointerdown", (e) => {
+    bar.setPointerCapture(e.pointerId);
+    const move = (ev) => {
+      const r = wrap.getBoundingClientRect();
+      pct = Math.min(85, Math.max(15, ((ev.clientY - r.top) / r.height) * 100));
+      apply();
+    };
+    const up = () => { bar.removeEventListener("pointermove", move); pref.set("split", pct); };
+    bar.addEventListener("pointermove", move);
+    bar.addEventListener("pointerup", up, { once: true });
+  });
+  bar.addEventListener("keydown", (e) => {
+    const d = { ArrowUp: -5, ArrowDown: 5 }[e.key];
+    if (!d) return;
+    e.preventDefault();
+    pct = Math.min(85, Math.max(15, pct + d));
+    apply();
+    pref.set("split", pct);
+  });
+  apply();
+  return wrap;
 }
 
 // ---------- host actions (ribbon) ----------
 export async function hostRun(name, full) { await act(() => api("POST", `/api/hosts/${enc(name)}/run`, { full }), full ? "Active full backup queued" : "Incremental backup queued"); route(); }
+// Bulk actions on several hosts: one request per host, one summary toast.
+export async function bulk(names, label, fn) {
+  let ok = 0;
+  const failed = [];
+  for (const n of names) {
+    try { await fn(n); ok++; } catch (e) { failed.push(`${n}: ${e.message}`); }
+  }
+  toast(`${label}: ${ok} of ${names.length} done${failed.length ? " · " + failed.join("; ") : ""}`, failed.length > 0);
+  route();
+}
+export async function setPaused(name, paused) {
+  const h = await api("GET", "/api/hosts/" + enc(name));
+  await api("PUT", "/api/hosts/" + enc(name), {
+    schedule: h.schedule, tz: h.tz, retention: h.retention, full_day: h.full_day, paused,
+    includes: h.includes, excludes: h.excludes, stop_services: h.stop_services,
+  });
+}
 export async function hostToggle(name) {
   const h = await api("GET", "/api/hosts/" + enc(name));
   await act(() => api("PUT", "/api/hosts/" + enc(name), {
