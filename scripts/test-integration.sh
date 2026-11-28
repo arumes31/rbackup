@@ -20,9 +20,11 @@ docker run -d --name $P-pg --network $NET -e POSTGRES_PASSWORD=pgpw -e POSTGRES_
 docker run -d --name $P-mdb --network $NET -e MARIADB_ROOT_PASSWORD=mdbpw mariadb:11 >/dev/null
 docker run -d --name $P-mail --network $NET axllent/mailpit:latest >/dev/null
 docker run -d --name $P-server --network $NET -e RBACKUP_ADMIN_PASSWORD=admin-pass-123 -e RBACKUP_LISTEN=0.0.0.0:8470 "$IMAGE" >/dev/null
-# The agent needs the docker CLI (DB detection) and runs as root like on a real host.
+# Privileged: the btrfs snapshot stage mounts a loop device (the docker socket gives root anyway).
+# Install the fixture tools in one foreground transaction before using them.
 docker run -d --name $P-agent --network $NET --user 0 --privileged -v /var/run/docker.sock:/var/run/docker.sock \
-  --entrypoint sh "$IMAGE" -c 'apk add -q docker-cli >/dev/null && sleep infinity' >/dev/null
+  --entrypoint sleep "$IMAGE" infinity >/dev/null
+docker exec $P-agent apk add -q docker-cli sqlite attr acl btrfs-progs >/dev/null
 
 echo "waiting for databases"
 for i in $(seq 60); do
@@ -34,16 +36,11 @@ docker exec $P-mdb mariadb -uroot -pmdbpw -e "CREATE DATABASE shop; CREATE TABLE
 
 # Test data inside the agent: files, a symlink, a live SQLite DB in WAL mode.
 docker exec $P-agent sh -c '
-  until command -v docker >/dev/null; do sleep 1; done
-  # the container start command may still hold the apk database lock: retry
-  apk_add() { for i in 1 2 3 4 5 6 7 8 9 10; do apk add -q "$@" >/dev/null 2>&1 && return 0; sleep 2; done; apk add -q "$@"; }
-  apk_add sqlite
   mkdir -p /testdata/sub /testdata/empty
   head -c 5000000 /dev/urandom > /testdata/big.bin
   echo hello > /testdata/sub/hello.txt
   ln -s sub/hello.txt /testdata/link
   sqlite3 /testdata/app.db "PRAGMA journal_mode=WAL; CREATE TABLE k(v); INSERT INTO k VALUES (42);" >/dev/null
-  apk_add attr acl btrfs-progs
   mkdir -p /restore && setfacl -d -m u:nobody:rwx /restore 2>/dev/null || echo "no ACL support on this filesystem"
   setfattr -n user.rbackup -v hello /testdata/sub/hello.txt 2>/dev/null || echo "no user xattrs on this filesystem"
   head -c 200000 /dev/urandom > /testdata/heal.bin   # one incompressible chunk, a loose chunk file
