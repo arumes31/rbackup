@@ -12,7 +12,7 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{get, post};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -32,6 +32,9 @@ pub struct App {
     pub events: tokio::sync::watch::Sender<String>,
     /// Flipped on shutdown so long-lived event streams end and graceful shutdown can finish.
     pub shutdown: tokio::sync::watch::Sender<bool>,
+    /// Password checks run one at a time, so parallel requests cannot skip the delay after a
+    /// failed login (brute force is limited to about one guess per second).
+    pub login_gate: tokio::sync::Mutex<()>,
 }
 
 pub type St = State<Arc<App>>;
@@ -92,34 +95,22 @@ impl App {
     }
 
     pub fn free_bytes(&self) -> u64 {
-        free_bytes(self.repo.root())
+        disk_space(self.repo.root()).0
     }
 }
 
-pub fn free_bytes(p: &std::path::Path) -> u64 {
+/// (free, total) bytes of the filesystem holding `p`; zeros when it cannot be read.
+pub fn disk_space(p: &std::path::Path) -> (u64, u64) {
     use std::os::unix::ffi::OsStrExt;
     let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
-        return 0;
+        return (0, 0);
     };
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: valid NUL-terminated path and a zeroed out-struct.
     if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
-        return 0;
+        return (0, 0);
     }
-    s.f_bavail as u64 * s.f_frsize as u64
-}
-
-pub fn total_bytes(p: &std::path::Path) -> u64 {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
-        return 0;
-    };
-    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: as above.
-    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
-        return 0;
-    }
-    s.f_blocks as u64 * s.f_frsize as u64
+    (s.f_bavail as u64 * s.f_frsize as u64, s.f_blocks as u64 * s.f_frsize as u64)
 }
 
 pub async fn run_server() -> Result<()> {
@@ -149,6 +140,7 @@ pub async fn run_server() -> Result<()> {
         sign,
         events: tokio::sync::watch::channel(String::new()).0,
         shutdown: tokio::sync::watch::channel(false).0,
+        login_gate: tokio::sync::Mutex::new(()),
     });
     tokio::spawn(watch_changes(app.clone()));
     let a = app.clone();
@@ -171,7 +163,7 @@ pub async fn run_server() -> Result<()> {
         .route("/api/agent/parent", get(agent_parent))
         .route("/api/agent/missing", post(agent_missing))
         .route("/api/agent/chunks", post(agent_put_chunks))
-        .route("/api/agent/chunk/{hash}", put(agent_put_chunk).get(agent_get_chunk))
+        .route("/api/agent/chunk/{hash}", get(agent_get_chunk))
         .route("/api/agent/job/{id}/progress", post(agent_progress))
         .route("/api/agent/job/{id}/snapshot", post(agent_snapshot))
         .route("/api/agent/job/{id}/entries", get(agent_entries))
@@ -594,26 +586,6 @@ async fn agent_missing(State(app): St, headers: HeaderMap, axum::Json(hashes): a
     Ok(axum::Json(v))
 }
 
-async fn agent_put_chunk(State(app): St, headers: HeaderMap, Path(hash): Path<String>, body: Bytes) -> R<StatusCode> {
-    agent_host(&app, &headers)?;
-    if app.gc_running.load(Ordering::SeqCst) {
-        return Err(err(StatusCode::SERVICE_UNAVAILABLE, "maintenance running"));
-    }
-    let min_free: u64 = db::setting(&app.db(), "min_free_gb").parse().unwrap_or(5);
-    if app.free_bytes() < min_free << 30 {
-        return Err(err(
-            StatusCode::INSUFFICIENT_STORAGE,
-            format!("backup disk has less than {min_free} GB free, refusing data"),
-        ));
-    }
-    let repo = app.repo.clone();
-    tokio::task::spawn_blocking(move || repo.put_chunk(&hash, &body))
-        .await
-        .map_err(|e| anyhow::anyhow!(e))?
-        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 /// Split a batch upload body into (hash, zstd bytes) pairs.
 pub fn parse_batch(body: &[u8]) -> Result<Vec<(String, &[u8])>> {
     let mut out = vec![];
@@ -669,9 +641,15 @@ async fn agent_put_chunks(State(app): St, headers: HeaderMap, body: Bytes) -> R<
 async fn agent_get_chunk(State(app): St, headers: HeaderMap, Path(hash): Path<String>) -> R<Vec<u8>> {
     agent_host(&app, &headers)?;
     let repo = app.repo.clone();
-    Ok(tokio::task::spawn_blocking(move || repo.get_chunk_compressed(&hash))
-        .await
-        .map_err(|e| anyhow::anyhow!(e))??)
+    tokio::task::spawn_blocking(move || {
+        // 404 for a chunk that is gone, so the agent fails the file at once instead of retrying
+        if !repo.has_chunk(&hash) {
+            return Err(err(StatusCode::NOT_FOUND, format!("chunk {hash} missing")));
+        }
+        Ok(repo.get_chunk_compressed(&hash)?)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!(e))?
 }
 
 async fn agent_progress(
@@ -806,7 +784,7 @@ async fn agent_entries(State(app): St, headers: HeaderMap, Path(id): Path<i64>) 
 async fn agent_finish(State(app): St, headers: HeaderMap, Path(id): Path<i64>, axum::Json(f): axum::Json<Finish>) -> R<StatusCode> {
     let host = agent_host(&app, &headers)?;
     let (kind, _) = running_job(&app, &host, id)?;
-    let (status, subject) = {
+    let subject = {
         let c = app.db();
         let (cancel, prev): (i64, String) =
             c.query_row("SELECT cancel, result FROM jobs WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -863,9 +841,8 @@ async fn agent_finish(State(app): St, headers: HeaderMap, Path(id): Path<i64>, a
                 .map(|a| a.iter().filter_map(|v| v.as_str()).take(50).collect::<Vec<_>>().join("\n"))
                 .unwrap_or_default()
         );
-        (status, subject.map(|s| (s, body)))
+        subject.map(|s| (s, body))
     };
-    let _ = status;
     if let Some((s, b)) = subject {
         sched::alert(&app, &format!("job:{id}"), &s, &b).await;
     }

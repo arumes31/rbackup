@@ -201,10 +201,11 @@ pub fn enroll(server: &str, token: &str) -> Result<()> {
 /// Facts about this host for the UI (all cheap: /proc and one statvfs).
 fn health() -> Health {
     let read = |p: &str| fs::read_to_string(p).unwrap_or_default();
+    let (disk_free, disk_total) = crate::server::disk_space(Path::new("/"));
     let mut h = Health {
         t: crate::clock::now(),
-        disk_free: crate::server::free_bytes(Path::new("/")),
-        disk_total: crate::server::total_bytes(Path::new("/")),
+        disk_free,
+        disk_total,
         kernel: read("/proc/sys/kernel/osrelease").trim().to_string(),
         arch: std::env::consts::ARCH.to_string(),
         ..Default::default()
@@ -1836,6 +1837,18 @@ fn db_restore(
     let [e] = entries.as_slice() else {
         bail!("expected exactly one dump file")
     };
+    // A full PostgreSQL dump drops the databases first: never start a load that cannot finish.
+    let uniq: Vec<&String> = e.chunks.iter().collect::<HashSet<_>>().into_iter().collect();
+    for part in uniq.chunks(2000) {
+        let missing: Vec<String> = c.post_json("/api/agent/missing", &part)?;
+        if !missing.is_empty() {
+            bail!(
+                "{} chunks of {} are missing on the server; nothing was loaded",
+                missing.len(),
+                e.path
+            );
+        }
+    }
     let ctrs = db::containers();
     let args = db::load_cmd(engine, container, &ctrs, database, table)?;
     rep.log(format!(

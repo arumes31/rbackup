@@ -23,7 +23,7 @@ provides the server (scheduler, repository, web UI) and the agent that runs on e
 - **Docker**: each restore point records the running containers, their images and mounts (not their environment, which holds passwords). The restore point browser shows which container used a folder.
 - **Includes/excludes**: an explicit include wins over a default exclude that covers it (e.g. including `/mnt/usb1` although `/mnt` is excluded by default). Pseudo/network filesystems and swap files are always skipped; files deleted during the walk are not reported.
 - **Resilience**: the agent retries failed requests (server restart, network blip, 503 during maintenance) for up to 5 minutes.
-- **Retention**: the 14 newest restore points per host, configurable per host. Protected restore points are never pruned. Data no longer referenced is removed by the daily maintenance GC.
+- **Retention**: the 14 newest restore points per host, configurable per host. Protected restore points are never pruned and count towards the limit; the newest unprotected one is always kept, even when protected ones fill the limit. Data no longer referenced is removed by the daily maintenance GC.
 - **Schedule**: daily at 05:00 in the configured time zone (UTC by default), with a 0–15 minute random offset per host and at most 3 hosts at a time. If the agent is offline, the job is retried until 09:00 and then marked *missed*.
 
 ## Database consistency
@@ -97,14 +97,15 @@ The UI is laid out like a backup console. Views update live: the server pushes a
   - preview text files and images (PDF in a new tab; HTML and SVG are shown as text, never rendered), and every version of a file across the restore points with download or restore of any version;
   - pick items in several folders (the selection is kept while browsing, with its size) and restore them together; restore history per host on its Restores tab;
   - restore selected paths to the original location or an alternate directory, on the same host or another one, with an overwrite policy; optionally without owner/permissions/extended attributes, or as a dry run that only lists what would happen. Progress shows bytes, percentage and time left;
-  - load a DB dump into a container or native service, after a typed confirmation; a per-database dump restores one database (which must exist) or a single table of it.
+  - load a DB dump into a container or native service, after a typed confirmation; a per-database dump restores one database (which must exist) or a single table of it. The agent first checks that the server has every chunk of the dump, so a damaged dump is refused before anything is dropped or loaded.
   - single files download with HTTP range support, so interrupted downloads resume (`curl -C -`); folder archives are generated on the fly and are not resumable.
 - **Sessions:** live log and progress, stop. Backups show bytes read and uploaded with their rates, and how many files were unchanged, resumed, new, changed or deleted.
-- **Health:** maintenance runs, test restores, alerts, "verify now", a forecast of when the backup disk is full (from the daily free-space samples of the last 30 days; also in the status bar below 60 days), packed chunks and damaged chunks waiting to be re-uploaded.
+- **Health:** maintenance runs, test restores, alerts, "verify now" (refused while a maintenance run is active), a forecast of when the backup disk is full (from the daily free-space samples of the last 30 days; also in the status bar below 60 days), packed chunks and damaged chunks waiting to be re-uploaded.
 - **Settings:** defaults, SMTP with a test mail, users (admin / viewer), repository key export (re-asks for the password), audit log.
 
 Viewers can browse everything but cannot download, restore or change anything. Sessions are stored
-(hashed) in SQLite and survive server restarts.
+(hashed) in SQLite and survive server restarts. Password checks run one at a time with a delay after
+each failure (about one guess per second), and a password change ends the user's other sessions.
 
 Agents run on systemd and OpenRC (e.g. Alpine) hosts, x86_64 and aarch64.
 
