@@ -156,7 +156,9 @@ fn tick_once(app: &Arc<App>) -> Result<Alerts> {
         let day_key = local.date().to_string();
         let done = db::setting(&c, "maintenance_day") == day_key;
         let active: i64 = c.query_row(
-            "SELECT count(*) FROM jobs WHERE kind='backup' AND status IN ('queued','running')",
+            // queued jobs without a deadline (started by hand for an offline agent) would wait
+            // forever and must not block maintenance
+            "SELECT count(*) FROM jobs WHERE kind='backup' AND (status='running' OR (status='queued' AND deadline IS NOT NULL))",
             [],
             |r| r.get(0),
         )?;
@@ -170,7 +172,9 @@ fn tick_once(app: &Arc<App>) -> Result<Alerts> {
         let local = clock::now_in(&clock::tz("", &db::setting(&app.db(), "tz")));
         let full_verify = local.day() == 1;
         let test_restore = local.weekday() == jiff::civil::Weekday::Sunday;
-        alerts.extend(maintenance(app, full_verify, test_restore, "scheduler")?);
+        if let Some(job) = start_maintenance(app, full_verify, test_restore, "scheduler")? {
+            alerts.extend(maintenance(app, job, full_verify, test_restore));
+        }
     }
     Ok(alerts)
 }
@@ -189,10 +193,8 @@ pub fn prune_host(app: &Arc<App>, host: &str) -> Result<Vec<String>> {
             .collect::<Result<_, _>>()?;
         (r.max(1), s)
     };
-    let unprotected: Vec<&String> = snaps.iter().filter(|(_, p)| *p == 0).map(|(id, _)| id).collect();
-    let excess = (snaps.len() as i64 - retention).max(0) as usize;
     let mut deleted = vec![];
-    for id in unprotected.into_iter().take(excess) {
+    for id in to_prune(&snaps, retention) {
         app.repo.delete_snapshot(host, id)?;
         app.forget_snapshot(host, id);
         app.db()
@@ -200,6 +202,16 @@ pub fn prune_host(app: &Arc<App>, host: &str) -> Result<Vec<String>> {
         deleted.push(id.clone());
     }
     Ok(deleted)
+}
+
+/// Oldest unprotected snapshots beyond `retention` (snaps sorted oldest first, with their
+/// protected flag). The newest unprotected one (normally the backup that just finished) is
+/// never pruned, even when protected restore points fill the retention.
+fn to_prune(snaps: &[(String, i64)], retention: i64) -> Vec<&String> {
+    let unprotected: Vec<&String> = snaps.iter().filter(|(_, p)| *p == 0).map(|(id, _)| id).collect();
+    let excess = (snaps.len() as i64 - retention).max(0) as usize;
+    let n = excess.min(unprotected.len().saturating_sub(1));
+    unprotected.into_iter().take(n).collect()
 }
 
 fn dump_header_ok(path: &str, head: &[u8]) -> bool {
@@ -217,10 +229,19 @@ fn dump_header_ok(path: &str, head: &[u8]) -> bool {
     }
 }
 
-/// GC, chunk verification and (optionally) test restores. Runs as a "maintenance" job.
-pub fn maintenance(app: &Arc<App>, full_verify: bool, test_restore: bool, user: &str) -> Result<Alerts> {
+/// Reserve a maintenance run: creates its job as running, or None while another run is
+/// active (two GCs would rewrite the same packs). Checked and started under one database lock
+/// so two callers cannot both pass.
+pub fn start_maintenance(app: &App, full_verify: bool, test_restore: bool, user: &str) -> Result<Option<i64>> {
+    let c = app.db();
+    let running: i64 = c.query_row("SELECT count(*) FROM jobs WHERE kind='maintenance' AND status='running'", [], |r| {
+        r.get(0)
+    })?;
+    if running > 0 {
+        return Ok(None);
+    }
     let job = db::create_job(
-        &app.db(),
+        &c,
         "-",
         "maintenance",
         &serde_json::json!({"full_verify": full_verify, "test_restore": test_restore}),
@@ -228,8 +249,28 @@ pub fn maintenance(app: &Arc<App>, full_verify: bool, test_restore: bool, user: 
         None,
         None,
     )?;
-    app.db()
-        .execute("UPDATE jobs SET status='running', started=?1 WHERE id=?2", params![db::now(), job])?;
+    c.execute("UPDATE jobs SET status='running', started=?1 WHERE id=?2", params![db::now(), job])?;
+    Ok(Some(job))
+}
+
+/// GC, chunk verification and (optionally) test restores for a job from `start_maintenance`.
+/// The job always ends: an error marks it failed, so it never blocks later runs.
+pub fn maintenance(app: &Arc<App>, job: i64, full_verify: bool, test_restore: bool) -> Alerts {
+    match run_maintenance(app, job, full_verify, test_restore) {
+        Ok(alerts) => alerts,
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let _ = db::append_log(&app.db(), job, &[format!("PROBLEM: {msg}")]);
+            let _ = app.db().execute(
+                "UPDATE jobs SET status='failed', finished=?1, error=?2 WHERE id=?3",
+                params![db::now(), msg, job],
+            );
+            vec![(format!("job:{job}"), "[rbackup] maintenance failed".into(), msg)]
+        }
+    }
+}
+
+fn run_maintenance(app: &Arc<App>, job: i64, full_verify: bool, test_restore: bool) -> Result<Alerts> {
     let log = |s: String| {
         let _ = db::append_log(&app.db(), job, &[s]);
     };
@@ -498,6 +539,19 @@ mod tests {
             let j = jitter(h);
             assert!((0..900).contains(&j));
         }
+    }
+
+    #[test]
+    fn retention() {
+        let s = |v: &[(u8, i64)]| v.iter().map(|(i, p)| (format!("s{i}"), *p)).collect::<Vec<_>>();
+        // plain: the oldest beyond the limit go
+        assert_eq!(to_prune(&s(&[(1, 0), (2, 0), (3, 0)]), 2), ["s1"]);
+        // protected ones count but are kept
+        assert_eq!(to_prune(&s(&[(1, 1), (2, 0), (3, 0)]), 2), ["s2"]);
+        // protected ones fill the retention: the new backup stays
+        assert!(to_prune(&s(&[(1, 1), (2, 1), (3, 0)]), 2).is_empty());
+        assert_eq!(to_prune(&s(&[(1, 1), (2, 0), (3, 1), (4, 0)]), 2), ["s2"]);
+        assert!(to_prune(&s(&[(1, 0)]), 1).is_empty());
     }
 
     #[test]

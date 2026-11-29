@@ -141,12 +141,8 @@ pub fn load_or_create_key(path: &Path) -> Result<[u8; 32]> {
         if let Some(p) = path.parent() {
             fs::create_dir_all(p)?;
         }
-        write_atomic(path, hex::encode(k).as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        }
+        // created owner-only, never readable by others even for a moment
+        write_file(path, hex::encode(k).as_bytes(), true, 0o600)?;
     }
     parse_key(&fs::read_to_string(path).with_context(|| format!("read key {}", path.display()))?)
 }
@@ -157,17 +153,19 @@ pub fn parse_key(s: &str) -> Result<[u8; 32]> {
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    write_file(path, data, true)
+    write_file(path, data, true, 0o666)
 }
 
 /// Write via temp file + rename. Without `durable` the fsyncs are skipped: chunks are made
 /// durable in bulk by `Repo::sync` before a snapshot referencing them is committed.
-fn write_file(path: &Path, data: &[u8], durable: bool) -> Result<()> {
+/// `mode` is the creation mode (before the umask).
+fn write_file(path: &Path, data: &[u8], durable: bool, mode: u32) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
     let dir = path.parent().ok_or_else(|| anyhow!("no parent"))?;
     fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(".tmp-{}", rand::random::<u64>()));
     {
-        let mut f = fs::File::create(&tmp)?;
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
         f.write_all(data)?;
         if durable {
             f.sync_all()?;
@@ -215,9 +213,10 @@ impl Repo {
         Ok(v)
     }
 
-    /// Records of one pack: (hash, location). A damaged or truncated tail (a crash while
-    /// appending, before the chunk was ever committed) is cut off.
-    fn scan_pack(&self, id: u32) -> Result<Vec<(String, Loc)>> {
+    /// Records of one pack: (hash, location), up to the first damaged or incomplete record.
+    /// With `cut`, that tail (a crash while appending, before the chunk was ever committed) is
+    /// removed from the file; only safe while no upload can append (when the repo is opened).
+    fn scan_pack(&self, id: u32, cut: bool) -> Result<Vec<(String, Loc)>> {
         let p = self.pack_path(id);
         // Read-only, so disaster recovery also works from a read-only copy of the repo.
         let mut f = fs::File::open(&p)?;
@@ -243,7 +242,7 @@ impl Repo {
             ));
             off += PACK_HEADER + len as u64;
         }
-        if off < size {
+        if cut && off < size {
             eprintln!("pack {}: cutting {} damaged trailing bytes", p.display(), size - off);
             if let Err(e) = fs::OpenOptions::new().write(true).open(&p).and_then(|w| w.set_len(off)) {
                 eprintln!("pack {}: cannot cut ({e}), ignoring the tail", p.display());
@@ -256,7 +255,7 @@ impl Repo {
         let mut index = HashMap::new();
         let ids = self.pack_ids()?;
         for id in &ids {
-            for (h, loc) in self.scan_pack(*id)? {
+            for (h, loc) in self.scan_pack(*id, true)? {
                 if let Some(k) = key_of(&h) {
                     index.insert(k, loc);
                 }
@@ -285,7 +284,13 @@ impl Repo {
         rec.extend_from_slice(h.as_bytes());
         rec.extend_from_slice(&(sealed.len() as u32).to_be_bytes());
         rec.extend_from_slice(sealed);
-        f.write_all(&rec)?;
+        if let Err(e) = f.write_all(&rec) {
+            // A partial record (disk full) would misplace every later one: cut it off and
+            // start a new pack for the next chunk.
+            let _ = f.set_len(*len);
+            p.writer = None;
+            return Err(e.into());
+        }
         let loc = Loc {
             pack: *id,
             off: *len + PACK_HEADER,
@@ -318,7 +323,7 @@ impl Repo {
         let (mut dropped, mut freed) = (0u64, 0u64);
         let mut old = vec![];
         for id in self.pack_ids()? {
-            let recs = self.scan_pack(id)?;
+            let recs = self.scan_pack(id, false)?;
             if recs.iter().all(|(h, l)| keep(h, *l)) {
                 continue;
             }
@@ -454,7 +459,7 @@ impl Repo {
             .collect();
         let mut bad = HashSet::new();
         for id in &recent {
-            for (h, l) in self.scan_pack(*id)? {
+            for (h, l) in self.scan_pack(*id, false)? {
                 checked += 1;
                 if self.open_chunk(&h, &self.read_packed(l)?).is_err() {
                     bad.insert(h);
@@ -521,7 +526,7 @@ impl Repo {
             }
             self.pack_append(&mut p, h, &sealed)?;
         } else {
-            write_file(&self.chunk_path(h), &sealed, false)?;
+            write_file(&self.chunk_path(h), &sealed, false, 0o666)?;
         }
         Ok(sealed.len() as u64)
     }
@@ -910,13 +915,23 @@ mod tests {
     }
 
     #[test]
+    fn new_key_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("keys/repo.key");
+        let k = load_or_create_key(&p).unwrap();
+        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(load_or_create_key(&p).unwrap(), k);
+    }
+
+    #[test]
     fn loose_small_chunks_are_repacked() {
         let (_d, r) = repo();
         // as written by 0.4.0: a small chunk as its own file
         let data = b"old small chunk".to_vec();
         let h = hash_hex(&data);
         let sealed = r.seal(&zstd::encode_all(&data[..], 3).unwrap(), h.as_bytes()).unwrap();
-        write_file(&r.chunk_path(&h), &sealed, true).unwrap();
+        write_file(&r.chunk_path(&h), &sealed, true, 0o666).unwrap();
         assert_eq!(r.repack_loose().unwrap(), 1);
         assert!(!r.chunk_path(&h).exists());
         assert_eq!(r.get_chunk(&h).unwrap(), data);

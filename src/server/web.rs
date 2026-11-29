@@ -233,6 +233,10 @@ struct Login {
 }
 
 async fn login(State(app): St, Json(l): Json<Login>) -> R<Response> {
+    // Bounded wait: a flood of bad logins must not queue real users for minutes.
+    let Ok(_gate) = tokio::time::timeout(std::time::Duration::from_secs(5), app.login_gate.lock()).await else {
+        return Err(err(StatusCode::TOO_MANY_REQUESTS, "too many login attempts, try again shortly"));
+    };
     let row: Option<(String, String)> = app
         .db()
         .query_row("SELECT hash, role FROM users WHERE name=?1", [&l.user], |r| {
@@ -245,6 +249,7 @@ async fn login(State(app): St, Json(l): Json<Login>) -> R<Response> {
         db::audit(&app.db(), &l.user, "login-failed", "");
         return Err(err(StatusCode::UNAUTHORIZED, "wrong user or password"));
     }
+    drop(_gate);
     let role = row.map(|r| r.1).unwrap_or_default();
     let tok = hex::encode(rand::random::<[u8; 32]>());
     app.db().execute(
@@ -394,8 +399,7 @@ async fn dashboard(State(app): St, _u: User) -> R<Json<Value>> {
         "SELECT id, host, kind, status, error, started, created, finished FROM jobs WHERE status IN ('failed','missed','warning') AND coalesce(finished, created) > ?1 AND NOT EXISTS (SELECT 1 FROM jobs j2 WHERE j2.host = jobs.host AND j2.kind = jobs.kind AND j2.status = 'success' AND j2.id > jobs.id) ORDER BY id DESC LIMIT 15",
         [db::now() - 3 * 86400],
     )?;
-    let free = app.free_bytes();
-    let total = super::total_bytes(app.repo.root());
+    let (free, total) = super::disk_space(app.repo.root());
     Ok(Json(json!({
         "hosts": hosts, "failures": failures, "default_tz": db::setting(&c, "tz"),
         "server_version": env!("CARGO_PKG_VERSION"),
@@ -1188,6 +1192,7 @@ async fn health(State(app): St, _u: User) -> R<Json<Value>> {
         |r| r.get(0),
     )?;
     let bad_chunks: i64 = c.query_row("SELECT count(*) FROM bad_chunks", [], |r| r.get(0))?;
+    let (free, total) = super::disk_space(app.repo.root());
     let packs = app.repo.pack_stats();
     Ok(Json(json!({
         "maintenance": maint, "test_restores": verify, "alerts": alerts, "stats": stats,
@@ -1195,7 +1200,7 @@ async fn health(State(app): St, _u: User) -> R<Json<Value>> {
         "forecast": sched::forecast_from_db(&c),
         "bad_chunks": bad_chunks,
         "packs": {"packs": packs.0, "chunks": packs.1},
-        "disk": {"free": app.free_bytes(), "total": super::total_bytes(app.repo.root()), "repo": db::setting(&c, "repo_size").parse::<u64>().unwrap_or(0)},
+        "disk": {"free": free, "total": total, "repo": db::setting(&c, "repo_size").parse::<u64>().unwrap_or(0)},
         "last_verify": serde_json::from_str::<Value>(&db::setting(&c, "last_verify")).unwrap_or(Value::Null),
     })))
 }
@@ -1208,12 +1213,15 @@ struct VerifyReq {
 
 async fn health_verify(State(app): St, u: User, Json(v): Json<VerifyReq>) -> R<Json<Value>> {
     u.admin()?;
+    // Reserved here, so "started" is only answered when the run really starts.
+    let Some(job) = sched::start_maintenance(&app, v.full, true, &u.name)? else {
+        return Err(err(StatusCode::CONFLICT, "maintenance is already running"));
+    };
     db::audit(&app.db(), &u.name, "verify", if v.full { "full" } else { "sample" });
     let a = app.clone();
-    let user = u.name.clone();
     tokio::spawn(async move {
         let a2 = a.clone();
-        if let Ok(Ok(alerts)) = tokio::task::spawn_blocking(move || sched::maintenance(&a2, v.full, true, &user)).await {
+        if let Ok(alerts) = tokio::task::spawn_blocking(move || sched::maintenance(&a2, job, v.full, true)).await {
             for (k, s, b) in alerts {
                 sched::alert(&a, &k, &s, &b).await;
             }
@@ -1271,7 +1279,9 @@ async fn settings_put(State(app): St, u: User, Json(v): Json<HashMap<String, Str
         let bad = match k.as_str() {
             "tz" => !crate::clock::valid_tz(val),
             "retry_until" => crate::clock::parse_hm(val).is_none(),
-            "max_parallel" | "verify_percent" | "min_free_gb" | "warn_free_gb" | "smtp_port" => val.parse::<u32>().is_err(),
+            // 0 parallel backups would stop every backup
+            "max_parallel" => !val.parse::<u32>().is_ok_and(|n| n >= 1),
+            "verify_percent" | "min_free_gb" | "warn_free_gb" | "smtp_port" => val.parse::<u32>().is_err(),
             "default_excludes" => serde_json::from_str::<Vec<String>>(val).is_err(),
             "smtp_tls" => !["starttls", "tls", "none"].contains(&val.as_str()),
             _ => false,
@@ -1330,15 +1340,21 @@ async fn user_add(State(app): St, u: User, Json(n): Json<NewUser>) -> R<StatusCo
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn user_put(State(app): St, u: User, Path(name): Path<String>, Json(n): Json<NewUser>) -> R<StatusCode> {
+async fn user_put(State(app): St, u: User, headers: HeaderMap, Path(name): Path<String>, Json(n): Json<NewUser>) -> R<StatusCode> {
     if u.name != name {
         u.admin()?;
     }
     if n.password.len() < 10 {
         return Err(err(StatusCode::BAD_REQUEST, "password >= 10 chars"));
     }
+    let hash = hash_password(&n.password)?;
     let c = app.db();
-    c.execute("UPDATE users SET hash=?1 WHERE name=?2", params![hash_password(&n.password)?, name])?;
+    c.execute("UPDATE users SET hash=?1 WHERE name=?2", params![hash, name])?;
+    // A new password ends the user's other sessions (the caller's own stays logged in).
+    let own = cookie(&headers, "rb_session")
+        .map(|t| crate::repo::hash_hex(t.as_bytes()))
+        .unwrap_or_default();
+    c.execute("DELETE FROM sessions WHERE user=?1 AND token_hash != ?2", params![name, own])?;
     db::audit(&c, &u.name, "password", &name);
     Ok(StatusCode::NO_CONTENT)
 }
