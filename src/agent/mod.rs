@@ -1888,11 +1888,11 @@ mod tests {
         assert!(ex.matches("/var/lib/docker/overlay2/abc"));
         assert!(!ex.matches("/var/lib/docker/volumes"));
         assert!(ex.matches("/home/x/a.tmp"));
-        let ex = Excludes::new(["/mnt".to_string(), "/mnt/usb1/qbit".into(), "/proc".into()]);
+        let ex = Excludes::new(["/mnt".to_string(), "/mnt/usb1/cache".into(), "/proc".into()]);
         let sub = ex.for_include("/mnt/usb1");
         assert!(!sub.matches("/mnt/usb1"));
         assert!(!sub.matches("/mnt/usb1/other"));
-        assert!(sub.matches("/mnt/usb1/qbit/x"));
+        assert!(sub.matches("/mnt/usb1/cache/x"));
         assert!(ex.for_include("/").matches("/mnt/usb1"));
     }
 
