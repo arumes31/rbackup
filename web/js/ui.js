@@ -18,8 +18,8 @@ export function ribbon(groups) {
 // ---------- navigation tree & workspaces ----------
 export const WS = [["home", "Home", "home", "#/"], ["history", "History", "history", "#/history"], ["health", "Health", "health", "#/health"], ["settings", "Settings", "gear", "#/settings"]];
 
-export function node(level, ic, label, href, count) {
-  const on = level > 0 && href === S.hash; // section headers only navigate
+export function node(level, ic, label, href, count, page) {
+  const on = (level > 0 || page) && href === S.hash; // section headers only navigate, unless they are a page of their own
   return el("a", { class: `node l${level}${on ? " on" : ""}`, href, role: "treeitem", "aria-level": level + 1, "aria-selected": on ? "true" : "false", "aria-current": on ? "page" : null },
     ic ? icon(ic) : null, el("span", {}, label), count !== undefined ? el("span", { class: "cnt" }, `(${count})`) : null);
 }
@@ -44,16 +44,16 @@ export function renderNav() {
   if (S.ws === "home") {
     head = "Home";
     kids = [
-      node(0, "job", "Jobs", "#/"), node(1, "job", "Backup", "#/", hosts.length),
-      node(0, "disk", "Backups", "#/backups"), node(1, "disk", "Disk", "#/backups", hosts.reduce((a, h) => a + h.snapshots, 0)),
-      hosts.map((h) => node(2, "host", h.name, `#/host/${enc(h.name)}`)),
+      node(0, "job", "Backup jobs", "#/", hosts.length, true),
+      node(0, "disk", "Restore points", "#/backups", hosts.reduce((a, h) => a + h.snapshots, 0), true),
+      hosts.map((h) => node(1, "host", h.name, `#/host/${enc(h.name)}`)),
       node(0, "history", "Last 24 hours", "#/history?f=24h"),
       node(1, null, "Running", "#/history?f=running", c.running), node(1, null, "Success", "#/history?f=success", c.success),
       node(1, null, "Warning", "#/history?f=warning", c.warning), node(1, null, "Failed", "#/history?f=failed", c.failed),
     ];
   } else if (S.ws === "history") {
     head = "History";
-    kids = [node(0, "history", "Jobs", "#/history"), node(1, "list", "All sessions", "#/history"), node(1, "job", "Backup", "#/history?k=backup"), node(1, "restore", "Restore", "#/history?k=restore"),
+    kids = [node(0, "history", "Sessions", "#/history"), node(1, "list", "All sessions", "#/history"), node(1, "job", "Backup", "#/history?k=backup"), node(1, "restore", "Restore", "#/history?k=restore"),
       node(1, "shield", "Maintenance", "#/history?k=maintenance"), node(1, "list", "Other", "#/history?k=other"),
       node(0, "calendar", "Calendar", "#/calendar"), node(1, "calendar", "Runs by day", "#/calendar")];
   } else if (S.ws === "health") {
@@ -312,7 +312,7 @@ export function splitView(top, bottom) {
 }
 
 // ---------- host actions (ribbon) ----------
-export async function hostRun(name, full) { await act(() => api("POST", `/api/hosts/${enc(name)}/run`, { full }), full ? "Active full backup queued" : "Incremental backup queued"); route(); }
+export async function hostRun(name, full) { await act(() => api("POST", `/api/hosts/${enc(name)}/run`, { full }), full ? "Full backup queued" : "Incremental backup queued"); route(); }
 // Bulk actions on several hosts: one request per host, one summary toast.
 export async function bulk(names, label, fn) {
   let ok = 0;
@@ -351,7 +351,7 @@ export function hostRibbon(h) {
   return [
     ["Job control", [
       { icon: "play", label: "Start", off: !a || !n || run, on: () => hostRun(n, false) },
-      { icon: "full", label: "Active Full", off: !a || !n || run, on: () => hostRun(n, true) },
+      { icon: "full", label: "Full backup", off: !a || !n || run, on: () => hostRun(n, true) },
       { icon: "stop", label: "Stop", off: !a || !run, on: () => stopJob(s.active.id) },
       { icon: "retry", label: "Retry", off: !a || !n || run || !failed, on: () => hostRun(n, false) },
     ]],

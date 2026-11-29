@@ -5,7 +5,7 @@ provides the server (scheduler, repository, web UI) and the agent that runs on e
 
 ## How it works
 
-- **Server**: a Docker container on backup-server that keeps its data in `/srv/rbackup`. The web UI and API listen on the private (VPN) address only, `http://192.0.2.10:8470`.
+- **Server**: a Docker container that keeps its data (repository and SQLite) and the repository key in two host directories. The web UI and API listen on a private (VPN) address only.
 - **Agent**: a static binary run by systemd or OpenRC on each host, for x86_64 and aarch64. It dials out to the server and long-polls for commands from a closed set: backup, restore, DB reload, detect, update, key rotation. Hosts need no open ports. It runs at the lowest CPU and idle I/O priority (set by the agent itself, so OpenRC hosts get it too).
 - **Data path**: the agent splits files into content-defined chunks (FastCDC, about 1 MiB), hashes them with BLAKE3 and uploads only chunks the server doesn't have yet, zstd-compressed. Existence checks, compression and uploads run in three worker threads; data that does not compress (media, archives) is stored with the fastest zstd level. The server re-checks each hash, encrypts the chunk with XChaCha20-Poly1305 and stores it under `repo/chunks/`; chunks smaller than 64 KiB (typically small files) are appended to pack files under `repo/packs/` to keep the file count down. Small chunk files of older repositories are moved into packs by the next maintenance run. **Repositories with packs cannot be read by versions before 0.5.0.** Snapshot manifests are stored encrypted under `repo/snapshots/<host>/`.
 - **Backup types**:
@@ -21,10 +21,10 @@ provides the server (scheduler, repository, web UI) and the agent that runs on e
   - stay on one filesystem (other filesystems mounted below an include are skipped);
   - read from filesystem snapshots: btrfs and ZFS snapshots, or LVM snapshots when the volume group has free space (10% of the volume, at least 1 GiB). Each filesystem is snapshotted just before the walk and the snapshot is removed afterwards; others are read live. Nested btrfs subvolumes are not part of a snapshot. Off by default.
 - **Docker**: each restore point records the running containers, their images and mounts (not their environment, which holds passwords). The restore point browser shows which container used a folder.
-- **Includes/excludes**: an explicit include wins over a default exclude that covers it (arm-01 includes `/mnt/usb1` although `/mnt` is excluded by default). Pseudo/network filesystems and swap files are always skipped; files deleted during the walk are not reported.
+- **Includes/excludes**: an explicit include wins over a default exclude that covers it (e.g. including `/mnt/usb1` although `/mnt` is excluded by default). Pseudo/network filesystems and swap files are always skipped; files deleted during the walk are not reported.
 - **Resilience**: the agent retries failed requests (server restart, network blip, 503 during maintenance) for up to 5 minutes.
 - **Retention**: the 14 newest restore points per host, configurable per host. Protected restore points are never pruned. Data no longer referenced is removed by the daily maintenance GC.
-- **Schedule**: daily at 05:00 Europe/Berlin, with a 0–15 minute random offset per host and at most 3 hosts at a time. If the agent is offline, the job is retried until 09:00 and then marked *missed*.
+- **Schedule**: daily at 05:00 in the configured time zone, with a 0–15 minute random offset per host and at most 3 hosts at a time. If the agent is offline, the job is retried until 09:00 and then marked *missed*.
 
 ## Database consistency
 
@@ -76,8 +76,8 @@ Failures show up on the dashboard and are mailed via SMTP (Settings → E-mail a
 
 The UI is laid out like a backup console. Views update live: the server pushes a change event (server-sent events, `/api/events`) whenever a session changes, so progress and results appear without waiting for a refresh. Across the top is a ribbon of actions that apply to the selected item. On the left is a navigation tree with four workspaces (Home, History, Health, Settings). Most views split into a grid on top and a details pane below for the selected session, with a status bar at the bottom.
 
-- **Home → Jobs · Backup:** one backup job per host, showing status, last result, next run, restore points and sizes. The ribbon has Start, Active Full, Stop, Retry, Edit, Disable/Enable, Delete, Update agent, Detect DBs, Enroll token and Add host. The details pane shows the selected host's last or current session: a progress bar, summary, data and status, and the action log.
-- **Home → Backups · Disk:** restore points per host. **Last 24 hours:** running, successful, warning and failed sessions.
+- **Home → Backup jobs:** one backup job per host, showing status, last result, next run, restore points and sizes. The ribbon has Start, Full backup, Stop, Retry, Edit, Disable/Enable, Delete, Update agent, Detect DBs, Enroll token and Add host. The details pane shows the selected host's last or current session: a progress bar, summary, data and status, and the action log.
+- **Home → Restore points:** restore points per host. **Last 24 hours:** running, successful, warning and failed sessions.
 - **History:** all sessions, filterable by type (backup, restore, maintenance, other) and by text. **Calendar:** each day's backups coloured by the worst result, planned runs for the days ahead; a day opens its sessions.
 - **Console:** breadcrumbs, back/forward buttons, a compact (icons-only) ribbon, light/dark/automatic theme, sortable grid columns and a resizable split between grid and details (all remembered in the browser). Tick several hosts on the job grid for bulk Start, Update agent, Disable or Enable. The navigation tree works with the arrow keys.
 - **Banners:** disk full within 30 days, repository key never exported, agents older than the server, a newer server version (reload), live updates disconnected.
@@ -85,7 +85,7 @@ The UI is laid out like a backup console. Views update live: the server pushes a
 - **Charts:** per host (restore point size and new data, duration, files) and for the repository (growth, free disk and the trend until the disk is full), plus deduplication and compression ratios on Health.
 - **Alerts:** acknowledge with a note, a detail page per alert with links to its session or host.
 - **Restore wizards:** file restore goes through restore point → target → options → summary. Database restore goes through dump → target → typed confirmation → summary.
-- **Enroll command:** uses `RBACKUP_AGENT_URL`, or `http://$RBACKUP_LISTEN` when that is not a wildcard address. Agents can then enroll even when the UI is opened through a reverse proxy with SSO in front (`https://rbackup.example.com`, behind sso on the proxy-host Nginx Proxy Manager).
+- **Enroll command:** uses `RBACKUP_AGENT_URL`, or `http://$RBACKUP_LISTEN` when that is not a wildcard address. Agents can then enroll even when the UI is opened through a reverse proxy with SSO in front.
 - **Host pages:**
   - restore points, with protect, compare (diff) and delete;
   - jobs;
@@ -106,22 +106,25 @@ The UI is laid out like a backup console. Views update live: the server pushes a
 Viewers can browse everything but cannot download, restore or change anything. Sessions are stored
 (hashed) in SQLite and survive server restarts.
 
-## Backed-up hosts
-
-web-01, web-02, web-03 (Alpine/OpenRC), web-04, web-05,
-web-06, web-07, web-08 and arm-01 (aarch64; `/mnt/usb1` included, downloads excluded).
+Agents run on systemd and OpenRC (e.g. Alpine) hosts, x86_64 and aarch64.
 
 ## Deployment
 
 ```sh
-# on backup-server
-mkdir -p /srv/rbackup/data /srv/rbackup/keys && chown 10001 /srv/rbackup/data /srv/rbackup/keys
-echo RBACKUP_IMAGE=rbackup:local > .env   # or use ghcr.io/arumes31/rbackup:latest (private, needs docker login)
+# on the server host
+D=/srv/rbackup; mkdir -p $D/data $D/keys && chown 10001 $D/data $D/keys
+cat > .env <<EOF
+RBACKUP_IMAGE=rbackup:local
+RBACKUP_LISTEN=<private address>:8470
+RBACKUP_DATA_DIR=$D/data
+RBACKUP_KEYS_DIR=$D/keys
+TZ=<your time zone>
+EOF
 docker compose build && docker compose up -d
-cat /srv/rbackup/data/initial-admin-password
+cat $D/data/initial-admin-password
 
 # from the operator machine (uses ~/.ssh/config), per host:
-scripts/deploy-agent.sh web-01
+SERVER_SSH=<server ssh alias> SERVER_URL=http://<private address>:8470 scripts/deploy-agent.sh <ssh-alias>
 ```
 
 Running `deploy-agent.sh` again on an enrolled host updates the agent binary. The UI also has
@@ -129,7 +132,7 @@ Running `deploy-agent.sh` again on an enrolled host updates the agent binary. Th
 
 ## Disaster recovery
 
-Export the repository key (Settings → Repository key) and keep it offline. **Without the key the backups cannot be read.** With a copy of `/srv/rbackup/data/repo` and the key, no server or database is needed:
+Export the repository key (Settings → Repository key) and keep it offline. **Without the key the backups cannot be read.** With a copy of the `repo` folder in the data directory and the key, no server or database is needed:
 
 ```sh
 rbackup dr-list    <repo> <keyfile> [host]

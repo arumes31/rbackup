@@ -494,7 +494,7 @@ mod tests {
 
     #[test]
     fn jitter_in_range() {
-        for h in ["a", "web-01", "web-08", "x".repeat(60).as_str()] {
+        for h in ["a", "web-01", "db-eu-2", "x".repeat(60).as_str()] {
             let j = jitter(h);
             assert!((0..900).contains(&j));
         }

@@ -58,7 +58,7 @@ export async function pageHome() {
   const lv = d.last_verify;
   if (!render(g, splitView(
     el("div", { class: "top" },
-      el("div", { class: "viewhead" }, el("h1", {}, "Jobs · Backup"),
+      el("div", { class: "viewhead" }, el("h1", {}, "Backup jobs"),
         el("span", { class: "muted" }, `${hosts.filter((h) => h.status.state === "green").length} of ${hosts.length} OK · last verify ${lv ? `${lv.bad} bad / ${lv.checked} (${ago(lv.ts)})` : "never"}`)),
       table),
     bottom))) return;
@@ -84,7 +84,7 @@ export async function pageBackups() {
   ]]]);
   rb();
   render(g, el("div", { class: "page", style: "padding:0" },
-    el("div", { class: "viewhead" }, el("h1", {}, "Backups · Disk"), el("span", { class: "muted" }, `Repository ${fmtBytes(d.disk.repo)} · ${fmtBytes(d.disk.free)} free`)),
+    el("div", { class: "viewhead" }, el("h1", {}, "Restore points"), el("span", { class: "muted" }, `Repository ${fmtBytes(d.disk.repo)} · ${fmtBytes(d.disk.free)} free`)),
     grid(d.hosts, [
       ["Job / host", (h) => el("span", { class: "nm" }, icon("host"), h.name), null, (h) => h.name],
       ["Restore points", (h) => h.snapshots, "num", (h) => h.snapshots],
@@ -123,7 +123,7 @@ export async function pageHistory(q) {
     { icon: "stop", label: "Stop", off: !isAdmin() || !j || !active(j), on: () => stopJob(j.id) },
     { icon: "host", label: "Show job", off: !j || j.host === "-", href: j && j.host !== "-" ? "#/host/" + enc(j.host) : null },
   ]]]);
-  const title = day ? `Sessions on ${day}` : f ? { "24h": "Last 24 hours", running: "Running", success: "Success", warning: "Warning", failed: "Failed" }[f] : k ? `Jobs · ${k[0].toUpperCase() + k.slice(1)}` : "All sessions";
+  const title = day ? `Sessions on ${day}` : f ? { "24h": "Last 24 hours", running: "Running", success: "Success", warning: "Warning", failed: "Failed" }[f] : k ? `${k[0].toUpperCase() + k.slice(1)} sessions` : "All sessions";
   const search = el("input", { type: "search", placeholder: "Filter sessions…", "aria-label": "Filter sessions", value: term,
     onchange: () => { q.set("q", search.value); location.hash = "#/history?" + q.toString(); } });
   rb(rows.find((j) => j.id === SEL.job));
@@ -288,7 +288,7 @@ export function hostConfig(name, h) {
   }), "Saved") }, "Save");
   return el("div", {},
     el("div", { class: "panel" }, el("h2", { style: "margin-top:0" }, "Schedule"),
-      el("div", { class: "form2" }, field("Run the job daily at (HH:MM)", sched), field("Time zone", tz), field("Active full backup day", fd), field("Restore points to keep", ret)),
+      el("div", { class: "form2" }, field("Run the job daily at (HH:MM)", sched), field("Time zone", tz), field("Full backup day", fd), field("Restore points to keep", ret)),
       el("label", { class: "row" }, paused, " Disabled (no scheduled runs)")),
     el("div", { class: "panel" }, el("h2", { style: "margin-top:0" }, "Objects"),
       el("div", { class: "form2" }, field("Include paths (one per line)", inc), field("Extra exclude paths (one per line, *suffix allowed)", exc)),

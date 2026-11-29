@@ -13,16 +13,16 @@ function routeCrumbs(seg, query) {
   const home = ["Home", "#/"];
   const host = (h) => [h, `#/host/${encodeURIComponent(h)}`];
   switch (seg[0]) {
-    case undefined: return [home, ["Jobs · Backup"]];
-    case "backups": return [home, ["Backups · Disk"]];
-    case "host": return [home, ["Backups", "#/backups"], host(seg[1]), [HOST_TABS[seg[2] || "snapshots"] || seg[2]]];
+    case undefined: return [home, ["Backup jobs"]];
+    case "backups": return [home, ["Restore points"]];
+    case "host": return [home, ["Restore points", "#/backups"], host(seg[1]), [HOST_TABS[seg[2] || "snapshots"] || seg[2]]];
     case "snap": {
       const parts = (query ? query.split("/").map(decodeURIComponent) : []).filter(Boolean);
       const base = `#/snap/${encodeURIComponent(seg[1])}/${encodeURIComponent(seg[2])}?`;
-      return [home, ["Backups", "#/backups"], host(seg[1]), [snapId(seg[2]), base + "/"],
+      return [home, ["Restore points", "#/backups"], host(seg[1]), [snapId(seg[2]), base + "/"],
         ...parts.map((p, i) => [p, base + parts.slice(0, i + 1).map(encodeURIComponent).join("/")])];
     }
-    case "diff": return [home, ["Backups", "#/backups"], host(seg[1]), ["Compare"]];
+    case "diff": return [home, ["Restore points", "#/backups"], host(seg[1]), ["Compare"]];
     case "history": case "jobs": return [["History", "#/history"], [new URLSearchParams(query || "").get("d") || "Sessions"]];
     case "job": return [["History", "#/history"], ["Session #" + seg[1]]];
     case "calendar": return [["History", "#/history"], ["Calendar"]];

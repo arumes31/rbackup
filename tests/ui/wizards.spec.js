@@ -104,7 +104,7 @@ test("add host wizard shows the enroll command, delete removes the job", async (
 test("history filters and a read-only viewer", async ({ page }) => {
   await login(page);
   await page.goto("/#/history?k=restore");
-  await expect(page.getByRole("heading", { name: "Jobs · Restore" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Restore sessions" })).toBeVisible();
   await expect(page.getByRole("row", { name: /File restore/ }).first()).toBeVisible();
 
   const viewer = "viewer" + Date.now(); // unique: the test may run again against the same server
