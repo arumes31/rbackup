@@ -90,7 +90,7 @@ pub fn open(path: &std::path::Path) -> Result<Connection> {
         add_column(&c, table, col, decl)?;
     }
     let defaults = [
-        ("tz", "Europe/Berlin"),
+        ("tz", "UTC"),
         ("max_parallel", "3"),
         ("default_excludes", DEFAULT_EXCLUDES),
         ("retry_until", "09:00"),

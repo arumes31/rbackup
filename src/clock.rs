@@ -20,12 +20,10 @@ pub fn valid_tz(name: &str) -> bool {
     TimeZone::get(name).is_ok()
 }
 
-/// Named zone, falling back to `default`, then Europe/Berlin, then UTC.
+/// Named zone, falling back to `default`, then UTC.
 pub fn tz(name: &str, default: &str) -> TimeZone {
     let n = if name.is_empty() { default } else { name };
-    TimeZone::get(n)
-        .or_else(|_| TimeZone::get("Europe/Berlin"))
-        .unwrap_or(TimeZone::UTC)
+    TimeZone::get(n).unwrap_or(TimeZone::UTC)
 }
 
 pub fn now_in(tz: &TimeZone) -> Zoned {

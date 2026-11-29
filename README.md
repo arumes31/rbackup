@@ -24,7 +24,7 @@ provides the server (scheduler, repository, web UI) and the agent that runs on e
 - **Includes/excludes**: an explicit include wins over a default exclude that covers it (e.g. including `/mnt/usb1` although `/mnt` is excluded by default). Pseudo/network filesystems and swap files are always skipped; files deleted during the walk are not reported.
 - **Resilience**: the agent retries failed requests (server restart, network blip, 503 during maintenance) for up to 5 minutes.
 - **Retention**: the 14 newest restore points per host, configurable per host. Protected restore points are never pruned. Data no longer referenced is removed by the daily maintenance GC.
-- **Schedule**: daily at 05:00 in the configured time zone, with a 0–15 minute random offset per host and at most 3 hosts at a time. If the agent is offline, the job is retried until 09:00 and then marked *missed*.
+- **Schedule**: daily at 05:00 in the configured time zone (UTC by default), with a 0–15 minute random offset per host and at most 3 hosts at a time. If the agent is offline, the job is retried until 09:00 and then marked *missed*.
 
 ## Database consistency
 
