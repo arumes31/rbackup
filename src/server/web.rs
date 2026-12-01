@@ -8,7 +8,7 @@ use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Salt
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, header, request::Parts};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -34,6 +34,7 @@ const JS: &[(&str, &str)] = &[
 ];
 const APP_CSS: &str = include_str!("../../web/app.css");
 const SESSION_TTL: i64 = 12 * 3600;
+static DUMMY_HASH: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| hash_password("rbackup-no-such-user").unwrap_or_default());
 
 pub struct User {
     pub name: String,
@@ -104,6 +105,11 @@ fn verify_password(p: &str, h: &str) -> bool {
 
 /// First start: create `admin` with a random password, written to <data>/initial-admin-password.
 pub fn ensure_admin(c: &Connection, data: &std::path::Path) -> Result<()> {
+    let f = data.join("initial-admin-password");
+    // files written by older versions were readable by other host users
+    if f.exists() {
+        std::fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    }
     let n: i64 = c.query_row("SELECT count(*) FROM users", [], |r| r.get(0))?;
     if n > 0 {
         return Ok(());
@@ -113,8 +119,18 @@ pub fn ensure_admin(c: &Connection, data: &std::path::Path) -> Result<()> {
         "INSERT INTO users(name, hash, role) VALUES ('admin', ?1, 'admin')",
         [hash_password(&pw)?],
     )?;
-    let f = data.join("initial-admin-password");
-    std::fs::write(&f, format!("{pw}\n"))?;
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        // owner-only from the start: the data directory may be readable by other host users
+        let mut w = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&f)?;
+        w.write_all(format!("{pw}\n").as_bytes())?;
+    }
     eprintln!("created user 'admin'; password written to {}", f.display());
     Ok(())
 }
@@ -147,7 +163,7 @@ pub fn routes() -> Router<Arc<App>> {
             }),
         )
         .route("/healthz", get(|| async { "ok" }))
-        .route("/api/login", post(login))
+        .route("/api/login", post(login).layer(DefaultBodyLimit::max(super::PREAUTH_BODY_LIMIT)))
         .route("/api/logout", post(logout))
         .route("/api/me", get(me))
         .route("/api/events", get(events))
@@ -243,10 +259,18 @@ async fn login(State(app): St, Json(l): Json<Login>) -> R<Response> {
             Ok((r.get(0)?, r.get(1)?))
         })
         .optional()?;
-    let ok = row.as_ref().is_some_and(|(h, _)| verify_password(&l.pass, h));
+    // Unknown users cost a hash check too, so response times do not reveal which names exist.
+    let ok = match &row {
+        Some((h, _)) => verify_password(&l.pass, h),
+        None => {
+            verify_password(&l.pass, &DUMMY_HASH);
+            false
+        }
+    };
     if !ok {
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-        db::audit(&app.db(), &l.user, "login-failed", "");
+        let user: String = l.user.chars().take(64).collect();
+        db::audit(&app.db(), &user, "login-failed", "");
         return Err(err(StatusCode::UNAUTHORIZED, "wrong user or password"));
     }
     drop(_gate);

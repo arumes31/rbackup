@@ -1619,6 +1619,17 @@ pub fn target_path(target: &str, p: &str) -> Result<PathBuf> {
     })
 }
 
+/// A symlink between the restore target and `dst` (inclusive) would redirect the write outside
+/// the target, e.g. a link restored earlier from the same snapshot, or one already on disk.
+pub fn through_symlink(target: &str, dst: &Path) -> bool {
+    let t = Path::new(target);
+    !target.is_empty()
+        && dst
+            .ancestors()
+            .take_while(|a| *a != t && a.starts_with(t))
+            .any(|a| a.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()))
+}
+
 /// Owner, mode, extended attributes and mtime (in that order: chown clears capabilities).
 /// Returns the number of extended attributes that could not be set.
 fn set_meta(path: &Path, e: &Entry, symlink: bool, keep_owner: bool, strip_acls: bool) -> usize {
@@ -1699,6 +1710,10 @@ fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter) -> Result<
         let mut dst = target_path(o.target, &e.path)?;
         let before = done;
         let res: Result<bool> = (|| match e.kind {
+            // a file or link at dst itself is replaced by the rename below, never followed
+            _ if through_symlink(o.target, if e.kind == 'd' { &dst } else { dst.parent().unwrap_or(&dst) }) => {
+                bail!("refusing to restore through a symlink below the target: {}", dst.display())
+            }
             'd' => {
                 fs::create_dir_all(&dst)?;
                 dirs.push((dst.clone(), e));
@@ -1768,6 +1783,14 @@ fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter) -> Result<
     }
     // Directory metadata last, deepest first, so file writes do not bump mtimes again.
     for (d, e) in dirs.iter().rev() {
+        // checked again: a directory may have been swapped for a symlink while files were written
+        if through_symlink(o.target, d) {
+            rep.log(format!(
+                "ERROR {}: became a symlink during the restore, metadata not set",
+                d.display()
+            ));
+            continue;
+        }
         xattr_failed += set_meta(d, e, false, !o.no_meta, o.strip_acls);
     }
     if xattr_failed > 0 {
@@ -1791,7 +1814,10 @@ fn restore_plan(entries: &[Entry], o: &RestoreOpts, rep: &mut Reporter) -> Resul
     let mut shown = 0;
     for e in entries.iter().filter(|e| e.kind != 'd') {
         let dst = target_path(o.target, &e.path)?;
-        let action = if dst.symlink_metadata().is_err() {
+        let action = if through_symlink(o.target, dst.parent().unwrap_or(&dst)) {
+            skip += 1;
+            "refuse (passes through a symlink below the target)"
+        } else if dst.symlink_metadata().is_err() {
             new += 1;
             "new"
         } else {
@@ -1810,7 +1836,7 @@ fn restore_plan(entries: &[Entry], o: &RestoreOpts, rep: &mut Reporter) -> Resul
                 }
             }
         };
-        if action != "skip (exists)" {
+        if !action.starts_with("skip") && !action.starts_with("refuse") {
             bytes += e.size;
         }
         if shown < 200 {
@@ -1954,6 +1980,20 @@ mod tests {
         assert!(fresh.as_ref().unwrap().1);
         assert!(sqlite_signature(fresh.clone(), fresh).is_none());
         assert!(sqlite_signature(Some(("a".into(), false)), Some(("b".into(), false))).is_none());
+    }
+
+    #[test]
+    fn symlinks_below_the_target_are_not_followed() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().join("restore");
+        fs::create_dir_all(t.join("etc")).unwrap();
+        std::os::unix::fs::symlink("/etc", t.join("link")).unwrap();
+        let ts = t.to_str().unwrap();
+        assert!(!through_symlink(ts, &t.join("etc")));
+        assert!(through_symlink(ts, &t.join("link")));
+        assert!(through_symlink(ts, &t.join("link/cron.d")));
+        // original-location restores (no target) are not checked
+        assert!(!through_symlink("", &t.join("link/cron.d")));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use crate::proto::{Command, Enroll, EnrollReply, Finish, Progress, ProgressReply
 use crate::repo::{Repo, Snapshot, load_or_create_key, valid_hash, valid_name};
 use anyhow::{Context, Result};
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -38,6 +38,11 @@ pub struct App {
 }
 
 pub type St = State<Arc<App>>;
+
+/// Body limit for agent data uploads (chunk batches, manifests).
+const AGENT_BODY_LIMIT: usize = 512 << 20;
+/// Body limit for routes reachable without credentials (login, enrollment).
+pub const PREAUTH_BODY_LIMIT: usize = 64 << 10;
 
 pub struct ApiError(pub StatusCode, pub String);
 
@@ -158,7 +163,11 @@ pub async fn run_server() -> Result<()> {
     });
     tokio::spawn(sched::run(app.clone()));
     let router = Router::new()
-        .route("/api/agent/enroll", post(agent_enroll))
+        // Unauthenticated: a small body limit, not the 512 MiB chunk-upload one.
+        .route(
+            "/api/agent/enroll",
+            post(agent_enroll).layer(DefaultBodyLimit::max(PREAUTH_BODY_LIMIT)),
+        )
         .route("/api/agent/poll", get(agent_poll))
         .route("/api/agent/parent", get(agent_parent))
         .route("/api/agent/missing", post(agent_missing))
@@ -172,7 +181,7 @@ pub async fn run_server() -> Result<()> {
         .route("/agent/binary", get(agent_binary))
         .route("/agent/binary.sig", get(agent_binary_sig))
         .merge(web::routes())
-        .layer(DefaultBodyLimit::max(512 << 20))
+        .layer(DefaultBodyLimit::max(AGENT_BODY_LIMIT))
         .with_state(app.clone());
     let l = tokio::net::TcpListener::bind(&listen)
         .await
@@ -455,6 +464,11 @@ fn dispatch(app: &App, host: &str, poll_began: i64) -> R<Option<Command>> {
             let mut ex = json_list(&db::setting(&c, "default_excludes"));
             ex.extend(json_list(&excludes));
             let snapshot_id = crate::clock::utc("%Y%m%dT%H%M%SZ");
+            // The agent may commit only this id: it must not overwrite or plant other restore points.
+            c.execute(
+                "UPDATE jobs SET params=json_set(params, '$.snapshot_id', ?1) WHERE id=?2",
+                params![snapshot_id, id],
+            )?;
             let agent: String = c.query_row("SELECT coalesce(agent_version,'') FROM hosts WHERE name=?1", [host], |r| r.get(0))?;
             if crate::proto::version(&agent) < (0, 5, 0) && (bwlimit > 0 || one_fs || fs_snapshot || per_db) {
                 db::append_log(
@@ -602,8 +616,17 @@ pub fn parse_batch(body: &[u8]) -> Result<Vec<(String, &[u8])>> {
     Ok(out)
 }
 
-async fn agent_put_chunks(State(app): St, headers: HeaderMap, body: Bytes) -> R<StatusCode> {
+/// Read a request body only after the agent authenticated (a stranger must not make the server
+/// buffer hundreds of MiB).
+async fn agent_body(body: Body) -> R<Bytes> {
+    axum::body::to_bytes(body, AGENT_BODY_LIMIT)
+        .await
+        .map_err(|e| err(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()))
+}
+
+async fn agent_put_chunks(State(app): St, headers: HeaderMap, body: Body) -> R<StatusCode> {
     let host = agent_host(&app, &headers)?;
+    let body = agent_body(body).await?;
     // Uploads are a sign of life: one huge file can take longer than the stale-job limit.
     app.db().execute(
         "UPDATE jobs SET last_update=?1 WHERE host=?2 AND status='running'",
@@ -670,19 +693,22 @@ async fn agent_progress(
     Ok(axum::Json(ProgressReply { cancel: cancel != 0 }))
 }
 
-async fn agent_snapshot(State(app): St, headers: HeaderMap, Path(id): Path<i64>, body: Bytes) -> R<StatusCode> {
+async fn agent_snapshot(State(app): St, headers: HeaderMap, Path(id): Path<i64>, body: Body) -> R<StatusCode> {
     let host = agent_host(&app, &headers)?;
-    let (kind, _) = running_job(&app, &host, id)?;
+    let (kind, p) = running_job(&app, &host, id)?;
     if kind != "backup" {
         return Err(err(StatusCode::BAD_REQUEST, "not a backup job"));
     }
+    let body = agent_body(body).await?;
+    // the job may have ended while the body was arriving
+    running_job(&app, &host, id)?;
     let host2 = host.clone();
     let app2 = app.clone();
     tokio::task::spawn_blocking(move || -> R<()> {
         let mut s: Snapshot = serde_json::from_slice(&zstd::decode_all(&body[..]).map_err(anyhow::Error::from)?)
             .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
         s.host = host.clone();
-        if !valid_name(&s.id) {
+        if !snapshot_id_allowed(&p, &s.id) {
             return Err(err(StatusCode::BAD_REQUEST, "bad snapshot id"));
         }
         // Per-run health check: every referenced chunk must be present before we commit.
@@ -742,6 +768,12 @@ async fn agent_snapshot(State(app): St, headers: HeaderMap, Path(id): Path<i64>,
         }
     });
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// A backup job may commit only the snapshot id it was dispatched with. Jobs dispatched before
+/// ids were recorded (in flight across a server update) still need a valid id.
+fn snapshot_id_allowed(job_params: &serde_json::Value, id: &str) -> bool {
+    valid_name(id) && job_params["snapshot_id"].as_str().is_none_or(|want| want == id)
 }
 
 /// Entries a restore job needs: everything at or below the selected paths.
@@ -895,6 +927,17 @@ fn agent_binary_path(arch: &str) -> R<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_ids() {
+        let p = serde_json::json!({"full": false, "snapshot_id": "20261201T020000Z"});
+        assert!(snapshot_id_allowed(&p, "20261201T020000Z"));
+        assert!(!snapshot_id_allowed(&p, "20251201T020000Z"));
+        assert!(!snapshot_id_allowed(&p, "99999999T999999Z"));
+        // job dispatched by an older server: any valid id
+        assert!(snapshot_id_allowed(&serde_json::json!({}), "20261201T020000Z"));
+        assert!(!snapshot_id_allowed(&serde_json::json!({}), "../x"));
+    }
 
     #[test]
     fn batch_parse() {
