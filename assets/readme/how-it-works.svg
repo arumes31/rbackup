@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" width="1200" height="400" role="img" aria-labelledby="t d">
+  <title id="t">How rbackup works</title>
+  <desc id="d">Agents on each host dial out to the server and long-poll for commands. They chunk and hash files, ask which chunks the server lacks and upload only those. The server encrypts chunks into the repository and records restore points in SQLite.</desc>
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="#3ec7b4"/>
+    </marker>
+  </defs>
+  <rect width="1200" height="400" rx="24" fill="#0f1b24"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <!-- hosts -->
+    <g>
+      <rect x="40" y="56" width="284" height="288" rx="16" fill="#14262f" stroke="#2a4651" stroke-width="2"/>
+      <text x="64" y="94" font-size="22" font-weight="700" fill="#eef4f6">Hosts</text>
+      <text x="64" y="122" font-size="18" fill="#7f99a2">x86_64 · aarch64</text>
+      <g font-size="19" fill="#b8c9cf">
+        <rect x="64" y="144" width="236" height="52" rx="10" fill="#1d3640"/>
+        <text x="84" y="177">agent · files</text>
+        <rect x="64" y="208" width="236" height="52" rx="10" fill="#1d3640"/>
+        <text x="84" y="241">agent · databases</text>
+        <rect x="64" y="272" width="236" height="52" rx="10" fill="#1d3640"/>
+        <text x="84" y="305">agent · containers</text>
+      </g>
+    </g>
+
+    <!-- arrows -->
+    <g font-size="18" fill="#b8c9cf">
+      <line x1="336" y1="150" x2="560" y2="150" stroke="#3ec7b4" stroke-width="3" marker-end="url(#ar)"/>
+      <text x="448" y="136" text-anchor="middle">1 poll (dials out)</text>
+      <line x1="336" y1="216" x2="560" y2="216" stroke="#3ec7b4" stroke-width="3" marker-end="url(#ar)"/>
+      <text x="448" y="202" text-anchor="middle">2 which are new?</text>
+      <line x1="336" y1="282" x2="560" y2="282" stroke="#3ec7b4" stroke-width="3" marker-end="url(#ar)"/>
+      <text x="448" y="268" text-anchor="middle">3 send new chunks</text>
+      <text x="448" y="326" text-anchor="middle" fill="#7f99a2">private network only</text>
+    </g>
+
+    <!-- server -->
+    <rect x="572" y="56" width="280" height="288" rx="16" fill="#14262f" stroke="#3ec7b4" stroke-width="2"/>
+    <text x="596" y="94" font-size="22" font-weight="700" fill="#eef4f6">Server</text>
+    <text x="596" y="122" font-size="18" fill="#7f99a2">one Docker container</text>
+    <g font-size="19" fill="#b8c9cf">
+      <text x="596" y="172">scheduler · 05:00 daily</text>
+      <text x="596" y="208">web console + live events</text>
+      <text x="596" y="244">SQLite: sessions, alerts</text>
+      <text x="596" y="280">verify, GC, test restores</text>
+    </g>
+
+    <line x1="864" y1="200" x2="924" y2="200" stroke="#3ec7b4" stroke-width="3" marker-end="url(#ar)"/>
+    <text x="894" y="186" font-size="18" text-anchor="middle" fill="#b8c9cf">4</text>
+
+    <!-- repo -->
+    <rect x="936" y="56" width="224" height="288" rx="16" fill="#0b151c" stroke="#f2b34b" stroke-width="2"/>
+    <text x="960" y="94" font-size="22" font-weight="700" fill="#eef4f6">Repository</text>
+    <text x="960" y="122" font-size="18" fill="#7f99a2">encrypted at rest</text>
+    <g font-size="19" fill="#f2b34b" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+      <text x="960" y="172">chunks/</text>
+      <text x="960" y="208">packs/</text>
+      <text x="960" y="244">snapshots/</text>
+    </g>
+    <text x="960" y="300" font-size="18" fill="#7f99a2">readable with just</text>
+    <text x="960" y="324" font-size="18" fill="#7f99a2">the key (DR)</text>
+  </g>
+</svg>

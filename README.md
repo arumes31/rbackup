@@ -1,7 +1,43 @@
+<p align="center">
+  <img src="assets/readme/hero.svg" width="100%" alt="rbackup: deduplicating, encrypted backups for a fleet of Linux servers. Files are cut into content-defined chunks and only new chunks are uploaded, compressed and encrypted into the repository.">
+</p>
+
 # rbackup
 
 Deduplicating, encrypted backup system for a fleet of Linux servers. One Rust binary
 provides the server (scheduler, repository, web UI) and the agent that runs on each host.
+
+- **Small transfers:** only chunks the server has never seen are uploaded, so daily backups move little data.
+- **Consistent databases:** PostgreSQL, MySQL/MariaDB, MongoDB, Redis and SQLite are dumped online, natively or in Docker.
+- **Checked, not hoped for:** every chunk is verified on a schedule and test restores run weekly; damaged chunks heal on the next backup.
+- **Recoverable without the server:** a copy of the repository and its key is enough to list and restore files.
+
+<p align="center">
+  <img src="assets/readme/how-it-works.svg" width="100%" alt="Agents on each host dial out to the server and long-poll for commands, ask which chunks are new and upload only those. The server encrypts them into the repository and keeps sessions and alerts in SQLite.">
+</p>
+
+## Quick start
+
+```sh
+# on the server host
+D=/srv/rbackup; mkdir -p $D/data $D/keys && chown 10001 $D/data $D/keys
+cat > .env <<EOF
+RBACKUP_IMAGE=rbackup:local
+RBACKUP_LISTEN=<private address>:8470
+RBACKUP_DATA_DIR=$D/data
+RBACKUP_KEYS_DIR=$D/keys
+TZ=<your time zone>
+EOF
+docker compose build && docker compose up -d
+cat $D/data/initial-admin-password
+
+# from the operator machine (uses ~/.ssh/config), per host:
+SERVER_SSH=<server ssh alias> SERVER_URL=http://<private address>:8470 scripts/deploy-agent.sh <ssh-alias>
+```
+
+Running `deploy-agent.sh` again on an enrolled host updates the agent binary. The UI also has
+**Update agent**, which makes the agent fetch the server's build for its own architecture and restart.
+Before running it yourself, see [Adapting to your environment](#adapting-to-your-environment).
 
 ## How it works
 
@@ -109,28 +145,6 @@ each failure (about one guess per second), and a password change ends the user's
 
 Agents run on systemd and OpenRC (e.g. Alpine) hosts, x86_64 and aarch64.
 
-## Deployment
-
-```sh
-# on the server host
-D=/srv/rbackup; mkdir -p $D/data $D/keys && chown 10001 $D/data $D/keys
-cat > .env <<EOF
-RBACKUP_IMAGE=rbackup:local
-RBACKUP_LISTEN=<private address>:8470
-RBACKUP_DATA_DIR=$D/data
-RBACKUP_KEYS_DIR=$D/keys
-TZ=<your time zone>
-EOF
-docker compose build && docker compose up -d
-cat $D/data/initial-admin-password
-
-# from the operator machine (uses ~/.ssh/config), per host:
-SERVER_SSH=<server ssh alias> SERVER_URL=http://<private address>:8470 scripts/deploy-agent.sh <ssh-alias>
-```
-
-Running `deploy-agent.sh` again on an enrolled host updates the agent binary. The UI also has
-**Update agent**, which makes the agent fetch the server's build for its own architecture and restart.
-
 ## Disaster recovery
 
 Export the repository key (Settings → Repository key) and keep it offline. **Without the key the backups cannot be read.** With a copy of the `repo` folder in the data directory and the key, no server or database is needed:
@@ -141,6 +155,20 @@ rbackup dr-restore <repo> <keyfile> <host> <snapshot> <path> <target-dir>
 ```
 
 If only the SQLite database is lost, the server rebuilds the restore-point list from the repository at startup.
+
+## Adapting to your environment
+
+These values are tied to the original setup; change them when you run your own copy:
+
+| Where | What | Change to |
+|---|---|---|
+| `compose.yaml`, `.github/workflows/ci.yml` | image `ghcr.io/arumes31/rbackup` (private registry) | your registry, or build locally with `RBACKUP_IMAGE=rbackup:local` |
+| `Dockerfile` | `org.opencontainers.image.source` label | your repository URL |
+| `.github/workflows/ci.yml` | self-hosted runner label `docker-x64` | your runner label, or `ubuntu-latest` |
+| `deploy/rbackup-agent.service`, `deploy/rbackup-agent.openrc` | start after `tailscaled` / `tailscale` | the service of your VPN (WireGuard, …), or remove it |
+| `.env` (server) | `RBACKUP_LISTEN`, `RBACKUP_DATA_DIR`, `RBACKUP_KEYS_DIR`, `TZ` | your private address, directories and time zone |
+| `deploy-agent.sh` environment | `SERVER_SSH`, `SERVER_URL` | your server's ssh alias and URL |
+| Settings → E-mail alerts | SMTP host, sender, recipients | your mail server |
 
 ## Development
 
