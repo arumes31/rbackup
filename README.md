@@ -221,5 +221,5 @@ CI runs on GitHub-hosted runners: fmt, clippy, tests, cargo-deny, image build, e
 ## License
 
 [MIT](LICENSE) © arumes31. The binary and image include third-party crates under their own licenses
-(MIT, Apache-2.0, BSD, ISC, Zlib, MPL-2.0, Unicode-3.0, CDLA-Permissive-2.0); their notices are in
+(MIT, Apache-2.0, ISC, BSD, 0BSD, Zlib, Unicode-3.0, CDLA-Permissive-2.0); their notices are in
 [THIRD_PARTY_LICENSES.html](THIRD_PARTY_LICENSES.html) (regenerate with `scripts/third-party-licenses.sh`).

@@ -5,5 +5,5 @@ set -eu
 cd "$(dirname "$0")/.."
 docker run --rm -v "$PWD:/src" rust:1.99.1-alpine sh -ec '
   apk add -q musl-dev
-  cd / && cargo install --locked --root /opt/about cargo-about@0.9.3
+  cd / && cargo install --locked --features cli --root /opt/about cargo-about@0.9.3
   cd /src && /opt/about/bin/cargo-about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html'
