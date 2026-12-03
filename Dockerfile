@@ -11,7 +11,9 @@ RUN cargo zigbuild --locked --release --target x86_64-unknown-linux-musl --targe
 FROM alpine:3.22
 LABEL org.opencontainers.image.title="rbackup" \
       org.opencontainers.image.source="https://github.com/arumes31/rbackup" \
-      org.opencontainers.image.description="Deduplicating backup server with web UI and host agents"
+      org.opencontainers.image.description="Deduplicating backup server with web UI and host agents" \
+      org.opencontainers.image.licenses="MIT"
+COPY LICENSE THIRD_PARTY_LICENSES.html /usr/share/licenses/rbackup/
 RUN apk upgrade --no-cache && adduser -D -H -u 10001 rbackup && mkdir -p /data /usr/local/share/rbackup && chown rbackup /data
 COPY --from=build /src/target/x86_64-unknown-linux-musl/release/rbackup /usr/local/bin/rbackup
 COPY --from=build /src/target/x86_64-unknown-linux-musl/release/rbackup /usr/local/share/rbackup/rbackup-x86_64

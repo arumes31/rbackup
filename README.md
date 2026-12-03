@@ -16,6 +16,32 @@ provides the server (scheduler, repository, web UI) and the agent that runs on e
   <img src="assets/readme/how-it-works.svg" width="100%" alt="Agents on each host dial out to the server and long-poll for commands, ask which chunks are new and upload only those. The server encrypts them into the repository and keeps sessions and alerts in SQLite.">
 </p>
 
+## Screenshots
+
+All taken from the demo environment of `scripts/screenshots.sh` (made-up hosts and data).
+
+![Backup jobs: one job per host with status, last result, next run and the selected host's session](assets/screenshots/home-backup-jobs.png)
+
+<details>
+<summary><b>Every view</b> (click to expand)</summary>
+
+| | |
+|---|---|
+| ![Login](assets/screenshots/login.png) Login | ![Dark theme](assets/screenshots/home-dark.png) Dark theme |
+| ![Last 24 hours](assets/screenshots/home-last-24-hours.png) Last 24 hours | ![Restore points per host](assets/screenshots/restore-points.png) Restore points |
+| ![Host restore points](assets/screenshots/host-snapshots.png) Host: restore points | ![Host charts](assets/screenshots/host-charts.png) Host: charts |
+| ![Host sessions](assets/screenshots/host-jobs.png) Host: sessions | ![Host restores](assets/screenshots/host-restores.png) Host: restores |
+| ![Host job settings](assets/screenshots/host-config.png) Host: job settings | ![Detected databases](assets/screenshots/host-databases.png) Host: databases & services |
+| ![Restore point browser](assets/screenshots/browser-folder.png) Restore point browser | ![Database dumps in a restore point](assets/screenshots/browser-database-dumps.png) Database dumps |
+| ![File restore wizard](assets/screenshots/restore-wizard.png) Restore wizard | ![Compare two restore points](assets/screenshots/compare.png) Compare restore points |
+| ![History](assets/screenshots/history.png) History | ![Session details](assets/screenshots/session-details.png) Session details |
+| ![Calendar](assets/screenshots/calendar.png) Calendar | ![Health](assets/screenshots/health.png) Health |
+| ![Alerts](assets/screenshots/alerts.png) Alerts | ![General settings](assets/screenshots/settings-general.png) Settings: general |
+| ![E-mail alerts](assets/screenshots/settings-mail.png) Settings: e-mail alerts | ![Users](assets/screenshots/settings-users.png) Settings: users |
+| ![Repository key](assets/screenshots/settings-key.png) Settings: repository key | ![Audit log](assets/screenshots/settings-audit.png) Settings: audit log |
+
+</details>
+
 ## Quick start
 
 ```sh
@@ -164,7 +190,6 @@ These values are tied to the original setup; change them when you run your own c
 |---|---|---|
 | `compose.yaml`, `.github/workflows/ci.yml` | image `ghcr.io/arumes31/rbackup` (private registry) | your registry, or build locally with `RBACKUP_IMAGE=rbackup:local` |
 | `Dockerfile` | `org.opencontainers.image.source` label | your repository URL |
-| `.github/workflows/ci.yml` | self-hosted runner label `docker-x64` | your runner label, or `ubuntu-latest` |
 | `deploy/rbackup-agent.service`, `deploy/rbackup-agent.openrc` | start after `tailscaled` / `tailscale` | the service of your VPN (WireGuard, …), or remove it |
 | `.env` (server) | `RBACKUP_LISTEN`, `RBACKUP_DATA_DIR`, `RBACKUP_KEYS_DIR`, `TZ` | your private address, directories and time zone |
 | `deploy-agent.sh` environment | `SERVER_SSH`, `SERVER_URL` | your server's ssh alias and URL |
@@ -185,10 +210,16 @@ The web UI is plain ES modules in `web/js/` (no build step), embedded into the b
 `tests/ui/` holds Playwright tests (grid, wizards, roles, console features); the integration script runs them in the
 Playwright Docker image against its test environment.
 
-CI runs on the self-hosted `docker-x64` runners: fmt, clippy, tests, cargo-deny, image build, end-to-end test and Trivy. On `main` it also publishes `ghcr.io/arumes31/rbackup`.
+CI runs on GitHub-hosted runners: fmt, clippy, tests, cargo-deny, image build, end-to-end test and Trivy. On `main` it also publishes `ghcr.io/arumes31/rbackup`.
 
 ## Not covered (by design, for now)
 
 - Device nodes, sockets and FIFOs are not backed up. Extended attributes are not written by `dr-restore` and are not part of downloaded archives.
 - Hard links are stored as separate files; content is deduplicated anyway.
 - Transport is plain HTTP inside a private VPN (e.g. WireGuard), which is already encrypted and authenticated. Agents authenticate with per-host keys.
+
+## License
+
+[MIT](LICENSE) © arumes31. The binary and image include third-party crates under their own licenses
+(MIT, Apache-2.0, BSD, ISC, Zlib, MPL-2.0, Unicode-3.0, CDLA-Permissive-2.0); their notices are in
+[THIRD_PARTY_LICENSES.html](THIRD_PARTY_LICENSES.html) (regenerate with `scripts/third-party-licenses.sh`).
