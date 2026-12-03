@@ -67,6 +67,11 @@ jobs:
       IMAGE: rbackup:ci-${{ github.run_id }}
     steps:
       - uses: actions/checkout@v4
+      # The server refuses uploads below min_free_gb (5 GB); hosted runners start with little more.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
       - name: Build image (x86_64 + aarch64 binaries)
         run: docker build -t "$IMAGE" .
       - name: End-to-end backup / restore test
