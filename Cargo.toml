@@ -29,6 +29,7 @@ tokio-util = { version = "0.7", features = ["io", "io-util"] }
 libc = "0.2"
 ureq = { version = "3", default-features = false }
 walkdir = "2"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 zip = { version = "9.8", default-features = false, features = ["deflate"] }
 zstd = "0.13"
 ed25519-dalek = "3"

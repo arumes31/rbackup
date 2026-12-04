@@ -137,30 +137,11 @@ pub fn ensure_admin(c: &Connection, data: &std::path::Path) -> Result<()> {
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
-        .route(
-            "/",
-            get(|| async {
-                (
-                    [
-                        (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                        (header::CACHE_CONTROL, "no-cache"),
-                    ],
-                    INDEX,
-                )
-            }),
-        )
+        .route("/", get(|h: HeaderMap| async move { asset(&h, "text/html; charset=utf-8", INDEX) }))
         .route("/js/{name}", get(js_module))
         .route(
             "/app.css",
-            get(|| async {
-                (
-                    [
-                        (header::CONTENT_TYPE, "text/css; charset=utf-8"),
-                        (header::CACHE_CONTROL, "no-cache"),
-                    ],
-                    APP_CSS,
-                )
-            }),
+            get(|h: HeaderMap| async move { asset(&h, "text/css; charset=utf-8", APP_CSS) }),
         )
         .route("/healthz", get(|| async { "ok" }))
         .route("/api/login", post(login).layer(DefaultBodyLimit::max(super::PREAUTH_BODY_LIMIT)))
@@ -203,19 +184,53 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/snapshots/{host}/{id}/preview", get(snap_preview))
 }
 
-async fn js_module(Path(name): Path<String>) -> R<Response> {
+async fn js_module(headers: HeaderMap, Path(name): Path<String>) -> R<Response> {
     let (_, body) = JS
         .iter()
         .find(|(n, _)| *n == name)
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "no such module"))?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        *body,
-    )
-        .into_response())
+    Ok(asset(&headers, "text/javascript; charset=utf-8", body))
+}
+
+/// True when the client lists gzip in Accept-Encoding (and not with q=0).
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|t| {
+            let mut p = t.split(';').map(str::trim);
+            p.next().is_some_and(|n| n.eq_ignore_ascii_case("gzip") || n == "*") && p.all(|q| q.replace(' ', "") != "q=0")
+        })
+}
+
+/// An embedded asset; gzipped once on first use and sent compressed when the client accepts it.
+fn asset(headers: &HeaderMap, ctype: &'static str, body: &'static str) -> Response {
+    static GZ: std::sync::LazyLock<std::sync::Mutex<HashMap<usize, Vec<u8>>>> = std::sync::LazyLock::new(Default::default);
+    let base = [
+        (header::CONTENT_TYPE, ctype),
+        (header::CACHE_CONTROL, "no-cache"),
+        (header::VARY, "accept-encoding"),
+    ];
+    if !accepts_gzip(headers) {
+        return (base, body).into_response();
+    }
+    let gz = GZ
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(body.as_ptr() as usize)
+        .or_insert_with(|| gzip(body.as_bytes()))
+        .clone();
+    (base, [(header::CONTENT_ENCODING, "gzip")], gz).into_response()
+}
+
+fn gzip(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    // writing into a Vec cannot fail
+    let _ = e.write_all(data);
+    e.finish().unwrap_or_default()
 }
 
 fn rows(c: &Connection, sql: &str, p: impl rusqlite::Params) -> R<Vec<Value>> {
@@ -1599,6 +1614,26 @@ async fn snap_preview(State(app): St, u: User, Path((host, id)): Path<(String, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_assets_are_gzipped_when_accepted() {
+        let h = |v: &str| {
+            let mut m = HeaderMap::new();
+            m.insert(header::ACCEPT_ENCODING, v.parse().unwrap());
+            m
+        };
+        assert!(accepts_gzip(&h("gzip, deflate, br")));
+        assert!(accepts_gzip(&h("br;q=1.0, gzip;q=0.5")));
+        assert!(!accepts_gzip(&h("gzip;q=0, br")));
+        assert!(!accepts_gzip(&HeaderMap::new()));
+        let r = asset(&h("gzip"), "text/css", APP_CSS);
+        assert_eq!(r.headers()[header::CONTENT_ENCODING], "gzip");
+        let r = asset(&HeaderMap::new(), "text/css", APP_CSS);
+        assert!(r.headers().get(header::CONTENT_ENCODING).is_none());
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&gzip(APP_CSS.as_bytes())[..]), &mut out).unwrap();
+        assert_eq!(out, APP_CSS);
+    }
 
     #[test]
     fn parents() {
