@@ -1,7 +1,69 @@
+<p align="center">
+  <img src="assets/readme/hero.svg" width="100%" alt="rbackup: deduplicating, encrypted backups for a fleet of Linux servers. Files are cut into content-defined chunks and only new chunks are uploaded, compressed and encrypted into the repository.">
+</p>
+
 # rbackup
 
 Deduplicating, encrypted backup system for a fleet of Linux servers. One Rust binary
 provides the server (scheduler, repository, web UI) and the agent that runs on each host.
+
+- **Small transfers:** only chunks the server has never seen are uploaded, so daily backups move little data.
+- **Consistent databases:** PostgreSQL, MySQL/MariaDB, MongoDB, Redis and SQLite are dumped online, natively or in Docker.
+- **Checked, not hoped for:** every chunk is verified on a schedule and test restores run weekly; damaged chunks heal on the next backup.
+- **Recoverable without the server:** a copy of the repository and its key is enough to list and restore files.
+
+<p align="center">
+  <img src="assets/readme/how-it-works.svg" width="100%" alt="Agents on each host dial out to the server and long-poll for commands, ask which chunks are new and upload only those. The server encrypts them into the repository and keeps sessions and alerts in SQLite.">
+</p>
+
+## Screenshots
+
+All taken from the demo environment of `scripts/screenshots.sh` (made-up hosts and data).
+
+![Backup jobs: one job per host with status, last result, next run and the selected host's session](assets/screenshots/home-backup-jobs.png)
+
+<details>
+<summary><b>Every view</b> (click to expand)</summary>
+
+| | |
+|---|---|
+| ![Login](assets/screenshots/login.png) Login | ![Dark theme](assets/screenshots/home-dark.png) Dark theme |
+| ![Last 24 hours](assets/screenshots/home-last-24-hours.png) Last 24 hours | ![Restore points per host](assets/screenshots/restore-points.png) Restore points |
+| ![Host restore points](assets/screenshots/host-snapshots.png) Host: restore points | ![Host charts](assets/screenshots/host-charts.png) Host: charts |
+| ![Host sessions](assets/screenshots/host-jobs.png) Host: sessions | ![Host restores](assets/screenshots/host-restores.png) Host: restores |
+| ![Host job settings](assets/screenshots/host-config.png) Host: job settings | ![Detected databases](assets/screenshots/host-databases.png) Host: databases & services |
+| ![Restore point browser](assets/screenshots/browser-folder.png) Restore point browser | ![Database dumps in a restore point](assets/screenshots/browser-database-dumps.png) Database dumps |
+| ![File restore wizard](assets/screenshots/restore-wizard.png) Restore wizard | ![Compare two restore points](assets/screenshots/compare.png) Compare restore points |
+| ![History](assets/screenshots/history.png) History | ![Session details](assets/screenshots/session-details.png) Session details |
+| ![Calendar](assets/screenshots/calendar.png) Calendar | ![Health](assets/screenshots/health.png) Health |
+| ![Alerts](assets/screenshots/alerts.png) Alerts | ![General settings](assets/screenshots/settings-general.png) Settings: general |
+| ![E-mail alerts](assets/screenshots/settings-mail.png) Settings: e-mail alerts | ![Users](assets/screenshots/settings-users.png) Settings: users |
+| ![Repository key](assets/screenshots/settings-key.png) Settings: repository key | ![Audit log](assets/screenshots/settings-audit.png) Settings: audit log |
+
+</details>
+
+## Quick start
+
+```sh
+# on the server host
+D=/srv/rbackup; mkdir -p $D/data $D/keys && chown 10001 $D/data $D/keys
+cat > .env <<EOF
+RBACKUP_IMAGE=rbackup:local
+RBACKUP_LISTEN=<private address>:8470
+RBACKUP_DATA_DIR=$D/data
+RBACKUP_KEYS_DIR=$D/keys
+TZ=<your time zone>
+EOF
+docker compose build && docker compose up -d
+cat $D/data/initial-admin-password
+
+# from the operator machine (uses ~/.ssh/config), per host:
+SERVER_SSH=<server ssh alias> SERVER_URL=http://<private address>:8470 scripts/deploy-agent.sh <ssh-alias>
+```
+
+Running `deploy-agent.sh` again on an enrolled host updates the agent binary. The UI also has
+**Update agent**, which makes the agent fetch the server's build for its own architecture and restart.
+Before running it yourself, see [Adapting to your environment](#adapting-to-your-environment).
 
 ## How it works
 
@@ -109,28 +171,6 @@ each failure (about one guess per second), and a password change ends the user's
 
 Agents run on systemd and OpenRC (e.g. Alpine) hosts, x86_64 and aarch64.
 
-## Deployment
-
-```sh
-# on the server host
-D=/srv/rbackup; mkdir -p $D/data $D/keys && chown 10001 $D/data $D/keys
-cat > .env <<EOF
-RBACKUP_IMAGE=rbackup:local
-RBACKUP_LISTEN=<private address>:8470
-RBACKUP_DATA_DIR=$D/data
-RBACKUP_KEYS_DIR=$D/keys
-TZ=<your time zone>
-EOF
-docker compose build && docker compose up -d
-cat $D/data/initial-admin-password
-
-# from the operator machine (uses ~/.ssh/config), per host:
-SERVER_SSH=<server ssh alias> SERVER_URL=http://<private address>:8470 scripts/deploy-agent.sh <ssh-alias>
-```
-
-Running `deploy-agent.sh` again on an enrolled host updates the agent binary. The UI also has
-**Update agent**, which makes the agent fetch the server's build for its own architecture and restart.
-
 ## Disaster recovery
 
 Export the repository key (Settings → Repository key) and keep it offline. **Without the key the backups cannot be read.** With a copy of the `repo` folder in the data directory and the key, no server or database is needed:
@@ -141,6 +181,19 @@ rbackup dr-restore <repo> <keyfile> <host> <snapshot> <path> <target-dir>
 ```
 
 If only the SQLite database is lost, the server rebuilds the restore-point list from the repository at startup.
+
+## Adapting to your environment
+
+These values are tied to the original setup; change them when you run your own copy:
+
+| Where | What | Change to |
+|---|---|---|
+| `compose.yaml`, `.github/workflows/ci.yml` | image `ghcr.io/arumes31/rbackup` (private registry) | your registry, or build locally with `RBACKUP_IMAGE=rbackup:local` |
+| `Dockerfile` | `org.opencontainers.image.source` label | your repository URL |
+| `deploy/rbackup-agent.service`, `deploy/rbackup-agent.openrc` | start after `tailscaled` / `tailscale` | the service of your VPN (WireGuard, …), or remove it |
+| `.env` (server) | `RBACKUP_LISTEN`, `RBACKUP_DATA_DIR`, `RBACKUP_KEYS_DIR`, `TZ` | your private address, directories and time zone |
+| `deploy-agent.sh` environment | `SERVER_SSH`, `SERVER_URL` | your server's ssh alias and URL |
+| Settings → E-mail alerts | SMTP host, sender, recipients | your mail server |
 
 ## Development
 
@@ -157,10 +210,16 @@ The web UI is plain ES modules in `web/js/` (no build step), embedded into the b
 `tests/ui/` holds Playwright tests (grid, wizards, roles, console features); the integration script runs them in the
 Playwright Docker image against its test environment.
 
-CI runs on the self-hosted `docker-x64` runners: fmt, clippy, tests, cargo-deny, image build, end-to-end test and Trivy. On `main` it also publishes `ghcr.io/arumes31/rbackup`.
+CI runs on GitHub-hosted runners: fmt, clippy, tests, cargo-deny, image build, end-to-end test and Trivy. On `main` it also publishes `ghcr.io/arumes31/rbackup`.
 
 ## Not covered (by design, for now)
 
 - Device nodes, sockets and FIFOs are not backed up. Extended attributes are not written by `dr-restore` and are not part of downloaded archives.
 - Hard links are stored as separate files; content is deduplicated anyway.
 - Transport is plain HTTP inside a private VPN (e.g. WireGuard), which is already encrypted and authenticated. Agents authenticate with per-host keys.
+
+## License
+
+[MIT](LICENSE) © arumes31. The binary and image include third-party crates under their own licenses
+(MIT, Apache-2.0, ISC, BSD, 0BSD, Zlib, Unicode-3.0, CDLA-Permissive-2.0); their notices are in
+[THIRD_PARTY_LICENSES.html](THIRD_PARTY_LICENSES.html) (regenerate with `scripts/third-party-licenses.sh`).
