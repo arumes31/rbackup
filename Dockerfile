@@ -1,3 +1,9 @@
+# Minifies the web UI (embedded into the binary); the repo keeps the readable sources.
+FROM node:24-alpine AS web
+WORKDIR /web
+COPY web ./
+RUN npm install -g --silent esbuild@0.28.2 && esbuild js/*.js app.css --minify --outdir=. --allow-overwrite --log-level=warning
+
 # Builds static musl binaries for x86_64 (server + agent) and aarch64 (agent).
 FROM ghcr.io/rust-cross/cargo-zigbuild:latest AS build
 WORKDIR /src
@@ -5,7 +11,7 @@ COPY rust-toolchain.toml ./
 RUN rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-COPY web ./web
+COPY --from=web /web ./web
 RUN cargo zigbuild --locked --release --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
 
 FROM alpine:3.22
