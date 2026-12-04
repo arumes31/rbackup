@@ -89,6 +89,11 @@ pub fn open(path: &std::path::Path) -> Result<Connection> {
     for (table, col, decl) in COLUMNS {
         add_column(&c, table, col, decl)?;
     }
+    // Older servers stored the upload count of the last-but-one progress report; repair those rows.
+    c.execute_batch(
+        "UPDATE snapshots SET bytes_new=(SELECT j.bytes_new FROM jobs j WHERE j.id=snapshots.job)
+         WHERE bytes_new < (SELECT j.bytes_new FROM jobs j WHERE j.id=snapshots.job)",
+    )?;
     let defaults = [
         ("tz", "UTC"),
         ("max_parallel", "3"),
@@ -180,5 +185,23 @@ mod tests {
         super::open(&p).unwrap();
         let c = super::open(&p).unwrap();
         c.execute("UPDATE hosts SET health='{}', agent_key_hash_new=NULL", []).unwrap();
+    }
+
+    #[test]
+    fn open_repairs_snapshot_new_bytes() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("t.db");
+        let c = super::open(&p).unwrap();
+        c.execute_batch(
+            "INSERT INTO jobs(id, host, kind, status, bytes_new) VALUES (7, 'h', 'backup', 'success', 1000);
+             INSERT INTO snapshots(host, id, bytes_new, job) VALUES ('h', 'a', 0, 7), ('h', 'b', 5, NULL);",
+        )
+        .unwrap();
+        let c = super::open(&p).unwrap();
+        let get = |id: &str| -> i64 {
+            c.query_row("SELECT bytes_new FROM snapshots WHERE id=?1", [id], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!((get("a"), get("b")), (1000, 5));
     }
 }

@@ -845,6 +845,13 @@ async fn agent_finish(State(app): St, headers: HeaderMap, Path(id): Path<i64>, a
             "UPDATE jobs SET status=?1, error=?2, result=?3, finished=?4, last_update=?4 WHERE id=?5",
             params![status, error, result.to_string(), db::now(), id],
         )?;
+        if kind == "backup" {
+            // The agent's last progress report (final upload count) arrives after the snapshot commit.
+            c.execute(
+                "UPDATE snapshots SET bytes_new=(SELECT bytes_new FROM jobs WHERE id=?1) WHERE job=?1",
+                [id],
+            )?;
+        }
         if kind == "rotate" && !f.ok {
             c.execute("UPDATE hosts SET agent_key_hash_new=NULL WHERE name=?1", [&host])?;
         }

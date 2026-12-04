@@ -86,6 +86,9 @@ api GET /api/jobs/$J1 | jq -r .log | grep -q "dumped .*pg.*postgres" || fail "po
 api GET /api/jobs/$J1 | jq -r .log | grep -q "dumped .*mdb.*mysql" || fail "mariadb not dumped"
 api GET /api/jobs/$J1 | jq -r .log | grep -q "SQLite databases copied" || fail "sqlite not copied via backup API"
 api GET /api/jobs/$J1 | jq -e '(.result | fromjson | .stats.files > 0 and .stats.new_files > 0) and .bytes_read > 0' >/dev/null || fail "file counts / bytes read missing"
+JNEW=$(api GET /api/jobs/$J1 | jq .bytes_new)
+SNEW=$(api GET /api/hosts/testhost/snapshots | jq --arg s "$SNAP" '.[] | select(.id == $s) | .bytes_new')
+[ "$JNEW" -gt 0 ] && [ "$SNEW" = "$JNEW" ] || fail "restore point new bytes $SNEW, job uploaded $JNEW"
 INFO=$(api GET /api/snapshots/testhost/$SNAP)
 [ "$(echo "$INFO" | jq '.containers | length')" -ge 2 ] || fail "docker containers not recorded"
 echo "$INFO" | jq -e --arg p "/_db/$P-pg/postgres/app.dump" '.dbs | map(.path) | index($p)' >/dev/null || { echo "$INFO" | jq .dbs; fail "per-database dump missing"; }
