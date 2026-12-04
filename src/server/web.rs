@@ -192,8 +192,13 @@ async fn js_module(headers: HeaderMap, Path(name): Path<String>) -> R<Response> 
     Ok(asset(&headers, "text/javascript; charset=utf-8", body))
 }
 
-/// True when the client lists gzip in Accept-Encoding (and not with q=0).
+/// True when the client lists gzip in Accept-Encoding with a non-zero quality.
+/// shortcut: `*` is ignored (browsers always name gzip), so such clients get identity.
 fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let zero_q = |a: &str| {
+        a.split_once('=')
+            .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("q") && v.trim().parse::<f32>().is_ok_and(|q| q <= 0.0))
+    };
     headers
         .get_all(header::ACCEPT_ENCODING)
         .iter()
@@ -201,7 +206,7 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
         .flat_map(|v| v.split(','))
         .any(|t| {
             let mut p = t.split(';').map(str::trim);
-            p.next().is_some_and(|n| n.eq_ignore_ascii_case("gzip") || n == "*") && p.all(|q| q.replace(' ', "") != "q=0")
+            p.next().is_some_and(|n| n.eq_ignore_ascii_case("gzip")) && !p.any(zero_q)
         })
 }
 
@@ -1625,6 +1630,9 @@ mod tests {
         assert!(accepts_gzip(&h("gzip, deflate, br")));
         assert!(accepts_gzip(&h("br;q=1.0, gzip;q=0.5")));
         assert!(!accepts_gzip(&h("gzip;q=0, br")));
+        assert!(!accepts_gzip(&h("gzip;Q=0.000")));
+        assert!(!accepts_gzip(&h("*, gzip;q=0")));
+        assert!(!accepts_gzip(&h("*")));
         assert!(!accepts_gzip(&HeaderMap::new()));
         let r = asset(&h("gzip"), "text/css", APP_CSS);
         assert_eq!(r.headers()[header::CONTENT_ENCODING], "gzip");
