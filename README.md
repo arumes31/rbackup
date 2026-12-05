@@ -79,13 +79,16 @@ Before running it yourself, see [Adapting to your environment](#adapting-to-your
   Every restore point can be restored on its own.
 - **Captured per file**: content, owner, mode, times, symlink targets and extended attributes (POSIX ACLs, file capabilities, SELinux labels; also for unchanged files). Sparse files are restored with holes. On restore, ACLs a file would inherit from the target directory's default ACL are removed when the backup recorded none (backups made by 0.5.0+).
 - **Per host** (Job settings → Storage and network):
-  - bandwidth limit for uploads and restores;
+  - bandwidth limit for uploads and restores, plus optional time windows (`mon-fri 08:00-18:00 20000`, `* 22:00-06:00 0`; first match wins, 0 = unlimited) that change the limit during a running backup or restore (agents 0.6.0+);
   - stay on one filesystem (other filesystems mounted below an include are skipped);
   - read from filesystem snapshots: btrfs and ZFS snapshots, or LVM snapshots when the volume group has free space (10% of the volume, at least 1 GiB). Each filesystem is snapshotted just before the walk and the snapshot is removed afterwards; others are read live. Nested btrfs subvolumes are not part of a snapshot. Off by default.
 - **Docker**: each restore point records the running containers, their images and mounts (not their environment, which holds passwords). The restore point browser shows which container used a folder.
+- **Docker volumes by name**: `volume:<name>` (or `volume:*` for all) in the include or exclude list is resolved to the volume's mount point at backup time.
+- **Ignored files** (per job): name patterns such as `*.tmp` or absolute path patterns such as `/home/*/.cache` (`*`, `?`) are never backed up. New and existing jobs start with common temp and editor files (`*.tmp`, `*.swp`, `*~`, `~$*`, `*.part`, ...); remove any you want backed up.
 - **Includes/excludes**: an explicit include wins over a default exclude that covers it (e.g. including `/mnt/usb1` although `/mnt` is excluded by default). Pseudo/network filesystems and swap files are always skipped; files deleted during the walk are not reported.
 - **Resilience**: the agent retries failed requests (server restart, network blip, 503 during maintenance) for up to 5 minutes.
 - **Retention**: the 14 newest restore points per host, configurable per host. Protected restore points are never pruned and count towards the limit; the newest unprotected one is always kept, even when protected ones fill the limit. Data no longer referenced is removed by the daily maintenance GC.
+- **GFS retention** (optional, per job): also keep the newest restore point of each of the last N days, ISO weeks, months and years (in the job's time zone), on top of the newest N.
 - **Retention lock**: restore points younger than 7 days cannot be deleted, neither by retention nor by an admin in the UI, so a stolen admin login cannot wipe the recent backups. It is set only on the server (`RBACKUP_RETENTION_LOCK_DAYS`, 0 = off).
 - **Schedule**: daily at 05:00 in the configured time zone (UTC by default), with a 0–15 minute random offset per host and at most 3 hosts at a time. If the agent is offline, the job is retried until 09:00 and then marked *missed*.
 

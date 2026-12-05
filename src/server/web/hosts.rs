@@ -106,11 +106,20 @@ pub(super) async fn host_get(State(app): St, _u: User, Path(name): Path<String>)
     let c = app.db();
     let mut v = rows(
         &c,
-        "SELECT name, schedule, tz, includes, excludes, stop_services, retention, full_day, paused, bwlimit_kbit, one_fs, fs_snapshot, per_db_dumps, last_seen, agent_version, agent_hostname, detect, health, enroll_token IS NOT NULL AS pending_enroll, agent_key_hash IS NOT NULL AS enrolled FROM hosts WHERE name=?1",
+        "SELECT name, schedule, tz, includes, excludes, stop_services, retention, full_day, paused, bwlimit_kbit, one_fs, fs_snapshot, per_db_dumps, gfs, bw_schedule, ignore, last_seen, agent_version, agent_hostname, detect, health, enroll_token IS NOT NULL AS pending_enroll, agent_key_hash IS NOT NULL AS enrolled FROM hosts WHERE name=?1",
         [&name],
     )?;
     let mut h = v.pop().ok_or_else(|| err(StatusCode::NOT_FOUND, "no such host"))?;
-    for k in ["includes", "excludes", "stop_services", "detect", "health"] {
+    for k in [
+        "includes",
+        "excludes",
+        "stop_services",
+        "detect",
+        "health",
+        "gfs",
+        "bw_schedule",
+        "ignore",
+    ] {
         if let Some(s) = h[k].as_str() {
             h[k] = serde_json::from_str(s).unwrap_or(Value::Null);
         }
@@ -118,6 +127,8 @@ pub(super) async fn host_get(State(app): St, _u: User, Path(name): Path<String>)
     h["status"] = host_status(&c, &name, h["paused"].as_i64().unwrap_or(0), h["last_seen"].as_i64())?;
     h["default_excludes"] = serde_json::from_str(&db::setting(&c, "default_excludes")).unwrap_or(Value::Null);
     h["default_tz"] = json!(db::setting(&c, "tz"));
+    h["default_ignore"] = json!(super::super::policy::DEFAULT_IGNORE);
+    h["bwlimit_now"] = json!(super::super::host_bwlimit(&c, &name)?);
     Ok(Json(h))
 }
 
@@ -140,12 +151,48 @@ pub(super) struct HostCfg {
     fs_snapshot: Option<bool>,
     #[serde(default)]
     per_db_dumps: Option<bool>,
+    /// GFS retention; all zero = off
+    #[serde(default)]
+    gfs: Option<super::super::policy::Gfs>,
+    /// bandwidth windows ("<days> HH:MM-HH:MM <kbit>")
+    #[serde(default)]
+    bw_schedule: Option<Vec<String>>,
+    /// file name patterns never backed up
+    #[serde(default)]
+    ignore: Option<Vec<String>>,
 }
 
 pub(super) fn clean_paths(v: Vec<String>) -> R<Vec<String>> {
     let v: Vec<String> = v.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-    if v.iter().any(|p| !(p.starts_with('/') || p.starts_with('*'))) {
-        return Err(err(StatusCode::BAD_REQUEST, "paths must be absolute (or *suffix patterns)"));
+    if v.iter()
+        .any(|p| !(p.starts_with('/') || p.starts_with('*') || p.strip_prefix("volume:").is_some_and(valid_volume)))
+    {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "paths must be absolute, *suffix patterns or volume:<docker volume name> (volume:* = all volumes)",
+        ));
+    }
+    Ok(v)
+}
+
+/// Docker volume names: [a-zA-Z0-9][a-zA-Z0-9_.-]*, or "*" for all volumes.
+fn valid_volume(n: &str) -> bool {
+    n == "*"
+        || (n.len() <= 255
+            && n.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+            && n.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)))
+}
+
+/// Ignore patterns: names with * and ? wildcards (or absolute path patterns), no empty lines.
+fn clean_ignore(v: Vec<String>) -> R<Vec<String>> {
+    let v: Vec<String> = v.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    if v.iter()
+        .any(|p| p.len() > 255 || p.contains('\0') || (p.contains('/') && !p.starts_with('/')))
+    {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "ignore patterns are file names (e.g. *.tmp) or absolute paths (e.g. /home/*/.cache)",
+        ));
     }
     Ok(v)
 }
@@ -164,6 +211,24 @@ pub(super) async fn host_put(State(app): St, u: User, Path(name): Path<String>, 
     if !(1..=365).contains(&h.retention) || !(0..=7).contains(&h.full_day) {
         return Err(err(StatusCode::BAD_REQUEST, "retention 1-365, full day 0 (Sun) - 6, 7 = never"));
     }
+    if h.gfs.is_some_and(|g| !g.valid()) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "GFS: at most 3660 daily, 520 weekly, 1200 monthly, 100 yearly",
+        ));
+    }
+    let bw_schedule = match h.bw_schedule {
+        Some(v) => {
+            let v: Vec<String> = v.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            for l in &v {
+                super::super::policy::BwRule::parse(l).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+            }
+            Some(json!(v).to_string())
+        }
+        None => None,
+    };
+    let ignore = h.ignore.map(clean_ignore).transpose()?.map(|v| json!(v).to_string());
+    let gfs = h.gfs.map(|g| if g.enabled() { json!(g).to_string() } else { String::new() });
     let includes = clean_paths(h.includes)?;
     if includes.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "at least one include path"));
@@ -197,8 +262,9 @@ pub(super) async fn host_put(State(app): St, u: User, Path(name): Path<String>, 
     }
     // Options sent as null/absent keep their value.
     c.execute(
-        "UPDATE hosts SET bwlimit_kbit=coalesce(?1, bwlimit_kbit), one_fs=coalesce(?2, one_fs), fs_snapshot=coalesce(?3, fs_snapshot), per_db_dumps=coalesce(?4, per_db_dumps) WHERE name=?5",
-        params![h.bwlimit_kbit, h.one_fs, h.fs_snapshot, h.per_db_dumps, name],
+        "UPDATE hosts SET bwlimit_kbit=coalesce(?1, bwlimit_kbit), one_fs=coalesce(?2, one_fs), fs_snapshot=coalesce(?3, fs_snapshot), per_db_dumps=coalesce(?4, per_db_dumps),
+         gfs=coalesce(?5, gfs), bw_schedule=coalesce(?6, bw_schedule), ignore=coalesce(?7, ignore) WHERE name=?8",
+        params![h.bwlimit_kbit, h.one_fs, h.fs_snapshot, h.per_db_dumps, gfs, bw_schedule, ignore, name],
     )?;
     db::audit(&c, &u.name, "host-edit", &name);
     Ok(StatusCode::NO_CONTENT)

@@ -281,23 +281,34 @@ export function hostConfig(name, h) {
   const onefs = el("input", { type: "checkbox", checked: !!h.one_fs });
   const snap = el("input", { type: "checkbox", checked: !!h.fs_snapshot });
   const perdb = el("input", { type: "checkbox", checked: !!h.per_db_dumps });
+  const g = h.gfs || {};
+  const gfs = Object.fromEntries(["daily", "weekly", "monthly", "yearly"].map((k) => [k, el("input", { type: "number", min: 0, value: g[k] || 0, "aria-label": `GFS ${k}` })]));
+  const bws = el("textarea", { placeholder: "mon-fri 08:00-18:00 20000 / * 22:00-06:00 0" }, lines(h.bw_schedule || []));
+  const ign = el("textarea", {}, lines(h.ignore || []));
   const save = el("button", { disabled: !isAdmin(), onclick: () => act(() => api("PUT", "/api/hosts/" + enc(name), {
     schedule: sched.value, tz: tz.value, retention: Number(ret.value), full_day: Number(fd.value), paused: paused.checked,
     includes: unlines(inc.value), excludes: unlines(exc.value), stop_services: unlines(stop.value),
     bwlimit_kbit: Math.round(Number(bw.value || 0) * 1000), one_fs: onefs.checked, fs_snapshot: snap.checked, per_db_dumps: perdb.checked,
+    gfs: Object.fromEntries(Object.entries(gfs).map(([k, i]) => [k, Number(i.value || 0)])), bw_schedule: unlines(bws.value), ignore: unlines(ign.value),
   }), "Saved") }, "Save");
   return el("div", {},
     el("div", { class: "panel" }, el("h2", { style: "margin-top:0" }, "Schedule"),
-      el("div", { class: "form2" }, field("Run the job daily at (HH:MM)", sched), field("Time zone", tz), field("Full backup day", fd), field("Restore points to keep", ret)),
-      el("label", { class: "row" }, paused, " Disabled (no scheduled runs)")),
+      el("div", { class: "form2" }, field("Run the job daily at (HH:MM)", sched), field("Time zone", tz), field("Full backup day", fd), field("Newest restore points to keep", ret)),
+      el("label", { class: "row" }, paused, " Disabled (no scheduled runs)"),
+      el("h3", {}, "GFS retention (optional)"),
+      el("p", { class: "muted" }, "Also keep the newest restore point of each of the last N days, ISO weeks, months and years that have one (in the job's time zone). 0 = off."),
+      el("div", { class: "form2" }, field("Daily", gfs.daily), field("Weekly", gfs.weekly), field("Monthly", gfs.monthly), field("Yearly", gfs.yearly))),
     el("div", { class: "panel" }, el("h2", { style: "margin-top:0" }, "Objects"),
-      el("div", { class: "form2" }, field("Include paths (one per line)", inc), field("Extra exclude paths (one per line, *suffix allowed)", exc)),
+      el("div", { class: "form2" }, field("Include paths (one per line; volume:<name> or volume:* for Docker volumes)", inc), field("Extra exclude paths (one per line, *suffix and volume:<name> allowed)", exc)),
+      field("Ignored files (one pattern per line: a name such as *.tmp, or an absolute path such as /home/*/.cache; * and ? wildcards)", ign),
+      el("div", { class: "row" }, el("button", { class: "ghost", disabled: !isAdmin(), onclick: () => { ign.value = lines(h.default_ignore || []); } }, "Reset to the default temp-file patterns")),
       el("p", { class: "muted" }, "Always excluded: " + (h.default_excludes || []).join(", ") + ", plus pseudo/network filesystems, swap files and raw data directories of successfully dumped databases.")),
     el("div", { class: "panel" }, el("h2", { style: "margin-top:0" }, "Application-aware processing"),
       field("Stop during backup (fallback for data without a consistent online dump: container or systemd unit names, one per line)", stop),
       el("label", { class: "row" }, perdb, " Also dump each PostgreSQL database on its own (pg_dump custom format) so one database or one table can be restored")),
     el("div", { class: "panel" }, el("h2", { style: "margin-top:0" }, "Storage and network"),
-      el("div", { class: "form2" }, field("Bandwidth limit in Mbit/s for uploads and restores (0 = unlimited)", bw)),
+      el("div", { class: "form2" }, field("Bandwidth limit in Mbit/s for uploads and restores (0 = unlimited)", bw),
+        field(`Bandwidth windows: "<days> HH:MM-HH:MM <kbit/s>", first match wins, 0 = unlimited (now: ${h.bwlimit_now ? h.bwlimit_now + " kbit/s" : "unlimited"})`, bws)),
       el("label", { class: "row" }, onefs, " Stay on one filesystem: do not back up other filesystems mounted below the include paths"),
       el("label", { class: "row" }, snap, " Read from filesystem snapshots (btrfs, ZFS, LVM with free space in the volume group) for a consistent point in time"),
       el("p", { class: "muted" }, "Snapshots are taken just before the file walk and removed afterwards. Filesystems without snapshot support are read live. Nested btrfs subvolumes are not part of a snapshot.")),

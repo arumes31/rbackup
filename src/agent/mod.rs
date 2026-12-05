@@ -208,6 +208,32 @@ mod tests {
     }
 
     #[test]
+    fn ignore_patterns() {
+        for (p, s, want) in [
+            ("*.tmp", "a.tmp", true),
+            ("*.tmp", "a.tmpx", false),
+            ("*~", "notes.txt~", true),
+            (".#*", ".#lock", true),
+            ("~$*", "~$report.docx", true),
+            ("?.swp", "a.swp", true),
+            ("?.swp", "ab.swp", false),
+            ("*a*b*c", "xxaybbzc", true),
+            ("*a*b*c", "xxaybbz", false),
+            ("", "", true),
+            ("*", "", true),
+        ] {
+            assert_eq!(glob(p.as_bytes(), s.as_bytes()), want, "{p} {s}");
+        }
+        let ex = Excludes::new(["/proc".to_string()]).with_ignore(&["*.tmp".into(), "/home/*/.cache".into(), " ".into()]);
+        assert!(ex.matches("/srv/x/build.tmp"));
+        assert!(ex.matches("/home/ann/.cache"));
+        assert!(!ex.matches("/srv/.cache")); // path patterns only match where they say
+        assert!(!ex.matches("/home/ann/notes.txt"));
+        // ignore patterns survive for_include
+        assert!(ex.for_include("/srv").matches("/srv/a.tmp"));
+    }
+
+    #[test]
     fn binary_signatures() {
         use ed25519_dalek::Signer;
         let k = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);

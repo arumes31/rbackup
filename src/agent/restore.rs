@@ -136,8 +136,11 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
     if o.dry_run {
         return restore_plan(&entries, o, rep);
     }
-    let limit = upload::Limiter::new(o.bwlimit_kbit);
+    let limit = Some(upload::Limiter::new(o.bwlimit_kbit));
     let live = rep.live.clone();
+    if let Some(l) = &limit {
+        let _ = live.limiter.set(l.clone());
+    }
     let started = Instant::now();
     let (mut files, mut skipped, mut errors, mut done, mut xattr_failed) = (0u64, 0u64, 0u64, 0u64, 0usize);
     let mut dirs = vec![];

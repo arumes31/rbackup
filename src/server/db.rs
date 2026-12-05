@@ -59,6 +59,16 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("alerts", "ack_by", "TEXT"),
     ("alerts", "ack_ts", "INTEGER"),
     ("alerts", "ack_note", "TEXT"),
+    // GFS retention (JSON {daily, weekly, monthly, yearly}), '' = off
+    ("hosts", "gfs", "TEXT NOT NULL DEFAULT ''"),
+    // bandwidth windows, JSON list of "<days> HH:MM-HH:MM <kbit>"
+    ("hosts", "bw_schedule", "TEXT NOT NULL DEFAULT '[]'"),
+    // file name patterns never backed up (policy::DEFAULT_IGNORE; existing jobs get them too)
+    (
+        "hosts",
+        "ignore",
+        r##"TEXT NOT NULL DEFAULT '["*.tmp","*.temp","*.swp","*.swo","*~",".#*","~$*","*.part","*.crdownload",".~lock.*#"]'"##,
+    ),
 ];
 
 /// Chunks found damaged and removed: agents re-read the files that used them.

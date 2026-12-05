@@ -182,23 +182,33 @@ fn tick_once(app: &Arc<App>) -> Result<Alerts> {
 
 /// Delete the oldest unprotected snapshots beyond the host's retention.
 pub fn prune_host(app: &Arc<App>, host: &str) -> Result<Vec<String>> {
-    let (retention, snaps): (i64, Vec<(String, i64, i64)>) = {
+    #[allow(clippy::type_complexity)]
+    let (retention, gfs, tz, snaps): (i64, Option<super::policy::Gfs>, jiff::tz::TimeZone, Vec<(String, i64, i64)>) = {
         let c = app.db();
-        let r: i64 = c
-            .query_row("SELECT retention FROM hosts WHERE name=?1", [host], |r| r.get(0))
+        let (r, gfs, tz): (i64, String, String) = c
+            .query_row("SELECT retention, gfs, tz FROM hosts WHERE name=?1", [host], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
             .optional()?
-            .unwrap_or(14);
+            .unwrap_or((14, String::new(), String::new()));
+        let tz = clock::tz(&tz, &db::setting(&c, "tz"));
         let s = c
             .prepare("SELECT id, protected, coalesce(finished, started, 0) FROM snapshots WHERE host=?1 ORDER BY id")?
             .query_map([host], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<Vec<(String, i64, i64)>, _>>()?;
-        (r.max(1), s)
+        (r.max(1), super::policy::Gfs::parse(&gfs), tz, s)
     };
+    // GFS keeps the newest restore point of each recent day/week/month/year on top.
+    let by_time: Vec<(String, i64)> = snaps.iter().map(|(id, _, f)| (id.clone(), *f)).collect();
+    let gfs_keep = gfs.map(|g| g.keep(&by_time, &tz)).unwrap_or_default();
     let finished: HashMap<&str, i64> = snaps.iter().map(|(id, _, f)| (id.as_str(), *f)).collect();
     let snaps: Vec<(String, i64)> = snaps.iter().map(|(id, p, _)| (id.clone(), *p)).collect();
     let now = db::now();
     let mut deleted = vec![];
     for id in to_prune(&snaps, retention) {
+        if gfs_keep.contains(id.as_str()) {
+            continue;
+        }
         if locked_until(finished[id.as_str()], now).is_some() {
             continue; // kept until the retention lock expires; pruned by a later run
         }

@@ -2,6 +2,7 @@
 
 pub mod db;
 mod migrate;
+mod policy;
 mod sched;
 mod web;
 
@@ -406,6 +407,21 @@ async fn agent_poll(State(app): St, headers: HeaderMap, Query(q): Query<PollQ>) 
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// Bandwidth limit of a host right now: its first matching window, else its base limit.
+pub fn host_bwlimit(c: &Connection, host: &str) -> Result<u64> {
+    let (base, rules, tz): (i64, String, String) =
+        c.query_row("SELECT bwlimit_kbit, bw_schedule, tz FROM hosts WHERE name=?1", [host], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    let tz = crate::clock::tz(&tz, &db::setting(c, "tz"));
+    Ok(policy::bw_limit(
+        &json_list(&rules),
+        base.max(0) as u64,
+        &tz,
+        jiff::Timestamp::now(),
+    ))
+}
+
 fn json_list(s: &str) -> Vec<String> {
     serde_json::from_str(s).unwrap_or_default()
 }
@@ -461,19 +477,20 @@ fn dispatch(app: &App, host: &str, poll_began: i64) -> R<Option<Command>> {
                 return Ok(None);
             }
             #[allow(clippy::type_complexity)]
-            let (includes, excludes, stop, bwlimit, one_fs, fs_snapshot, per_db): (
+            let (includes, excludes, stop, one_fs, fs_snapshot, per_db, ignore): (
                 String,
                 String,
                 String,
-                i64,
                 bool,
                 bool,
                 bool,
+                String,
             ) = c.query_row(
-                "SELECT includes, excludes, stop_services, bwlimit_kbit, one_fs, fs_snapshot, per_db_dumps FROM hosts WHERE name=?1",
+                "SELECT includes, excludes, stop_services, one_fs, fs_snapshot, per_db_dumps, ignore FROM hosts WHERE name=?1",
                 [host],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
             )?;
+            let bwlimit = host_bwlimit(&c, host)?;
             let mut ex = json_list(&db::setting(&c, "default_excludes"));
             ex.extend(json_list(&excludes));
             let snapshot_id = crate::clock::utc("%Y%m%dT%H%M%SZ");
@@ -499,20 +516,19 @@ fn dispatch(app: &App, host: &str, poll_began: i64) -> R<Option<Command>> {
                 includes: json_list(&includes),
                 excludes: ex,
                 stop_services: json_list(&stop),
-                bwlimit_kbit: bwlimit.max(0) as u64,
+                bwlimit_kbit: bwlimit,
                 one_fs,
                 fs_snapshot,
                 per_db_dumps: per_db,
                 chunk_ids,
+                ignore: json_list(&ignore),
             })
         }
         "restore" => Command::Restore {
             job: id,
             target: p["target"].as_str().unwrap_or("").into(),
             overwrite: p["overwrite"].as_str().unwrap_or("skip").into(),
-            bwlimit_kbit: c
-                .query_row("SELECT bwlimit_kbit FROM hosts WHERE name=?1", [host], |r| r.get::<_, i64>(0))?
-                .max(0) as u64,
+            bwlimit_kbit: host_bwlimit(&c, host)?,
             dry_run: p["dry_run"].as_bool().unwrap_or(false),
             no_meta: p["no_meta"].as_bool().unwrap_or(false),
             strip_acls: p["strip_acls"].as_bool().unwrap_or(false),
@@ -705,8 +721,15 @@ async fn agent_progress(
         "UPDATE jobs SET progress=?1, bytes_new=?2, bytes_read=?3, last_update=?4 WHERE id=?5",
         params![p.status, p.bytes_new as i64, p.bytes_read as i64, db::now(), id],
     )?;
-    let cancel: i64 = c.query_row("SELECT cancel FROM jobs WHERE id=?1", [id], |r| r.get(0))?;
-    Ok(axum::Json(ProgressReply { cancel: cancel != 0 }))
+    let (cancel, kind): (i64, String) = c.query_row("SELECT cancel, kind FROM jobs WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let bwlimit_kbit = match kind.as_str() {
+        "backup" | "restore" => Some(host_bwlimit(&c, &host)?),
+        _ => None,
+    };
+    Ok(axum::Json(ProgressReply {
+        cancel: cancel != 0,
+        bwlimit_kbit,
+    }))
 }
 
 async fn agent_snapshot(State(app): St, headers: HeaderMap, Path(id): Path<i64>, body: Body) -> R<StatusCode> {

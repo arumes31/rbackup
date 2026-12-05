@@ -94,6 +94,9 @@ pub struct BackupJob {
     /// chunk id key (`ChunkIds::to_wire`), "" = plain ids (repository format 1)
     #[serde(default)]
     pub chunk_ids: String,
+    /// file name patterns (or absolute path patterns) never backed up: `*` and `?` wildcards
+    #[serde(default)]
+    pub ignore: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -150,6 +153,9 @@ pub struct Progress {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct ProgressReply {
     pub cancel: bool,
+    /// current bandwidth limit of the job (bandwidth windows change it during a run)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bwlimit_kbit: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

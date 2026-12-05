@@ -40,6 +40,7 @@ docker exec $P-agent sh -c '
   mkdir -p /testdata/sub /testdata/empty
   head -c 5000000 /dev/urandom > /testdata/big.bin
   echo hello > /testdata/sub/hello.txt
+  echo junk > /testdata/sub/junk.tmp   # default ignore pattern *.tmp
   ln -s sub/hello.txt /testdata/link
   sqlite3 /testdata/app.db "PRAGMA journal_mode=WAL; CREATE TABLE k(v); INSERT INTO k VALUES (42);" >/dev/null
   mkdir -p /restore && setfacl -d -m u:nobody:rwx /restore 2>/dev/null || echo "no ACL support on this filesystem"
@@ -98,6 +99,7 @@ api GET "/api/snapshots/testhost/$SNAP/ls?path=/_db/$PGC" | jq -e '.items | map(
 echo "$INFO" | jq -e '[.containers[] | tostring] | all(test("PASSWORD") | not)' >/dev/null || fail "container env leaked into the manifest"
 [ "$(echo "$INFO" | jq '.dbs | length')" -ge 2 ] || fail "expected >=2 db dumps"
 api GET "/api/snapshots/testhost/$SNAP/ls?path=/testdata" | jq -e '.items | map(.path) | index("/testdata/app.db")' >/dev/null || fail "app.db missing"
+api GET "/api/snapshots/testhost/$SNAP/ls?path=/testdata/sub" | jq -e '.items | map(.path) | index("/testdata/sub/junk.tmp") == null' >/dev/null || fail "*.tmp not ignored"
 
 echo "== incremental backups (retention 14)"
 for i in $(seq 15); do run_backup false >/dev/null; done
