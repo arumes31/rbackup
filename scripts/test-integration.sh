@@ -19,7 +19,8 @@ docker network create $NET >/dev/null
 docker run -d --name $P-pg --network $NET -e POSTGRES_PASSWORD=pgpw -e POSTGRES_USER=app postgres:16-alpine >/dev/null
 docker run -d --name $P-mdb --network $NET -e MARIADB_ROOT_PASSWORD=mdbpw mariadb:11 >/dev/null
 docker run -d --name $P-mail --network $NET axllent/mailpit:latest >/dev/null
-docker run -d --name $P-server --network $NET -e RBACKUP_ADMIN_PASSWORD=admin-pass-123 -e RBACKUP_LISTEN=0.0.0.0:8470 "$IMAGE" >/dev/null
+# Retention lock off: the test prunes restore points made seconds ago.
+docker run -d --name $P-server --network $NET -e RBACKUP_ADMIN_PASSWORD=admin-pass-123 -e RBACKUP_LISTEN=0.0.0.0:8470 -e RBACKUP_RETENTION_LOCK_DAYS=0 "$IMAGE" >/dev/null
 # Privileged: the btrfs snapshot stage mounts a loop device (the docker socket gives root anyway).
 # Install the fixture tools in one foreground transaction before using them.
 docker run -d --name $P-agent --network $NET --user 0 --privileged -v /var/run/docker.sock:/var/run/docker.sock \

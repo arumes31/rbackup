@@ -574,10 +574,15 @@ impl Repo {
     }
 
     pub fn load_snapshot(&self, host: &str, id: &str) -> Result<Snapshot> {
+        Ok(serde_json::from_slice(&self.snapshot_json(host, id)?)?)
+    }
+
+    /// Decrypted, decompressed manifest JSON.
+    fn snapshot_json(&self, host: &str, id: &str) -> Result<Vec<u8>> {
         let p = self.snap_path(host, id)?;
         let data = fs::read(&p).with_context(|| format!("snapshot {host}/{id} missing"))?;
         let z = self.open_sealed(&data, format!("snap:{host}/{id}").as_bytes())?;
-        Ok(serde_json::from_slice(&zstd::decode_all(&z[..])?)?)
+        Ok(zstd::decode_all(&z[..])?)
     }
 
     pub fn delete_snapshot(&self, host: &str, id: &str) -> Result<()> {
@@ -619,20 +624,13 @@ impl Repo {
     /// Delete chunks not referenced by any snapshot. Caller must hold the repo write lock
     /// (no backup running), otherwise freshly uploaded chunks could be removed.
     pub fn gc(&self) -> Result<(u64, u64)> {
-        let mut referenced = HashSet::new();
-        for host in self.hosts()? {
-            for id in self.list_snapshots(&host)? {
-                let s = self.load_snapshot(&host, &id)?;
-                for e in s.entries {
-                    referenced.extend(e.chunks);
-                }
-            }
-        }
+        let referenced = self.referenced_chunks()?;
+        let is_ref = |h: &str| key_of(h).is_some_and(|k| referenced.contains(&k));
         let (mut n, mut bytes) = (0u64, 0u64);
         for e in walkdir::WalkDir::new(self.root.join("chunks")).min_depth(2).max_depth(2) {
             let e = e?;
             let name = e.file_name().to_string_lossy();
-            if name.starts_with(".tmp-") || !referenced.contains(name.as_ref()) {
+            if name.starts_with(".tmp-") || !is_ref(&name) {
                 bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
                 fs::remove_file(e.path())?;
                 n += 1;
@@ -640,8 +638,38 @@ impl Repo {
         }
         // Packed chunks: also drop duplicates (a record superseded by a later copy).
         let (pn, pb) =
-            self.rewrite_packs(|h, l| referenced.contains(h) && key_of(h).is_some_and(|k| self.packs().index.get(&k) == Some(&l)))?;
+            self.rewrite_packs(|h, l| key_of(h).is_some_and(|k| referenced.contains(&k) && self.packs().index.get(&k) == Some(&l)))?;
         Ok((n + pn, bytes + pb))
+    }
+
+    /// Every chunk referenced by any snapshot, as 32-byte ids. Manifests are read one at a time
+    /// and only their chunk lists are parsed, so memory stays at ~32 bytes per distinct chunk
+    /// (plus one manifest's chunk list) instead of whole manifests and hex strings.
+    pub fn referenced_chunks(&self) -> Result<HashSet<[u8; 32]>> {
+        #[derive(Deserialize)]
+        struct Refs {
+            entries: Vec<RefEntry>,
+        }
+        #[derive(Deserialize)]
+        struct RefEntry {
+            #[serde(default)]
+            chunks: Vec<ChunkRef>,
+        }
+        struct ChunkRef([u8; 32]);
+        impl<'de> Deserialize<'de> for ChunkRef {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+                let s = <std::borrow::Cow<'de, str>>::deserialize(d)?;
+                key_of(&s).map(ChunkRef).ok_or_else(|| serde::de::Error::custom("invalid chunk id"))
+            }
+        }
+        let mut referenced = HashSet::new();
+        for host in self.hosts()? {
+            for id in self.list_snapshots(&host)? {
+                let r: Refs = serde_json::from_slice(&self.snapshot_json(&host, &id)?).with_context(|| format!("snapshot {host}/{id}"))?;
+                referenced.extend(r.entries.into_iter().flat_map(|e| e.chunks).map(|c| c.0));
+            }
+        }
+        Ok(referenced)
     }
 
     /// All chunk hashes currently stored.

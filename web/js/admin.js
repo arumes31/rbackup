@@ -155,7 +155,9 @@ export async function settingsForm(tab) {
     if (ex) v.default_excludes = JSON.stringify(unlines(ex.value));
     return act(() => api("PUT", "/api/settings", v), "Saved");
   };
-  return el("div", { class: "panel" }, el("div", { class: "form2" }, fields), ex ? field("Default excludes for all hosts (one per line)", ex) : null,
+  const lock = tab === "mail" ? null : el("p", { class: "muted" }, "Retention lock: restore points younger than ", el("b", {}, `${s.retention_lock_days ?? 7} days`),
+    " cannot be deleted by anyone (set on the server with ", el("span", { class: "mono" }, "RBACKUP_RETENTION_LOCK_DAYS"), ").");
+  return el("div", { class: "panel" }, el("div", { class: "form2" }, fields), lock, ex ? field("Default excludes for all hosts (one per line)", ex) : null,
     el("div", { class: "row" }, el("button", { disabled: !isAdmin(), onclick: save }, "Save"),
       tab === "mail" && isAdmin() ? el("button", { class: "ghost", onclick: () => save().then(() => act(() => api("POST", "/api/settings/test-mail"), "Test mail sent")) }, "Save & send test mail") : null));
 }

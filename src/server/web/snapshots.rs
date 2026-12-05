@@ -378,6 +378,26 @@ pub(super) async fn snap_protect(
 
 pub(super) async fn snap_delete(State(app): St, u: User, Path((host, id)): Path<(String, String)>) -> R<StatusCode> {
     u.admin()?;
+    let finished: Option<i64> = app
+        .db()
+        .query_row(
+            "SELECT coalesce(finished, started, 0) FROM snapshots WHERE host=?1 AND id=?2",
+            params![host, id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(until) = finished.and_then(|f| sched::locked_until(f, db::now())) {
+        return Err(err(
+            StatusCode::CONFLICT,
+            format!(
+                "restore point is locked until {} (retention lock: {} days)",
+                jiff::Timestamp::from_second(until)
+                    .map(|t| t.strftime("%Y-%m-%d %H:%M UTC").to_string())
+                    .unwrap_or_default(),
+                sched::retention_lock_days()
+            ),
+        ));
+    }
     app.repo.delete_snapshot(&host, &id)?;
     app.forget_snapshot(&host, &id);
     let c = app.db();

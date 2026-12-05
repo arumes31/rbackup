@@ -133,6 +133,8 @@ pub(super) async fn settings_get(State(app): St, _u: User) -> R<Json<Value>> {
             }),
         );
     }
+    // read-only: set on the server (RBACKUP_RETENTION_LOCK_DAYS)
+    m.insert("retention_lock_days".into(), json!(sched::retention_lock_days()));
     Ok(Json(Value::Object(m)))
 }
 
