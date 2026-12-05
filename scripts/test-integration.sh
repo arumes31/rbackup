@@ -441,7 +441,7 @@ echo "copy backups ok ($N restore points in both copies)"
 
 echo "== export a restore point to S3 (multipart: > 64 MiB)"
 for id in $(capi GET /api/hosts/testhost/snapshots | docker exec -i $P-cli jq -r '.[].id'); do
-  capi GET "/api/snapshots/testhost/$id/ls?path=/testdata/c1" >/dev/null 2>&1 && break
+  capi GET "/api/snapshots/testhost/$id/ls?path=/testdata/c1" | docker exec -i $P-cli jq -e '.items | length > 0' >/dev/null && break
 done
 J=$(capi POST /api/snapshots/testhost/$id/export -d '{"target":"s3","path":"/testdata/c1"}' | docker exec -i $P-cli jq .job)
 [ "$(wait_done $J)" = success ] || { job_field $J '.error, .log' | tail -20; echo "FAIL: export"; exit 1; }
