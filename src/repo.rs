@@ -1071,6 +1071,23 @@ mod tests {
     }
 
     #[test]
+    fn keyed_chunk_ids_are_pinned() {
+        // The format of repository version 2; scripts/test-integration.sh derives the same ids
+        // with b3sum --derive-key / --keyed.
+        let d = tempfile::tempdir().unwrap();
+        let r = Repo::open(d.path(), std::array::from_fn(|i| i as u8)).unwrap();
+        assert_eq!(
+            r.chunk_ids().to_wire(),
+            "673a69c06d46144ef6805a16a4eef01eca915e635d431c2c206e4f0a76b0feaa"
+        );
+        assert_eq!(
+            r.chunk_ids().of(b"hi
+"),
+            "7bd8011c7cee6c5e7e6a3daa784b6f6f3980b7a7828b349877e37b4c88764c43"
+        );
+    }
+
+    #[test]
     fn repository_format() {
         let d = tempfile::tempdir().unwrap();
         // new repositories use keyed ids and record it

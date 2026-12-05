@@ -368,7 +368,10 @@ else
 fi
 
 # Self-heal: a damaged chunk is removed by verification and uploaded again by the next backup.
-H=$(docker exec $P-agent sh -c 'apk add -q b3sum >/dev/null && b3sum /testdata/heal.bin' | cut -d' ' -f1)
+# the chunk id is keyed (repository format 2): derived from the repository key as in repo.rs
+K=$(docker exec -u 0 $P-server cat /data/keys/repo.key | tr -d '
+')
+H=$(docker exec -e K="$K" $P-agent sh -c 'apk add -q b3sum >/dev/null && printf %s "$K" | xxd -r -p | b3sum --derive-key "rbackup 2026-12 chunk id" --no-names | xxd -r -p | b3sum --keyed --no-names /testdata/heal.bin')
 docker exec -u 0 $P-server sh -c "f=/data/repo/chunks/\$(echo $H | cut -c1-2)/$H; test -f \$f && printf X | dd of=\$f bs=1 seek=100 conv=notrunc 2>/dev/null" || { echo "FAIL: test setup, chunk of heal.bin not found"; exit 1; }
 wait_maint() {
   sleep 3
