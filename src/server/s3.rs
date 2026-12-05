@@ -167,6 +167,11 @@ impl S3 {
 
     /// Send a signed request; returns (status, body).
     fn send(&self, method: &str, path: &str, query: &[(String, String)], body: &[u8]) -> Result<(u16, Vec<u8>)> {
+        self.send_etag(method, path, query, body).map(|(s, _, b)| (s, b))
+    }
+
+    /// Like `send`, plus the response's ETag header (multipart parts).
+    fn send_etag(&self, method: &str, path: &str, query: &[(String, String)], body: &[u8]) -> Result<(u16, String, Vec<u8>)> {
         let amz_date = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ").to_string();
         let payload = hex_sha256(body);
         let headers = [
@@ -204,8 +209,9 @@ impl S3 {
             .body(body.to_vec())?;
         let resp = self.http.run(req).with_context(|| format!("S3 {method} {path}"))?;
         let status = resp.status().as_u16();
+        let etag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         let body = resp.into_body().with_config().limit(1 << 30).read_to_vec()?;
-        Ok((status, body))
+        Ok((status, etag, body))
     }
 
     fn check(what: &str, (status, body): (u16, Vec<u8>)) -> Result<Vec<u8>> {
@@ -221,6 +227,24 @@ impl S3 {
     pub fn put(&self, key: &str, data: &[u8]) -> Result<()> {
         Self::check(&format!("PUT {key}"), self.send("PUT", &self.path(key), &[], data)?)?;
         Ok(())
+    }
+
+    /// Upload an object of unknown size: `write` streams into it (multipart above one part).
+    pub fn put_stream(&self, key: &str, write: &mut dyn FnMut(&mut dyn std::io::Write) -> Result<()>) -> Result<()> {
+        let mut m = Multipart {
+            s3: self,
+            key,
+            upload: None,
+            parts: vec![],
+            buf: Vec::new(),
+        };
+        let r = write(&mut m).and_then(|_| m.finish());
+        if r.is_err()
+            && let Some(id) = &m.upload
+        {
+            let _ = self.send("DELETE", &self.path(key), &[("uploadId".into(), id.clone())], b"");
+        }
+        r
     }
 
     pub fn get(&self, key: &str) -> Result<Vec<u8>> {
@@ -263,6 +287,90 @@ impl S3 {
             }
         }
         Ok(out)
+    }
+}
+
+/// Part size of multipart uploads. shortcut: 10000 parts cap an object at 640 GiB; raise the
+/// part size if exports of larger restore points are needed.
+const PART: usize = 64 << 20;
+
+struct Multipart<'a> {
+    s3: &'a S3,
+    key: &'a str,
+    upload: Option<String>,
+    parts: Vec<String>,
+    buf: Vec<u8>,
+}
+
+impl Multipart<'_> {
+    fn flush_part(&mut self) -> Result<()> {
+        let path = self.s3.path(self.key);
+        if self.upload.is_none() {
+            let body = S3::check(
+                "start upload",
+                self.s3.send("POST", &path, &[("uploads".into(), String::new())], b"")?,
+            )?;
+            let text = String::from_utf8_lossy(&body);
+            let id = tags(&text, "UploadId")
+                .first()
+                .map(|s| xml_unescape(s))
+                .context("no UploadId in reply")?;
+            self.upload = Some(id);
+        }
+        let n = self.parts.len() + 1;
+        let q = [
+            ("partNumber".to_string(), n.to_string()),
+            ("uploadId".to_string(), self.upload.clone().unwrap_or_default()),
+        ];
+        let (status, etag, body) = self.s3.send_etag("PUT", &path, &q, &self.buf)?;
+        S3::check(&format!("upload part {n}"), (status, body))?;
+        self.parts.push(etag);
+        self.buf.clear();
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        let Some(id) = self.upload.clone() else {
+            // fits one part: a plain PUT
+            return self.s3.put(self.key, &self.buf);
+        };
+        if !self.buf.is_empty() {
+            self.flush_part()?;
+        }
+        let mut xml = String::from("<CompleteMultipartUpload>");
+        for (i, e) in self.parts.iter().enumerate() {
+            xml += &format!(
+                "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>",
+                i + 1,
+                e.replace('&', "&amp;").replace('<', "&lt;")
+            );
+        }
+        xml += "</CompleteMultipartUpload>";
+        let body = S3::check(
+            "complete upload",
+            self.s3
+                .send("POST", &self.s3.path(self.key), &[("uploadId".into(), id)], xml.as_bytes())?,
+        )?;
+        // the reply can be 200 with an error document
+        let text = String::from_utf8_lossy(&body);
+        if let Some(code) = tags(&text, "Code").first() {
+            bail!("S3 complete upload: {code}");
+        }
+        Ok(())
+    }
+}
+
+impl std::io::Write for Multipart<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let n = data.len().min(PART - self.buf.len());
+        self.buf.extend_from_slice(&data[..n]);
+        if self.buf.len() == PART {
+            self.flush_part().map_err(std::io::Error::other)?;
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 

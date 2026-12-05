@@ -300,6 +300,7 @@ pub(crate) fn min_agent_version(kind: &str, p: &Value, keyed: bool) -> Option<&'
         "rotate" => Some("0.5.0"),
         // older agents ignore these: a dry run would restore, no_meta would set owners anyway,
         // and inherited ACLs would stay on files the backup recorded without ACLs
+        "restore" if p["resume"].as_bool() == Some(true) => Some("0.6.0"),
         "restore"
             if p["dry_run"].as_bool() == Some(true) || p["no_meta"].as_bool() == Some(true) || p["strip_acls"].as_bool() == Some(true) =>
         {

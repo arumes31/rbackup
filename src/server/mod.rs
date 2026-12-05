@@ -139,7 +139,7 @@ pub async fn run_server() -> Result<()> {
     reindex(&conn, &repo)?;
     // Jobs that were running when the server stopped will never report back.
     conn.execute(
-        "UPDATE jobs SET status='failed', error='server restarted while job was running', finished=?1 WHERE status='running' AND kind IN ('maintenance','verify','copy')",
+        "UPDATE jobs SET status='failed', error='server restarted while job was running', finished=?1 WHERE status='running' AND kind IN ('maintenance','verify','copy','export')",
         [db::now()],
     )?;
     let app = Arc::new(App {
@@ -391,6 +391,13 @@ async fn agent_poll(State(app): St, headers: HeaderMap, Query(q): Query<PollQ>) 
             )?;
             // This poll authenticated, so a rotation in flight is over (promoted or lost).
             c.execute("UPDATE hosts SET agent_key_hash_new=NULL WHERE name=?1", [&host])?;
+            // Restores the restart interrupts continue on their own (up to 3 times each).
+            let interrupted: Vec<(i64, String, String)> = c
+                .prepare(
+                    "SELECT id, params, user FROM jobs WHERE host=?1 AND status='running' AND kind='restore' AND coalesce(started, 0) < ?2",
+                )?
+                .query_map(params![host, began], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<_, _>>()?;
             // A restarted agent has forgotten whatever it was doing: do not wait 30 minutes for it.
             let n = c.execute(
                 "UPDATE jobs SET status='failed', error='agent restarted while the job was running', finished=?1, last_update=?1 WHERE host=?2 AND status='running' AND coalesce(started, 0) < ?3",
@@ -398,6 +405,11 @@ async fn agent_poll(State(app): St, headers: HeaderMap, Query(q): Query<PollQ>) 
             )?;
             if n > 0 {
                 eprintln!("{host}: agent restarted, {n} running jobs marked failed");
+            }
+            for (id, p, user) in interrupted {
+                if let Some(new) = resume_restore(&c, &host, id, &p, &user, 3)? {
+                    db::append_log(&c, id, &[format!("resumed as job {new}")])?;
+                }
             }
         }
     }
@@ -410,6 +422,21 @@ async fn agent_poll(State(app): St, headers: HeaderMap, Query(q): Query<PollQ>) 
             .execute("UPDATE hosts SET last_seen=?1 WHERE name=?2", params![db::now(), host])?;
     }
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Queue a restore that continues job `id` (skipping what it finished); None after
+/// `max_resumes` resumes of the same restore, for dry runs and for agents that cannot resume.
+pub fn resume_restore(c: &Connection, host: &str, id: i64, params_json: &str, user: &str, max_resumes: i64) -> Result<Option<i64>> {
+    let mut p: serde_json::Value = serde_json::from_str(params_json)?;
+    let resumes = p["resumes"].as_i64().unwrap_or(0);
+    let agent: String = c.query_row("SELECT coalesce(agent_version,'') FROM hosts WHERE name=?1", [host], |r| r.get(0))?;
+    if resumes >= max_resumes || p["dry_run"].as_bool() == Some(true) || crate::proto::version(&agent) < (0, 6, 0) {
+        return Ok(None);
+    }
+    p["resume"] = serde_json::json!(true);
+    p["resumes"] = serde_json::json!(resumes + 1);
+    p["resume_of"] = serde_json::json!(id);
+    Ok(Some(db::create_job(c, host, "restore", &p, user, None, None)?))
 }
 
 /// Bandwidth limit of a host right now: its first matching window, else its base limit.
@@ -538,6 +565,7 @@ fn dispatch(app: &App, host: &str, poll_began: i64) -> R<Option<Command>> {
             no_meta: p["no_meta"].as_bool().unwrap_or(false),
             strip_acls: p["strip_acls"].as_bool().unwrap_or(false),
             chunk_ids,
+            resume: p["resume"].as_bool().unwrap_or(false),
         },
         "dbrestore" => Command::DbRestore {
             job: id,

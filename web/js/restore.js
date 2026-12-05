@@ -60,6 +60,20 @@ async function versions(host, path) {
 const $dlgClose = () => document.querySelector("#dlg").close();
 
 // ---------- restore point browser (file-level restore) ----------
+// Write the folder (or the whole restore point) as an archive to a copy target, as a server job.
+async function exportDialog(host, id, path) {
+  const targets = await api("GET", "/api/copies");
+  if (!targets.length) throw new Error("Add a copy target under Settings → Copy backups first");
+  const t = el("select", {}, targets.map((c) => el("option", { value: c.name }, `${c.name} (${c.config.kind === "s3" ? "S3 " + c.config.s3.bucket : c.config.path})`)));
+  const fmt = el("select", {}, el("option", { value: "tar.zst" }, "tar.zst"), el("option", { value: "zip" }, "zip"));
+  dialog("Export " + (path === "/" ? "restore point" : path), [
+    el("p", { class: "muted" }, "Written unencrypted as exports/<host>-<restore point>-<folder>.<format> on the target. Copy backups leave the exports folder alone."),
+    field("Target", t), field("Format", fmt)], "Export", async () => {
+    const r = await api("POST", `/api/snapshots/${enc(host)}/${enc(id)}/export`, { target: t.value, path, fmt: fmt.value });
+    location.hash = "#/job/" + r.job;
+  });
+}
+
 export async function pageSnap(host, id, path) {
   const g = S.GEN;
   path = path || "/";
@@ -80,6 +94,7 @@ export async function pageSnap(host, id, path) {
     ["Copy to", [
       { icon: "download", label: "Folder .zip", off: !a, href: a ? dl(path, "zip") : null },
       { icon: "download", label: "Folder .tar.zst", off: !a, href: a ? dl(path) : null },
+      { icon: "download", label: "Export to copy target…", off: !a, on: () => act(() => exportDialog(host, id, path)) },
     ]],
     ["Navigate", [
       { icon: "up", label: "Up", off: !parts.length, href: parts.length ? href("/" + parts.slice(0, -1).join("/")) : null },

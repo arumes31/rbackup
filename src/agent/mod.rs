@@ -138,6 +138,7 @@ fn execute(c: &Client, cmd: &Command, rep: &mut Reporter) -> Result<serde_json::
             no_meta,
             strip_acls,
             chunk_ids,
+            resume,
         } => restore(
             c,
             *job,
@@ -149,6 +150,7 @@ fn execute(c: &Client, cmd: &Command, rep: &mut Reporter) -> Result<serde_json::
                 no_meta: *no_meta,
                 strip_acls: *strip_acls,
                 ids: ChunkIds::from_wire(chunk_ids)?,
+                resume: *resume,
             },
             rep,
         ),
@@ -205,6 +207,39 @@ mod tests {
         assert!(ex.for_include("/").matches("/mnt/usb1"));
         // an include of "/" overrides an exclude of "/"
         assert!(!Excludes::new(["/".to_string()]).for_include("/").matches("/etc"));
+    }
+
+    #[test]
+    fn resume_recognizes_finished_files() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("f");
+        fs::write(&p, b"hello").unwrap();
+        let mut e = meta_entry("/f", &fs::metadata(&p).unwrap(), 'f');
+        e.mtime = 1_700_000_000_123_456_789;
+        assert!(!already_restored(&p, &e), "mtime not set yet: an unfinished file");
+        set_meta(&p, &e, false, false, false);
+        assert!(already_restored(&p, &e));
+        e.size = 6;
+        assert!(!already_restored(&p, &e));
+        std::os::unix::fs::symlink("target", d.path().join("l")).unwrap();
+        let mut l = e.clone();
+        l.kind = 'l';
+        l.target = Some("target".into());
+        assert!(already_restored(&d.path().join("l"), &l));
+        l.target = Some("other".into());
+        assert!(!already_restored(&d.path().join("l"), &l));
+        assert!(!already_restored(&d.path().join("missing"), &e));
+    }
+
+    #[test]
+    fn load_progress_reports() {
+        let seen = std::sync::Mutex::new(vec![]);
+        let mut w = LoadProgress::new(Vec::new(), 10, |s| seen.lock().unwrap().push(s));
+        w.write_all(b"12345").unwrap();
+        w.write_all(b"67890").unwrap();
+        let v = seen.lock().unwrap();
+        assert_eq!(v.first().unwrap(), "loading: 0 of 0 MiB");
+        assert!(v.last().unwrap().contains("(100.0%)"), "{v:?}");
     }
 
     #[test]

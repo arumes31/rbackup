@@ -60,6 +60,23 @@ export function sparkline(values, { color = "var(--accent)", width = 120, height
     pts ? svg("polyline", { points: pts, fill: "none", stroke: color, "stroke-width": 1.5 }) : null);
 }
 
+// Restore points on a time axis: filled dots are full backups, rings increments, a dark ring
+// marks protected ones. Each dot is a link (href(snap)) with its time as tooltip.
+export function timeline(snaps, href) {
+  const W = 760, H = 46, L = 10, R = 10, y = 18;
+  const xs = snaps.map((s) => s.finished);
+  const lo = Math.min(...xs), hi = Math.max(...xs), span = Math.max(hi - lo, 1);
+  const x = (t) => L + ((t - lo) / span) * (W - L - R);
+  const f = timeFmt(xs), when = (t) => new Date(t * 1000).toLocaleString();
+  return svg("svg", { viewBox: `0 0 ${W} ${H}`, class: "timeline", role: "group", "aria-label": `Timeline of ${snaps.length} restore points` },
+    svg("line", { x1: L, x2: W - R, y1: y, y2: y, stroke: "var(--line)", "stroke-width": 2 }),
+    [...snaps].sort((a, b) => a.finished - b.finished).map((s) => svg("a", { href: href(s), "aria-label": `${s.kind === "full" ? "Full" : "Increment"} ${when(s.finished)}` },
+      svg("title", {}, document.createTextNode(`${s.kind === "full" ? "Full" : "Increment"} · ${when(s.finished)}${s.protected ? " · protected" : ""}`)),
+      svg("circle", { cx: x(s.finished), cy: y, r: s.kind === "full" ? 6 : 4.5, fill: s.kind === "full" ? "var(--accent)" : "var(--panel)",
+        stroke: s.protected ? "var(--ink)" : "var(--accent)", "stroke-width": s.protected ? 2.5 : 1.5 }))),
+    label(L, H - 4, f(lo)), label(W - R, H - 4, f(hi), "end"));
+}
+
 // x axis labels for unix times: dates, or date and time when the range is under three days.
 export function timeFmt(xs) {
   const span = Math.max(...xs) - Math.min(...xs);

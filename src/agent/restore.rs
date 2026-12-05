@@ -120,6 +120,18 @@ pub struct RestoreOpts<'a> {
     pub no_meta: bool,
     pub strip_acls: bool,
     pub ids: ChunkIds,
+    pub resume: bool,
+}
+
+/// A file or link at `dst` that an earlier, interrupted run of the same restore finished:
+/// restored files get the recorded size and mtime only after their last byte (temp + rename).
+pub(super) fn already_restored(dst: &Path, e: &Entry) -> bool {
+    let Ok(m) = dst.symlink_metadata() else { return false };
+    match e.kind {
+        'f' => m.is_file() && m.len() == e.size && nanos(m.mtime(), m.mtime_nsec()) == e.mtime,
+        'l' => m.file_type().is_symlink() && fs::read_link(dst).ok().as_deref() == e.target.as_deref().map(Path::new),
+        _ => false,
+    }
 }
 
 pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter) -> Result<serde_json::Value> {
@@ -143,6 +155,10 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
     }
     let started = Instant::now();
     let (mut files, mut skipped, mut errors, mut done, mut xattr_failed) = (0u64, 0u64, 0u64, 0u64, 0usize);
+    let mut resumed = 0u64;
+    if o.resume {
+        rep.log("resuming: files restored completely by the interrupted run are skipped");
+    }
     let mut dirs = vec![];
     for e in &entries {
         let mut dst = target_path(o.target, &e.path)?;
@@ -154,12 +170,31 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
             }
             'd' => {
                 fs::create_dir_all(&dst)?;
+                if o.resume {
+                    // temp files of the interrupted run (written, never renamed into place)
+                    for f in fs::read_dir(&dst).into_iter().flatten().flatten() {
+                        if f.file_name().to_string_lossy().starts_with(".rbackup-tmp-") {
+                            let _ = fs::remove_file(f.path());
+                        }
+                    }
+                }
                 dirs.push((dst.clone(), e));
                 Ok(true)
             }
             'l' | 'f' => {
                 if let Some(parent) = dst.parent() {
                     fs::create_dir_all(parent)?;
+                }
+                if o.resume {
+                    let done_at = if o.overwrite == "rename" {
+                        PathBuf::from(format!("{}.rbackup-restored", dst.display()))
+                    } else {
+                        dst.clone()
+                    };
+                    if already_restored(&done_at, e) {
+                        resumed += 1;
+                        return Ok(false);
+                    }
                 }
                 if dst.symlink_metadata().is_ok() {
                     match o.overwrite {
@@ -238,12 +273,17 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
     }
     rep.totals(0, done);
     rep.log(format!(
-        "restore finished: {files} files ({done} bytes), {skipped} skipped, {errors} errors"
+        "restore finished: {files} files ({done} bytes), {skipped} skipped{}, {errors} errors",
+        if resumed > 0 {
+            format!(" ({resumed} already restored by the interrupted run)")
+        } else {
+            String::new()
+        }
     ));
     if errors > 0 {
         bail!("{errors} entries failed to restore");
     }
-    Ok(serde_json::json!({"files": files, "skipped": skipped, "bytes": done}))
+    Ok(serde_json::json!({"files": files, "skipped": skipped, "resumed": resumed, "bytes": done}))
 }
 
 /// Dry run: what a restore with these options would do, without writing anything.
@@ -286,6 +326,53 @@ pub(super) fn restore_plan(entries: &[Entry], o: &RestoreOpts, rep: &mut Reporte
         "dry run: {new} new, {replace} overwritten, {rename} renamed copies, {skip} skipped, {bytes} bytes to write"
     ));
     Ok(serde_json::json!({"dry_run": true, "new": new, "overwrite": replace, "rename": rename, "skip": skip, "bytes": bytes}))
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Writer that reports "<done> of <total> MiB (<pct>), ~<eta> left" every 2 seconds.
+pub(super) struct LoadProgress<W: Write, F: Fn(String)> {
+    inner: W,
+    done: u64,
+    total: u64,
+    started: Instant,
+    last: Instant,
+    status: F,
+}
+
+impl<W: Write, F: Fn(String)> LoadProgress<W, F> {
+    pub(super) fn new(inner: W, total: u64, status: F) -> Self {
+        let now = Instant::now();
+        status(format!("loading: 0 of {} MiB", total >> 20));
+        LoadProgress {
+            inner,
+            done: 0,
+            total,
+            started: now,
+            last: now,
+            status,
+        }
+    }
+}
+
+impl<W: Write, F: Fn(String)> Write for LoadProgress<W, F> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.done += n as u64;
+        if self.last.elapsed() >= Duration::from_secs(2) || self.done == self.total {
+            self.last = Instant::now();
+            (self.status)(format!(
+                "loading: {} of {} MiB ({}){}",
+                self.done >> 20,
+                self.total >> 20,
+                pct(self.done, self.total),
+                eta(self.done, self.total, self.started)
+            ));
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -339,9 +426,13 @@ pub(super) fn db_restore(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
-    let mut stdin = child.stdin.take().context("no stdin")?;
-    let fed = fetch_file(c, e, &mut stdin, None, &mut 0, Some(rep.live.as_ref()), ids);
-    drop(stdin);
+    let stdin = child.stdin.take().context("no stdin")?;
+    let mut w = LoadProgress::new(stdin, e.size, rep.status_setter());
+    let fed = fetch_file(c, e, &mut w, None, &mut 0, Some(rep.live.as_ref()), ids);
+    drop(w);
+    if fed.is_ok() {
+        rep.tick("all data sent; waiting for the database to finish loading".into(), 0, e.size)?;
+    }
     let out = child.wait_with_output()?;
     fed?;
     let err = String::from_utf8_lossy(&out.stderr);

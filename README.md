@@ -165,7 +165,7 @@ The UI is laid out like a backup console. Views update live: the server pushes a
 - **Restore wizards:** file restore goes through restore point → target → options → summary. Database restore goes through dump → target → typed confirmation → summary.
 - **Enroll command:** uses `RBACKUP_AGENT_URL`, or `http://$RBACKUP_LISTEN` when that is not a wildcard address. Agents can then enroll even when the UI is opened through a reverse proxy with SSO in front.
 - **Host pages:**
-  - restore points, with protect, compare (diff) and delete;
+  - restore points on a timeline (full backups filled, increments as rings, protected ones outlined; each dot opens its restore point) and in a grid with protect, compare (diff) and delete;
   - jobs;
   - configuration: schedule, time zone, retention, full-backup day, includes/excludes, stop-during-backup, pause;
   - detected databases.
@@ -177,7 +177,8 @@ The UI is laid out like a backup console. Views update live: the server pushes a
   - restore selected paths to the original location or an alternate directory, on the same host or another one, with an overwrite policy; optionally without owner/permissions/extended attributes, or as a dry run that only lists what would happen. Progress shows bytes, percentage and time left;
   - load a DB dump into a container or native service, after a typed confirmation; a per-database dump restores one database (which must exist) or a single table of it. The agent first checks that the server has every chunk of the dump, so a damaged dump is refused before anything is dropped or loaded.
   - single files download with HTTP range support, so interrupted downloads resume (`curl -C -`); folder archives are generated on the fly and are not resumable.
-- **Sessions:** live log and progress, stop. Backups show bytes read and uploaded with their rates, and how many files were unchanged, resumed, new, changed or deleted.
+  - **Export to copy target** writes the folder, or the whole restore point, as `.tar.zst` or `.zip` to a copy target (directory or S3, multipart for large archives) as a server job: `exports/<host>-<restore point>-<folder>.<format>`. Exports are not encrypted; copy backups leave the `exports/` folder alone.
+- **Sessions:** live log and progress, stop. A file restore interrupted by an agent restart continues on its own (up to three times); a failed or stopped one has **Resume**. Both skip files the interrupted run restored completely (same size and modification time; files get those only after their last byte). Database loads show the bytes sent, the percentage and the time left. Backups show bytes read and uploaded with their rates, and how many files were unchanged, resumed, new, changed or deleted.
 - **Health:** maintenance runs, test restores, alerts, "verify now" (refused while a maintenance run is active), a forecast of when the backup disk is full (from the daily free-space samples of the last 30 days; also in the status bar below 60 days), packed chunks and damaged chunks waiting to be re-uploaded.
 - **Settings:** defaults, SMTP with a test mail, users (admin / viewer), repository key export (re-asks for the password), audit log.
 

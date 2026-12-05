@@ -83,13 +83,13 @@ impl TargetConfig {
     }
 }
 
-enum Backend {
+pub enum Backend {
     Dir(PathBuf),
     S3(Box<S3>),
 }
 
 impl Backend {
-    fn open(cfg: &TargetConfig) -> Result<Backend> {
+    pub fn open(cfg: &TargetConfig) -> Result<Backend> {
         Ok(match cfg.kind.as_str() {
             "path" => {
                 let p = PathBuf::from(&cfg.path);
@@ -132,6 +132,30 @@ impl Backend {
                 Ok(())
             }
             Backend::S3(s) => s.put(rel, data),
+        }
+    }
+
+    /// Write a file of unknown size (an export archive): atomically in a directory, multipart on S3.
+    pub fn put_stream(&self, rel: &str, write: &mut dyn FnMut(&mut dyn std::io::Write) -> Result<()>) -> Result<()> {
+        match self {
+            Backend::Dir(root) => {
+                let dst = root.join(rel);
+                let dir = dst.parent().context("no parent")?;
+                fs::create_dir_all(dir)?;
+                let tmp = dir.join(format!(".tmp-{}", rand::random::<u64>()));
+                let r = (|| {
+                    let mut f = std::io::BufWriter::new(fs::File::create(&tmp)?);
+                    write(&mut f)?;
+                    f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+                    fs::rename(&tmp, &dst)?;
+                    Ok(())
+                })();
+                if r.is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+                r
+            }
+            Backend::S3(s) => s.put_stream(rel, write),
         }
     }
 

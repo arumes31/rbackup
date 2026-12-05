@@ -309,6 +309,105 @@ pub(super) async fn snap_download(
     Ok(resp)
 }
 
+#[derive(Deserialize)]
+pub(super) struct ExportReq {
+    target: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    fmt: String,
+}
+
+/// Counts the bytes written through it.
+struct Count<W>(W, u64);
+
+impl<W: std::io::Write> std::io::Write for Count<W> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        let n = self.0.write(b)?;
+        self.1 += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// Write a restore point (or a folder of it) as tar.zst / zip to a copy target, as a server job.
+pub(super) async fn snap_export(
+    State(app): St,
+    u: User,
+    Path((host, id)): Path<(String, String)>,
+    Json(r): Json<ExportReq>,
+) -> R<Json<Value>> {
+    u.admin()?;
+    let cfg = super::super::copy::load_target(&app, &r.target).map_err(|e| err(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    let s = load(&app, host.clone(), id.clone()).await?;
+    let path = if r.path.is_empty() { "/".to_string() } else { r.path.clone() };
+    let sel = select_entries(&s, std::slice::from_ref(&path));
+    if sel.is_empty() {
+        return Err(err(StatusCode::NOT_FOUND, "path not in snapshot"));
+    }
+    let zip = r.fmt == "zip";
+    let name = path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("root");
+    let key: String = format!("{host}-{id}-{name}.{}", if zip { "zip" } else { "tar.zst" })
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' })
+        .collect();
+    let key = format!("exports/{key}");
+    let job = {
+        let c = app.db();
+        let p = json!({"src_host": host, "snapshot": id, "path": path, "fmt": if zip { "zip" } else { "tar.zst" }, "target": r.target, "key": key});
+        let job = db::create_job(&c, "-", "export", &p, &u.name, None, None)?;
+        c.execute("UPDATE jobs SET status='running', started=?1 WHERE id=?2", params![db::now(), job])?;
+        db::audit(&c, &u.name, "export", &format!("{host}/{id}:{path} -> {}", r.target));
+        job
+    };
+    let a = app.clone();
+    tokio::spawn(async move {
+        let a2 = a.clone();
+        let res = tokio::task::spawn_blocking(move || -> Result<Value> {
+            let log = |s: String| {
+                let _ = db::append_log(&a2.db(), job, &[s]);
+            };
+            let t = super::super::copy::Backend::open(&cfg)?;
+            // GC skips while this is held: the chunks being read stay
+            let _gc = a2.copy_lock.lock().unwrap_or_else(|p| p.into_inner());
+            log(format!("exporting {path} ({} entries) to {} as {key}", sel.len(), r.target));
+            let (mut sel, mut bytes) = (Some(sel), 0u64);
+            t.put_stream(&key, &mut |w| {
+                let mut c = Count(w, 0);
+                write_archive(a2.repo.clone(), sel.take().unwrap_or_default(), path.clone(), zip, &mut c)?;
+                bytes = c.1;
+                Ok(())
+            })?;
+            log(format!("done: {} MiB written", bytes >> 20));
+            Ok(json!({"key": key, "bytes": bytes}))
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("export panicked: {e}")));
+        let c = a.db();
+        let (status, error, result) = match &res {
+            Ok(v) => ("success", String::new(), v.to_string()),
+            Err(e) => ("failed", format!("{e:#}"), String::new()),
+        };
+        if !error.is_empty() {
+            let _ = db::append_log(&c, job, &[format!("PROBLEM: {error}")]);
+        }
+        let _ = c.execute(
+            "UPDATE jobs SET status=?1, finished=?2, error=?3, result=?4, bytes_read=?5 WHERE id=?6",
+            params![
+                status,
+                db::now(),
+                error,
+                result,
+                res.as_ref().map_or(0, |v| v["bytes"].as_i64().unwrap_or(0)),
+                job
+            ],
+        );
+    });
+    Ok(Json(json!({"job": job})))
+}
+
 pub(super) async fn snap_diff(
     State(app): St,
     _u: User,

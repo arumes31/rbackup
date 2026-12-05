@@ -425,6 +425,16 @@ J=$(capi POST /api/copies/s3/run | docker exec -i $P-cli jq .job)
 [ "$(wait_done $J)" = success ] && job_field $J .log | grep -q "done: 0 files" || { job_field $J .log | tail -5; echo "FAIL: unchanged repository copied again"; exit 1; }
 echo "copy backups ok ($N restore points in both copies)"
 
+echo "== export a restore point to S3 (multipart: > 64 MiB)"
+for id in $(capi GET /api/hosts/testhost/snapshots | docker exec -i $P-cli jq -r '.[].id'); do
+  capi GET "/api/snapshots/testhost/$id/ls?path=/testdata/c1" >/dev/null 2>&1 && break
+done
+J=$(capi POST /api/snapshots/testhost/$id/export -d '{"target":"s3","path":"/testdata/c1"}' | docker exec -i $P-cli jq .job)
+[ "$(wait_done $J)" = success ] || { job_field $J '.error, .log' | tail -20; echo "FAIL: export"; exit 1; }
+X=$(s3cli "aws --endpoint-url http://$P-s3:8333 s3 ls s3://rbk/site1/exports/testhost-$id-c1.tar.zst" | awk '{print $3}')
+[ "${X:-0}" -gt $((64 << 20)) ] || { echo "FAIL: export is ${X:-missing} bytes"; exit 1; }
+echo "export ok ($((X >> 20)) MiB in S3)"
+
 # Browser tests of the web UI (wizards, grid, roles) against this environment.
 here=$(cd "$(dirname "$0")/.." && (pwd -W 2>/dev/null || pwd))
 MSYS_NO_PATHCONV=1 docker run --rm --network $NET --ipc=host -v "$here/tests/ui:/src:ro" -e BASE_URL=http://$P-server:8470 \

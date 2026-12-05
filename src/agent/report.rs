@@ -90,6 +90,11 @@ impl Reporter {
         eprintln!("job {}: {s}", self.job);
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).log.push(s);
     }
+    /// Status setter usable while the job thread is busy elsewhere (e.g. inside a writer).
+    pub(super) fn status_setter(&self) -> impl Fn(String) + use<> {
+        let p = self.pending.clone();
+        move |s| p.lock().unwrap_or_else(|e| e.into_inner()).status = s
+    }
     /// Time to refresh the status text (formatting it for every file would be wasted work).
     pub(super) fn due(&self) -> bool {
         self.last.elapsed() >= Duration::from_secs(2)

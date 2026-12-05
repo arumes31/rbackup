@@ -29,6 +29,9 @@ pub enum Command {
         /// chunk id key (`ChunkIds::to_wire`), "" = plain ids
         #[serde(default)]
         chunk_ids: String,
+        /// continue an interrupted restore: files already restored identically are skipped
+        #[serde(default)]
+        resume: bool,
     },
     /// Load a database dump (entries endpoint returns exactly one file) into a container
     /// ("" = native service on the host).

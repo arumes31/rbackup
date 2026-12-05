@@ -1,6 +1,6 @@
 import { SEL, render, el, icon, statusIcon, kind, st, api, toast, act, fmtBytes, fmtTime, ago, now, dur, isAdmin, snapId, enc, active, jst, secs, nextRun, outdated, healthText, skewed, autoRefresh, field, card, lines, unlines, stopRefresh, dashboard, S } from "./core.js";
 import { ribbon, renderNav, dialog, grid, stopJob, hostRibbon, splitView, bulk, setPaused } from "./ui.js";
-import { lineChart, timeFmt } from "./charts.js";
+import { lineChart, timeFmt, timeline } from "./charts.js";
 import { dayOf } from "./util.js";
 
 // Hosts ticked on the home grid for bulk actions.
@@ -151,6 +151,8 @@ export async function pageJob(id) {
   if (g !== S.GEN) return;
   ribbon([["Session", [
     { icon: "stop", label: "Stop", off: !isAdmin() || !active(j), on: () => stopJob(j.id) },
+    { icon: "retry", label: "Resume", off: !isAdmin() || j.kind !== "restore" || !["failed", "cancelled"].includes(j.status),
+      on: async () => { const r = await act(() => api("POST", `/api/jobs/${j.id}/resume`), "Restore resumed: completed files are skipped"); if (r) location.hash = "#/job/" + r.job; } },
     { icon: "host", label: "Show job", off: j.host === "-", href: j.host !== "-" ? "#/host/" + enc(j.host) : null },
     { icon: "history", label: "History", href: "#/history" },
   ]]]);
@@ -239,7 +241,7 @@ export async function hostJobs(name) {
 
 export async function hostSnapshots(name) {
   const snaps = await api("GET", `/api/hosts/${enc(name)}/snapshots`);
-  return grid(snaps, [
+  return el("div", {}, snaps.length > 1 ? timeline(snaps, (sn) => `#/snap/${enc(name)}/${enc(sn.id)}?/`) : null, grid(snaps, [
     ["Restore point", (sn) => el("a", { class: "nm", href: `#/snap/${enc(name)}/${enc(sn.id)}?/` }, icon(sn.kind === "full" ? "full" : "restore"), snapId(sn.id))],
     ["Type", (sn) => (sn.kind === "full" ? "Full" : "Increment")],
     ["Duration", (sn) => dur(sn.started, sn.finished), null, (sn) => sn.finished - sn.started],
@@ -254,7 +256,7 @@ export async function hostSnapshots(name) {
         snaps[i + 1] ? el("button", { class: "icon", title: "Compare with the previous restore point", "aria-label": "Compare", onclick: () => (location.hash = `#/diff/${enc(name)}/${enc(snaps[i + 1].id)}/${enc(sn.id)}`) }, icon("compare")) : null,
         isAdmin() ? el("button", { class: "icon", title: "Delete this restore point", "aria-label": "Delete", onclick: () => confirmDelete(name, sn.id) }, icon("trash")) : null);
     }],
-  ], { id: "snaps", key: (sn) => sn.id, open: (sn) => (location.hash = `#/snap/${enc(name)}/${enc(sn.id)}?/`), onSelect: () => {}, empty: "No restore points yet." });
+  ], { id: "snaps", key: (sn) => sn.id, open: (sn) => (location.hash = `#/snap/${enc(name)}/${enc(sn.id)}?/`), onSelect: () => {}, empty: "No restore points yet." }));
 }
 
 export function confirmDelete(name, id) {
