@@ -30,6 +30,7 @@ check() { # image, install command
     || { echo "FAIL: package does not install on $1"; exit 1; }
 }
 check debian:stable-slim 'dpkg -i /d/rbackup_*_amd64.deb >/dev/null && test -f /usr/lib/systemd/system/rbackup-agent.service'
-check fedora:latest 'rpm -i /d/rbackup-*.x86_64.rpm && test -f /usr/lib/systemd/system/rbackup-agent.service'
+# unsigned packages: current rpm refuses them without --nosignature
+check fedora:latest 'rpm -i --nosignature /d/rbackup-*.x86_64.rpm && test -f /usr/lib/systemd/system/rbackup-agent.service'
 check alpine:3.22 'apk add -q --allow-untrusted /d/rbackup_*_x86_64.apk && test -x /etc/init.d/rbackup-agent'
 echo "packages ok (Debian, Fedora, Alpine)"

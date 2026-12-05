@@ -63,10 +63,11 @@ SERVER_SSH=<server ssh alias> SERVER_URL=http://<private address>:8470 scripts/d
 
 Without ssh, install a package on the host instead (built by CI as the `packages` artifact, or
 locally with `scripts/packages.sh`): `.deb`, `.rpm` and `.apk` for amd64 and arm64 put the binary in
-`/usr/bin/rbackup` and the agent service in place, not yet enabled:
+`/usr/bin/rbackup` and the agent service in place, not yet enabled. The packages are not signed
+(hence `--nosignature` and `--allow-untrusted`); check them against the CI artifact:
 
 ```sh
-sudo dpkg -i rbackup_*_amd64.deb            # or: rpm -i rbackup-*.rpm / apk add --allow-untrusted rbackup_*.apk
+sudo dpkg -i rbackup_*_amd64.deb            # or: rpm -i --nosignature rbackup-*.rpm / apk add --allow-untrusted rbackup_*.apk
 sudo rbackup enroll http://<server>:8470 <token>   # token: Add host in the UI, or rbackup host-add
 sudo systemctl enable --now rbackup-agent   # Alpine: rc-update add rbackup-agent && rc-service rbackup-agent start
 ```
