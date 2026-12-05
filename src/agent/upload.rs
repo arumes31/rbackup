@@ -2,7 +2,7 @@
 //! compression and uploads in a few worker threads (high-latency links stay busy).
 
 use super::Client;
-use crate::repo::hash_hex;
+use crate::repo::{ChunkIds, hash_hex};
 use anyhow::{Result, anyhow};
 use std::collections::HashSet;
 use std::fs;
@@ -134,6 +134,8 @@ pub struct Uploader {
     workers: Vec<std::thread::JoinHandle<()>>,
     /// first worker error: every later add/flush fails too, so the snapshot is never sent
     failed: Option<String>,
+    /// how chunk ids are computed (keyed from repository format 2 on)
+    pub ids: ChunkIds,
 }
 
 impl Uploader {
@@ -172,6 +174,7 @@ impl Uploader {
             finished: 0,
             workers,
             failed: None,
+            ids: ChunkIds::Plain,
         }
     }
 
@@ -266,7 +269,7 @@ impl Uploader {
             let ch = ch.map_err(|e| anyhow!("read: {e:?}"))?;
             hasher.update(&ch.data);
             size += ch.data.len() as u64;
-            let h = hash_hex(&ch.data);
+            let h = self.ids.of(&ch.data);
             self.add(&h, ch.data)?;
             chunks.push(h);
         }
@@ -279,7 +282,7 @@ impl Uploader {
         let mut chunks = vec![];
         for c in fastcdc::v2020::FastCDC::new(data, MIN_CHUNK, AVG_CHUNK, MAX_CHUNK) {
             let part = &data[c.offset..c.offset + c.length];
-            let h = hash_hex(part);
+            let h = self.ids.of(part);
             self.add(&h, part.to_vec())?;
             chunks.push(h);
         }

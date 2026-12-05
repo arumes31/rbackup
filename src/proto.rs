@@ -6,26 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
-    Backup {
-        job: i64,
-        snapshot_id: String,
-        full: bool,
-        includes: Vec<String>,
-        excludes: Vec<String>,
-        stop_services: Vec<String>,
-        /// upload limit in kbit/s, 0 = unlimited
-        #[serde(default)]
-        bwlimit_kbit: u64,
-        /// do not descend into other mounted filesystems below an include
-        #[serde(default)]
-        one_fs: bool,
-        /// read from a btrfs/ZFS/LVM snapshot of each filesystem where possible
-        #[serde(default)]
-        fs_snapshot: bool,
-        /// also dump each Postgres database on its own (pg_dump -Fc) for selective restores
-        #[serde(default)]
-        per_db_dumps: bool,
-    },
+    Backup(BackupJob),
     /// Restore entries (fetched from /api/agent/job/<job>/entries) below `target`
     /// ("" = original location). overwrite: skip | overwrite | rename
     Restore {
@@ -45,6 +26,9 @@ pub enum Command {
         /// the backup recorded ACLs: remove ACLs a restored file inherits that it did not have
         #[serde(default)]
         strip_acls: bool,
+        /// chunk id key (`ChunkIds::to_wire`), "" = plain ids
+        #[serde(default)]
+        chunk_ids: String,
     },
     /// Load a database dump (entries endpoint returns exactly one file) into a container
     /// ("" = native service on the host).
@@ -57,6 +41,8 @@ pub enum Command {
         database: String,
         #[serde(default)]
         table: String,
+        #[serde(default)]
+        chunk_ids: String,
     },
     Detect {
         job: i64,
@@ -74,7 +60,7 @@ pub enum Command {
 impl Command {
     pub fn job(&self) -> i64 {
         match self {
-            Command::Backup { job, .. }
+            Command::Backup(BackupJob { job, .. })
             | Command::Restore { job, .. }
             | Command::DbRestore { job, .. }
             | Command::Detect { job }
@@ -82,6 +68,32 @@ impl Command {
             | Command::RotateKey { job, .. } => *job,
         }
     }
+}
+
+/// A backup run. Serialized like a struct variant of `Command` (same wire format as before).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct BackupJob {
+    pub job: i64,
+    pub snapshot_id: String,
+    pub full: bool,
+    pub includes: Vec<String>,
+    pub excludes: Vec<String>,
+    pub stop_services: Vec<String>,
+    /// upload limit in kbit/s, 0 = unlimited
+    #[serde(default)]
+    pub bwlimit_kbit: u64,
+    /// do not descend into other mounted filesystems below an include
+    #[serde(default)]
+    pub one_fs: bool,
+    /// read from a btrfs/ZFS/LVM snapshot of each filesystem where possible
+    #[serde(default)]
+    pub fs_snapshot: bool,
+    /// also dump each Postgres database on its own (pg_dump -Fc) for selective restores
+    #[serde(default)]
+    pub per_db_dumps: bool,
+    /// chunk id key (`ChunkIds::to_wire`), "" = plain ids (repository format 1)
+    #[serde(default)]
+    pub chunk_ids: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

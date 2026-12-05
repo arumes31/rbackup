@@ -13,6 +13,7 @@ pub(super) fn fetch_file(
     limit: Option<&upload::Limiter>,
     done: &mut u64,
     live: Option<&upload::Live>,
+    ids: ChunkIds,
 ) -> Result<()> {
     let mut hasher = blake3::Hasher::new();
     for h in &e.chunks {
@@ -21,7 +22,7 @@ pub(super) fn fetch_file(
             l.take(z.len());
         }
         let data = zstd::decode_all(&z[..])?;
-        if hash_hex(&data) != *h {
+        if ids.of(&data) != *h {
             bail!("chunk {h} corrupt in transit");
         }
         hasher.update(&data);
@@ -118,6 +119,7 @@ pub struct RestoreOpts<'a> {
     pub dry_run: bool,
     pub no_meta: bool,
     pub strip_acls: bool,
+    pub ids: ChunkIds,
 }
 
 pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter) -> Result<serde_json::Value> {
@@ -170,10 +172,10 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
                     let f = fs::File::create(&tmp)?;
                     let written = if e.sparse {
                         let mut w = fsx::SparseWriter::new(f);
-                        fetch_file(c, e, &mut w, limit.as_deref(), &mut done, Some(&*live)).and_then(|_| Ok(w.finish()?))
+                        fetch_file(c, e, &mut w, limit.as_deref(), &mut done, Some(&*live), o.ids).and_then(|_| Ok(w.finish()?))
                     } else {
                         let mut f = f;
-                        fetch_file(c, e, &mut f, limit.as_deref(), &mut done, Some(&*live)).map(|_| f)
+                        fetch_file(c, e, &mut f, limit.as_deref(), &mut done, Some(&*live), o.ids).map(|_| f)
                     };
                     match written {
                         Ok(f) => f.sync_all()?,
@@ -283,6 +285,7 @@ pub(super) fn restore_plan(entries: &[Entry], o: &RestoreOpts, rep: &mut Reporte
     Ok(serde_json::json!({"dry_run": true, "new": new, "overwrite": replace, "rename": rename, "skip": skip, "bytes": bytes}))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn db_restore(
     c: &Client,
     job: i64,
@@ -290,6 +293,7 @@ pub(super) fn db_restore(
     container: &str,
     database: &str,
     table: &str,
+    ids: ChunkIds,
     rep: &mut Reporter,
 ) -> Result<serde_json::Value> {
     let entries = fetch_entries(c, job)?;
@@ -333,7 +337,7 @@ pub(super) fn db_restore(
         .stderr(Stdio::piped())
         .spawn()?;
     let mut stdin = child.stdin.take().context("no stdin")?;
-    let fed = fetch_file(c, e, &mut stdin, None, &mut 0, Some(rep.live.as_ref()));
+    let fed = fetch_file(c, e, &mut stdin, None, &mut 0, Some(rep.live.as_ref()), ids);
     drop(stdin);
     let out = child.wait_with_output()?;
     fed?;

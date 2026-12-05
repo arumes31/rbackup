@@ -69,7 +69,7 @@ Before running it yourself, see [Adapting to your environment](#adapting-to-your
 
 - **Server**: a Docker container that keeps its data (repository and SQLite) and the repository key in two host directories. The web UI and API listen on a private (VPN) address only.
 - **Agent**: a static binary run by systemd or OpenRC on each host, for x86_64 and aarch64. It dials out to the server and long-polls for commands from a closed set: backup, restore, DB reload, detect, update, key rotation. Hosts need no open ports. It runs at the lowest CPU and idle I/O priority (set by the agent itself, so OpenRC hosts get it too).
-- **Data path**: the agent splits files into content-defined chunks (FastCDC, about 1 MiB), hashes them with BLAKE3 and uploads only chunks the server doesn't have yet, zstd-compressed. Existence checks, compression and uploads run in three worker threads; data that does not compress (media, archives) is stored with the fastest zstd level. The server re-checks each hash, encrypts the chunk with XChaCha20-Poly1305 and stores it under `repo/chunks/`; chunks smaller than 64 KiB (typically small files) are appended to pack files under `repo/packs/` to keep the file count down. Small chunk files of older repositories are moved into packs by the next maintenance run. **Repositories with packs cannot be read by versions before 0.5.0.** Snapshot manifests are stored encrypted under `repo/snapshots/<host>/`.
+- **Data path**: the agent splits files into content-defined chunks (FastCDC, about 1 MiB), hashes them with BLAKE3 and uploads only chunks the server doesn't have yet, zstd-compressed. Existence checks, compression and uploads run in three worker threads; data that does not compress (media, archives) is stored with the fastest zstd level. Chunk IDs are keyed BLAKE3 hashes (the key is derived from the repository key and handed to the agents with each job), so the chunk file names do not reveal whether a known file is stored. The server re-checks each ID, encrypts the chunk with XChaCha20-Poly1305 and stores it under `repo/chunks/`; chunks smaller than 64 KiB (typically small files) are appended to pack files under `repo/packs/` to keep the file count down. Small chunk files of older repositories are moved into packs by the next maintenance run. **Repositories with packs cannot be read by versions before 0.5.0.** Snapshot manifests are stored encrypted under `repo/snapshots/<host>/`.
 - **Backup types**:
   - Incremental (daily): files whose size, mtime, ctime and inode are unchanged reuse their previous chunk lists. The agent keeps the last committed manifest in `/var/lib/rbackup`, so the server sends it only when it is no longer the newest.
   - Full (weekly, Sunday by default): every file is read and hashed again.
@@ -88,6 +88,17 @@ Before running it yourself, see [Adapting to your environment](#adapting-to-your
 - **Retention**: the 14 newest restore points per host, configurable per host. Protected restore points are never pruned and count towards the limit; the newest unprotected one is always kept, even when protected ones fill the limit. Data no longer referenced is removed by the daily maintenance GC.
 - **Retention lock**: restore points younger than 7 days cannot be deleted, neither by retention nor by an admin in the UI, so a stolen admin login cannot wipe the recent backups. It is set only on the server (`RBACKUP_RETENTION_LOCK_DAYS`, 0 = off).
 - **Schedule**: daily at 05:00 in the configured time zone (UTC by default), with a 0–15 minute random offset per host and at most 3 hosts at a time. If the agent is offline, the job is retried until 09:00 and then marked *missed*.
+
+### Upgrading to 0.6.0: keyed chunk IDs
+
+Repositories created by 0.6.0 use keyed chunk IDs from the start. Older repositories keep plain BLAKE3 IDs until you
+press **Health → Migrate chunk IDs**:
+
+1. Update the server, then every agent (agents before 0.6.0 cannot back up or restore from a keyed repository; the server refuses those jobs with a message to update).
+2. Start the migration. It stores every chunk again under its keyed ID, rewrites every restore point and finally removes the old chunks, so it needs free space of about the repository's size. Backups and restores wait in the queue while it runs (a day's backup can be marked missed if it runs past the retry window).
+3. It resumes by itself after a server restart. Restore points stay readable (also by `dr-restore`) at every step.
+
+The repository's format is recorded in `repo/format` (`1` plain, `1to2` migrating, `2` keyed). **Repositories in format 2 cannot be read by versions before 0.6.0.**
 
 ## Database consistency
 

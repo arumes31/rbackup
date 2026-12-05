@@ -227,8 +227,10 @@ pub(super) struct RunReq {
 
 /// Oldest agent that understands a job. Older agents ignore unknown fields (a dry-run restore
 /// would really restore) and cannot parse unknown commands, so such jobs are refused up front.
-pub(crate) fn min_agent_version(kind: &str, p: &Value) -> Option<&'static str> {
+/// `keyed`: the repository uses keyed chunk ids, which agents before 0.6.0 cannot compute.
+pub(crate) fn min_agent_version(kind: &str, p: &Value, keyed: bool) -> Option<&'static str> {
     match kind {
+        "backup" | "restore" | "dbrestore" if keyed => Some("0.6.0"),
         "rotate" => Some("0.5.0"),
         // older agents ignore these: a dry run would restore, no_meta would set owners anyway,
         // and inherited ACLs would stay on files the backup recorded without ACLs
@@ -242,8 +244,8 @@ pub(crate) fn min_agent_version(kind: &str, p: &Value) -> Option<&'static str> {
     }
 }
 
-pub(super) fn agent_supports(host: &str, have: &str, kind: &str, p: &Value) -> R<()> {
-    if let Some(min) = min_agent_version(kind, p)
+pub(super) fn agent_supports(host: &str, have: &str, kind: &str, p: &Value, keyed: bool) -> R<()> {
+    if let Some(min) = min_agent_version(kind, p, keyed)
         && crate::proto::version(have) < crate::proto::version(min)
     {
         return Err(err(
@@ -266,7 +268,7 @@ pub(super) fn queue(app: &App, u: &User, host: &str, kind: &str, p: Value) -> R<
     let Some(agent_version) = agent else {
         return Err(err(StatusCode::BAD_REQUEST, "host has no enrolled agent"));
     };
-    agent_supports(host, agent_version.as_deref().unwrap_or(""), kind, &p)?;
+    agent_supports(host, agent_version.as_deref().unwrap_or(""), kind, &p, app.repo.chunk_ids().keyed())?;
     let id = db::create_job(&c, host, kind, &p, &u.name, None, None)?;
     db::audit(&c, &u.name, kind, &format!("{host} job {id} {p}"));
     Ok(Json(json!({"job": id})))

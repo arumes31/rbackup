@@ -81,6 +81,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/jobs/{id}/cancel", post(job_cancel))
         .route("/api/health", get(health))
         .route("/api/health/verify", post(health_verify))
+        .route("/api/health/migrate", post(health_migrate))
         .route("/api/settings", get(settings_get).put(settings_put))
         .route("/api/settings/test-mail", post(test_mail))
         .route("/api/users", get(users).post(user_add))
@@ -277,13 +278,18 @@ mod tests {
 
     #[test]
     fn old_agents_get_no_jobs_they_misunderstand() {
-        assert!(agent_supports("h", "0.4.0", "rotate", &json!({})).is_err());
-        assert!(agent_supports("h", "", "rotate", &json!({})).is_err());
-        assert!(agent_supports("h", "0.5.0", "rotate", &json!({})).is_ok());
-        assert!(agent_supports("h", "0.4.0", "backup", &json!({})).is_ok());
+        assert!(agent_supports("h", "0.4.0", "rotate", &json!({}), false).is_err());
+        assert!(agent_supports("h", "", "rotate", &json!({}), false).is_err());
+        assert!(agent_supports("h", "0.5.0", "rotate", &json!({}), false).is_ok());
+        assert!(agent_supports("h", "0.4.0", "backup", &json!({}), false).is_ok());
         // an old agent ignores dry_run and would really restore
-        assert!(agent_supports("h", "0.4.0", "restore", &json!({"dry_run": true})).is_err());
-        assert!(agent_supports("h", "0.4.0", "restore", &json!({"dry_run": false})).is_ok());
+        assert!(agent_supports("h", "0.4.0", "restore", &json!({"dry_run": true}), false).is_err());
+        assert!(agent_supports("h", "0.4.0", "restore", &json!({"dry_run": false}), false).is_ok());
+        // keyed chunk ids need 0.6.0 for every job that touches chunks
+        assert!(agent_supports("h", "0.5.2", "backup", &json!({}), true).is_err());
+        assert!(agent_supports("h", "0.5.2", "dbrestore", &json!({}), true).is_err());
+        assert!(agent_supports("h", "0.6.0", "backup", &json!({}), true).is_ok());
+        assert!(agent_supports("h", "0.5.2", "detect", &json!({}), true).is_ok());
     }
 
     #[test]

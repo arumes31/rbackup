@@ -16,8 +16,9 @@ use report::*;
 pub use restore::*;
 pub use update::*;
 
+use crate::proto::BackupJob;
 use crate::proto::{Command, DbInfo, Enroll, EnrollReply, Finish, Health, Progress, ProgressReply};
-use crate::repo::{Entry, Snapshot, hash_hex};
+use crate::repo::{ChunkIds, Entry, Snapshot};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{HashMap, HashSet};
@@ -112,39 +113,22 @@ pub fn run_agent() -> Result<()> {
 
 /// Command for the log, without secrets (the rotated key).
 fn describe(cmd: &Command) -> String {
-    match cmd {
-        Command::RotateKey { job, .. } => format!("RotateKey {{ job: {job}, key: <redacted> }}"),
-        other => format!("{other:?}"),
+    let mut cmd = cmd.clone();
+    match &mut cmd {
+        Command::RotateKey { job, .. } => return format!("RotateKey {{ job: {job}, key: <redacted> }}"),
+        Command::Backup(BackupJob { chunk_ids, .. }) | Command::Restore { chunk_ids, .. } | Command::DbRestore { chunk_ids, .. }
+            if !chunk_ids.is_empty() =>
+        {
+            *chunk_ids = "<keyed>".into()
+        }
+        _ => {}
     }
+    format!("{cmd:?}")
 }
 
 fn execute(c: &Client, cmd: &Command, rep: &mut Reporter) -> Result<serde_json::Value> {
     match cmd {
-        Command::Backup {
-            job,
-            snapshot_id,
-            full,
-            includes,
-            excludes,
-            stop_services,
-            bwlimit_kbit,
-            one_fs,
-            fs_snapshot,
-            per_db_dumps,
-        } => backup(
-            c,
-            *job,
-            snapshot_id,
-            *full,
-            includes,
-            excludes,
-            stop_services,
-            *bwlimit_kbit,
-            *one_fs,
-            *fs_snapshot,
-            *per_db_dumps,
-            rep,
-        ),
+        Command::Backup(b) => backup(c, b, rep),
         Command::Restore {
             job,
             target,
@@ -153,6 +137,7 @@ fn execute(c: &Client, cmd: &Command, rep: &mut Reporter) -> Result<serde_json::
             dry_run,
             no_meta,
             strip_acls,
+            chunk_ids,
         } => restore(
             c,
             *job,
@@ -163,6 +148,7 @@ fn execute(c: &Client, cmd: &Command, rep: &mut Reporter) -> Result<serde_json::
                 dry_run: *dry_run,
                 no_meta: *no_meta,
                 strip_acls: *strip_acls,
+                ids: ChunkIds::from_wire(chunk_ids)?,
             },
             rep,
         ),
@@ -172,7 +158,8 @@ fn execute(c: &Client, cmd: &Command, rep: &mut Reporter) -> Result<serde_json::
             container,
             database,
             table,
-        } => db_restore(c, *job, engine, container, database, table, rep),
+            chunk_ids,
+        } => db_restore(c, *job, engine, container, database, table, ChunkIds::from_wire(chunk_ids)?, rep),
         Command::Detect { .. } => {
             let ctrs = db::containers();
             Ok(serde_json::json!({

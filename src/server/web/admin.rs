@@ -72,7 +72,25 @@ pub(super) async fn health(State(app): St, _u: User) -> R<Json<Value>> {
         "packs": {"packs": packs.0, "chunks": packs.1},
         "disk": {"free": free, "total": total, "repo": db::setting(&c, "repo_size").parse::<u64>().unwrap_or(0)},
         "last_verify": serde_json::from_str::<Value>(&db::setting(&c, "last_verify")).unwrap_or(Value::Null),
+        "chunk_ids": match app.repo.format() {
+            crate::repo::Format::Plain => "plain",
+            crate::repo::Format::Migrating => "migrating",
+            crate::repo::Format::Keyed => "keyed",
+        },
+        "agents_before_0_6": c
+            .prepare("SELECT name, coalesce(agent_version,'') FROM hosts WHERE agent_key_hash IS NOT NULL")?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .filter_map(|r| r.ok())
+            .filter(|(_, v)| crate::proto::version(v) < (0, 6, 0))
+            .map(|(n, _)| n)
+            .collect::<Vec<_>>(),
     })))
+}
+
+pub(super) async fn health_migrate(State(app): St, u: User) -> R<Json<Value>> {
+    u.admin()?;
+    let job = super::super::migrate::start(&app, &u.name).map_err(|e| err(StatusCode::CONFLICT, format!("{e:#}")))?;
+    Ok(Json(json!({"job": job})))
 }
 
 #[derive(Deserialize)]

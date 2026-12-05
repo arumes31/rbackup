@@ -7,7 +7,11 @@
 //! Packs keep the file count down (each small file is its own chunk). They are self-describing:
 //! the index is rebuilt by reading the record headers when the repo is opened. Versions before
 //! 0.5.0 cannot read packed chunks.
+//!   format                         = "1" plain BLAKE3 chunk ids, "2" keyed BLAKE3, "1to2" migrating
 //! The key (32 bytes, hex) is kept outside the repo directory.
+//! Chunk ids are keyed BLAKE3 hashes (key derived from the repo key) since format 2, so the
+//! file names do not reveal whether a known file is stored. Format 1 repositories used plain
+//! BLAKE3 and are migrated in place by the server.
 
 use anyhow::{Context, Result, anyhow, bail};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -20,6 +24,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 const MAGIC: &[u8; 4] = b"RBK1";
 const PACK_MAGIC: &[u8; 4] = b"RBP1";
@@ -45,7 +50,7 @@ struct Packs {
     next: u32,
 }
 
-fn key_of(h: &str) -> Option<[u8; 32]> {
+pub fn key_of(h: &str) -> Option<[u8; 32]> {
     hex::decode(h).ok()?.try_into().ok()
 }
 
@@ -110,10 +115,77 @@ pub struct Snapshot {
     /// Extended attributes were captured (0.5.0+): an entry without ACLs really had none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub xattrs: bool,
+    /// Chunk ids are keyed (repository format 2); false for manifests of format 1.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keyed: bool,
 }
 
 pub fn hash_hex(data: &[u8]) -> String {
     blake3::hash(data).to_hex().to_string()
+}
+
+/// How chunk ids are derived from chunk contents.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ChunkIds {
+    /// plain BLAKE3 (repository format 1)
+    Plain,
+    /// BLAKE3 keyed with a key derived from the repository key (format 2)
+    Keyed([u8; 32]),
+}
+
+impl ChunkIds {
+    pub fn of(&self, data: &[u8]) -> String {
+        match self {
+            ChunkIds::Plain => hash_hex(data),
+            ChunkIds::Keyed(k) => blake3::keyed_hash(k, data).to_hex().to_string(),
+        }
+    }
+
+    /// As sent to agents: "" for plain ids, else the hex key.
+    pub fn to_wire(self) -> String {
+        match self {
+            ChunkIds::Plain => String::new(),
+            ChunkIds::Keyed(k) => hex::encode(k),
+        }
+    }
+
+    pub fn from_wire(s: &str) -> Result<ChunkIds> {
+        if s.is_empty() {
+            return Ok(ChunkIds::Plain);
+        }
+        Ok(ChunkIds::Keyed(key_of(s).ok_or_else(|| anyhow!("invalid chunk id key"))?))
+    }
+
+    pub fn keyed(&self) -> bool {
+        matches!(self, ChunkIds::Keyed(_))
+    }
+}
+
+/// Repository format (see the module docs).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Format {
+    Plain = 1,
+    Keyed = 2,
+    /// format 1 being migrated to 2: both kinds of ids are valid until it finishes
+    Migrating = 3,
+}
+
+impl Format {
+    fn from_u8(v: u8) -> Format {
+        match v {
+            2 => Format::Keyed,
+            3 => Format::Migrating,
+            _ => Format::Plain,
+        }
+    }
+
+    fn file_text(self) -> &'static str {
+        match self {
+            Format::Plain => "1",
+            Format::Keyed => "2",
+            Format::Migrating => "1to2",
+        }
+    }
 }
 
 pub fn valid_hash(h: &str) -> bool {
@@ -132,6 +204,9 @@ pub struct Repo {
     root: PathBuf,
     cipher: XChaCha20Poly1305,
     packs: Mutex<Packs>,
+    /// key of the keyed chunk ids (derived from the repo key)
+    id_key: [u8; 32],
+    format: AtomicU8,
 }
 
 pub fn load_or_create_key(path: &Path) -> Result<[u8; 32]> {
@@ -184,13 +259,66 @@ impl Repo {
         fs::create_dir_all(root.join("chunks"))?;
         fs::create_dir_all(root.join("snapshots"))?;
         fs::create_dir_all(root.join("packs"))?;
+        let fresh = !root.join("format").exists()
+            && fs::read_dir(root.join("snapshots"))?.next().is_none()
+            && fs::read_dir(root.join("chunks"))?.next().is_none()
+            && fs::read_dir(root.join("packs"))?.next().is_none();
         let r = Repo {
             root: root.to_path_buf(),
             cipher: XChaCha20Poly1305::new(&key.into()),
             packs: Mutex::new(Packs::default()),
+            id_key: blake3::derive_key("rbackup 2026-12 chunk id", &key),
+            format: AtomicU8::new(Format::Plain as u8),
         };
+        let format = match fs::read_to_string(root.join("format")) {
+            Ok(t) => match t.trim() {
+                "1" => Format::Plain,
+                "2" => Format::Keyed,
+                "1to2" => Format::Migrating,
+                other => bail!("unknown repository format {other:?} (written by a newer version?)"),
+            },
+            Err(_) if fresh => Format::Keyed,
+            Err(_) => Format::Plain,
+        };
+        if fresh {
+            r.set_format(format)?;
+        } else {
+            // read-only copies (disaster recovery) must open without writing
+            r.format.store(format as u8, Ordering::SeqCst);
+        }
         r.load_packs()?;
         Ok(r)
+    }
+
+    pub fn format(&self) -> Format {
+        Format::from_u8(self.format.load(Ordering::SeqCst))
+    }
+
+    /// Record the format durably (the file is the source of truth after a restart).
+    pub fn set_format(&self, f: Format) -> Result<()> {
+        let p = self.root.join("format");
+        if fs::read_to_string(&p).ok().as_deref().map(str::trim) != Some(f.file_text()) {
+            write_atomic(&p, format!("{}\n", f.file_text()).as_bytes())?;
+        }
+        self.format.store(f as u8, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// The ids new chunks get (keyed from the start of a migration on).
+    pub fn chunk_ids(&self) -> ChunkIds {
+        match self.format() {
+            Format::Plain => ChunkIds::Plain,
+            Format::Keyed | Format::Migrating => ChunkIds::Keyed(self.id_key),
+        }
+    }
+
+    /// Whether `h` is a valid id of `plain` in the current format.
+    fn id_matches(&self, h: &str, plain: &[u8]) -> bool {
+        match self.format() {
+            Format::Plain => hash_hex(plain) == h,
+            Format::Keyed => ChunkIds::Keyed(self.id_key).of(plain) == h,
+            Format::Migrating => hash_hex(plain) == h || ChunkIds::Keyed(self.id_key).of(plain) == h,
+        }
     }
 
     fn packs(&self) -> std::sync::MutexGuard<'_, Packs> {
@@ -491,7 +619,7 @@ impl Repo {
 
     fn open_chunk(&self, h: &str, sealed: &[u8]) -> Result<Vec<u8>> {
         let plain = zstd::decode_all(&self.open_sealed(sealed, h.as_bytes())?[..])?;
-        if hash_hex(&plain) != h {
+        if !self.id_matches(h, &plain) {
             bail!("chunk {h} is corrupt");
         }
         Ok(plain)
@@ -512,7 +640,7 @@ impl Repo {
             bail!("invalid hash");
         }
         let plain = zstd::decode_all(compressed).context("chunk is not valid zstd")?;
-        if hash_hex(&plain) != h {
+        if !self.id_matches(h, &plain) {
             bail!("chunk content does not match its hash");
         }
         if self.has_chunk(h) {
@@ -547,7 +675,7 @@ impl Repo {
 
     pub fn get_chunk(&self, h: &str) -> Result<Vec<u8>> {
         let plain = zstd::decode_all(&self.get_chunk_compressed(h)?[..])?;
-        if hash_hex(&plain) != h {
+        if !self.id_matches(h, &plain) {
             bail!("chunk {h} is corrupt");
         }
         Ok(plain)
@@ -779,7 +907,7 @@ mod tests {
         let chunks: Vec<String> = parts
             .iter()
             .map(|p| {
-                let h = hash_hex(p);
+                let h = r.chunk_ids().of(p);
                 r.put_chunk(&h, &zstd::encode_all(&p[..], 1).unwrap()).unwrap();
                 h
             })
@@ -820,7 +948,7 @@ mod tests {
     fn chunk_roundtrip_and_tamper() {
         let (_d, r) = repo();
         let data = noise(200_000, 5); // incompressible: stays a loose chunk file
-        let h = hash_hex(&data);
+        let h = r.chunk_ids().of(&data);
         let z = zstd::encode_all(&data[..], 3).unwrap();
         assert!(r.put_chunk(&h, &z).unwrap() > 0);
         assert_eq!(r.put_chunk(&h, &z).unwrap(), 0, "dedup");
@@ -841,7 +969,7 @@ mod tests {
     }
 
     fn put(r: &Repo, data: &[u8]) -> String {
-        let h = hash_hex(data);
+        let h = r.chunk_ids().of(data);
         r.put_chunk(&h, &zstd::encode_all(data, 3).unwrap()).unwrap();
         h
     }
@@ -943,6 +1071,44 @@ mod tests {
     }
 
     #[test]
+    fn repository_format() {
+        let d = tempfile::tempdir().unwrap();
+        // new repositories use keyed ids and record it
+        let r = Repo::open(&d.path().join("new"), [7u8; 32]).unwrap();
+        assert_eq!(r.format(), Format::Keyed);
+        assert_eq!(
+            fs::read_to_string(d.path().join("new/format")).unwrap(),
+            "2
+"
+        );
+        assert_ne!(r.chunk_ids().of(b"x"), hash_hex(b"x"));
+        // a repository from before (data, no format file) is plain and opened without writing
+        let old = d.path().join("old");
+        fs::create_dir_all(old.join("snapshots/h")).unwrap();
+        let r = Repo::open(&old, [7u8; 32]).unwrap();
+        assert_eq!(r.format(), Format::Plain);
+        assert!(!old.join("format").exists());
+        assert_eq!(r.chunk_ids(), ChunkIds::Plain);
+        // while migrating both kinds of ids are accepted
+        r.set_format(Format::Migrating).unwrap();
+        let z = zstd::encode_all(&b"x"[..], 1).unwrap();
+        r.put_chunk(&hash_hex(b"x"), &z).unwrap();
+        r.put_chunk(&r.chunk_ids().of(b"x"), &z).unwrap();
+        // ids go to agents as hex keys
+        let ids = r.chunk_ids();
+        assert_eq!(ChunkIds::from_wire(&ids.to_wire()).unwrap(), ids);
+        assert_eq!(ChunkIds::from_wire("").unwrap(), ChunkIds::Plain);
+        // unknown formats are refused, not misread
+        fs::write(
+            old.join("format"),
+            "9
+",
+        )
+        .unwrap();
+        assert!(Repo::open(&old, [7u8; 32]).is_err());
+    }
+
+    #[test]
     fn new_key_is_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
@@ -957,7 +1123,7 @@ mod tests {
         let (_d, r) = repo();
         // as written by 0.4.0: a small chunk as its own file
         let data = b"old small chunk".to_vec();
-        let h = hash_hex(&data);
+        let h = r.chunk_ids().of(&data);
         let sealed = r.seal(&zstd::encode_all(&data[..], 3).unwrap(), h.as_bytes()).unwrap();
         write_file(&r.chunk_path(&h), &sealed, true, 0o666).unwrap();
         assert_eq!(r.repack_loose().unwrap(), 1);
@@ -971,7 +1137,7 @@ mod tests {
         let keep = b"keep".to_vec();
         let drop = b"drop".to_vec();
         for c in [&keep, &drop] {
-            r.put_chunk(&hash_hex(c), &zstd::encode_all(&c[..], 1).unwrap()).unwrap();
+            r.put_chunk(&r.chunk_ids().of(c), &zstd::encode_all(&c[..], 1).unwrap()).unwrap();
         }
         let e = |c: &Vec<u8>| Entry {
             path: "/f".into(),
@@ -984,7 +1150,7 @@ mod tests {
             ino: 1,
             size: c.len() as u64,
             target: None,
-            chunks: vec![hash_hex(c)],
+            chunks: vec![r.chunk_ids().of(c)],
             hash: Some(hash_hex(c)),
             sqlite: false,
             xattrs: vec![],
@@ -1010,8 +1176,8 @@ mod tests {
         r.delete_snapshot("h1", &s2.id).unwrap();
         let (n, _) = r.gc().unwrap();
         assert_eq!(n, 1);
-        assert!(r.has_chunk(&hash_hex(&keep)));
-        assert!(!r.has_chunk(&hash_hex(&drop)));
+        assert!(r.has_chunk(&r.chunk_ids().of(&keep)));
+        assert!(!r.has_chunk(&r.chunk_ids().of(&drop)));
         let mut out = vec![];
         restore_file(&r, &s1.entries[0], &mut out).unwrap();
         assert_eq!(out, keep);

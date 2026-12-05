@@ -1,6 +1,7 @@
 //! rbackup server: agent API, web UI API, scheduler and maintenance.
 
 pub mod db;
+mod migrate;
 mod sched;
 mod web;
 
@@ -148,6 +149,13 @@ pub async fn run_server() -> Result<()> {
         login_gate: tokio::sync::Mutex::new(()),
     });
     tokio::spawn(watch_changes(app.clone()));
+    // A chunk id migration interrupted by a restart continues where it stopped.
+    if app.repo.format() == crate::repo::Format::Migrating {
+        match migrate::start(&app, "server") {
+            Ok(job) => eprintln!("resuming the chunk id migration (job {job})"),
+            Err(e) => eprintln!("cannot resume the chunk id migration: {e:#}"),
+        }
+    }
     let a = app.clone();
     tokio::task::spawn_blocking(move || match a.repo.check_recent(std::time::Duration::from_secs(24 * 3600)) {
         Ok((n, bad)) => {
@@ -425,7 +433,7 @@ fn dispatch(app: &App, host: &str, poll_began: i64) -> R<Option<Command>> {
     let Some((id, kind, p)) = job else { return Ok(None) };
     let p: serde_json::Value = serde_json::from_str(&p).unwrap_or_default();
     // Checked again here: the agent may be an older version than when the job was queued.
-    if let Some(min) = web::min_agent_version(&kind, &p) {
+    if let Some(min) = web::min_agent_version(&kind, &p, app.repo.chunk_ids().keyed()) {
         let have: String = c.query_row("SELECT coalesce(agent_version,'') FROM hosts WHERE name=?1", [host], |r| r.get(0))?;
         if crate::proto::version(&have) < crate::proto::version(min) {
             c.execute(
@@ -435,6 +443,11 @@ fn dispatch(app: &App, host: &str, poll_began: i64) -> R<Option<Command>> {
             return Ok(None);
         }
     }
+    // While chunk ids are migrated, jobs that read or write chunks wait in the queue.
+    if app.repo.format() == crate::repo::Format::Migrating && matches!(kind.as_str(), "backup" | "restore" | "dbrestore") {
+        return Ok(None);
+    }
+    let chunk_ids = app.repo.chunk_ids().to_wire();
     let cmd = match kind.as_str() {
         "backup" => {
             if app.gc_running.load(Ordering::SeqCst) {
@@ -479,7 +492,7 @@ fn dispatch(app: &App, host: &str, poll_began: i64) -> R<Option<Command>> {
                     )],
                 )?;
             }
-            Command::Backup {
+            Command::Backup(crate::proto::BackupJob {
                 job: id,
                 snapshot_id,
                 full: p["full"].as_bool().unwrap_or(false),
@@ -490,7 +503,8 @@ fn dispatch(app: &App, host: &str, poll_began: i64) -> R<Option<Command>> {
                 one_fs,
                 fs_snapshot,
                 per_db_dumps: per_db,
-            }
+                chunk_ids,
+            })
         }
         "restore" => Command::Restore {
             job: id,
@@ -502,6 +516,7 @@ fn dispatch(app: &App, host: &str, poll_began: i64) -> R<Option<Command>> {
             dry_run: p["dry_run"].as_bool().unwrap_or(false),
             no_meta: p["no_meta"].as_bool().unwrap_or(false),
             strip_acls: p["strip_acls"].as_bool().unwrap_or(false),
+            chunk_ids,
         },
         "dbrestore" => Command::DbRestore {
             job: id,
@@ -509,6 +524,7 @@ fn dispatch(app: &App, host: &str, poll_began: i64) -> R<Option<Command>> {
             container: p["container"].as_str().unwrap_or("").into(),
             database: p["database"].as_str().unwrap_or("").into(),
             table: p["table"].as_str().unwrap_or("").into(),
+            chunk_ids,
         },
         "detect" => Command::Detect { job: id },
         "rotate" => {
@@ -710,6 +726,13 @@ async fn agent_snapshot(State(app): St, headers: HeaderMap, Path(id): Path<i64>,
         s.host = host.clone();
         if !snapshot_id_allowed(&p, &s.id) {
             return Err(err(StatusCode::BAD_REQUEST, "bad snapshot id"));
+        }
+        // An agent that ignored the chunk id key (too old) would commit unkeyed ids.
+        if s.keyed != app2.repo.chunk_ids().keyed() {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "the snapshot's chunk ids do not match the repository format (update the agent)",
+            ));
         }
         // Per-run health check: every referenced chunk must be present before we commit.
         let mut uniq = HashSet::new();

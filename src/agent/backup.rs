@@ -148,11 +148,14 @@ pub(super) fn write_state(path: &str, data: &[u8]) -> Result<()> {
 
 /// Parent snapshot (the newest restore point). The agent keeps the last one it committed;
 /// the server only sends the manifest when that is no longer the newest one.
-pub(super) fn fetch_parent(c: &Client) -> Result<Option<Snapshot>> {
+/// The parent manifest, from the local cache while it is still the newest. A cached manifest
+/// with the other kind of chunk ids (the repository was migrated) is not used.
+pub(super) fn fetch_parent(c: &Client, keyed: bool) -> Result<Option<Snapshot>> {
     let cached: Option<Snapshot> = fs::read(PARENT_CACHE)
         .ok()
         .and_then(|z| zstd::decode_all(&z[..]).ok())
-        .and_then(|j| serde_json::from_slice(&j).ok());
+        .and_then(|j| serde_json::from_slice::<Snapshot>(&j).ok())
+        .filter(|s| s.keyed == keyed);
     let have = cached.as_ref().map(|s| s.id.as_str()).unwrap_or("");
     let (status, z) = c.get_status(&format!("/api/agent/parent?have={have}"))?;
     if status == 204 && cached.is_some() {
@@ -282,24 +285,24 @@ pub(super) struct Opts<'a> {
     resume: &'a HashMap<String, Entry>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn backup(
-    c: &Client,
-    job: i64,
-    snapshot_id: &str,
-    full: bool,
-    includes: &[String],
-    excludes: &[String],
-    stop: &[String],
-    bwlimit_kbit: u64,
-    one_fs: bool,
-    fs_snapshot: bool,
-    per_db_dumps: bool,
-    rep: &mut Reporter,
-) -> Result<serde_json::Value> {
+pub(super) fn backup(c: &Client, b: &BackupJob, rep: &mut Reporter) -> Result<serde_json::Value> {
+    let BackupJob {
+        job,
+        ref snapshot_id,
+        full,
+        ref includes,
+        ref excludes,
+        stop_services: ref stop,
+        bwlimit_kbit,
+        one_fs,
+        fs_snapshot,
+        per_db_dumps,
+        ref chunk_ids,
+    } = *b;
+    let ids = ChunkIds::from_wire(chunk_ids)?;
     let started = crate::clock::now();
     let hostname = fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
-    let parent = fetch_parent(c)?;
+    let parent = fetch_parent(c, ids.keyed())?;
     // Borrowed, not copied: on small hosts a second copy of a large manifest means swapping.
     let prev: HashMap<&str, &Entry> = parent
         .as_ref()
@@ -307,6 +310,7 @@ pub(super) fn backup(
         .unwrap_or_default();
     let resume = load_checkpoint(c, full);
     let mut up = Uploader::new(c, upload::Limiter::new(bwlimit_kbit), rep.live.clone());
+    up.ids = ids;
     // Chunks of the parent snapshot exist on the server (the server verified them at commit
     // and drops entries with chunks it lost from the parent it sends).
     for e in prev.values().copied().chain(resume.values()) {
@@ -369,6 +373,7 @@ pub(super) fn backup(
         warnings: warnings.clone(),
         containers,
         xattrs: true,
+        keyed: ids.keyed(),
     };
     let json = serde_json::to_vec(&snap)?;
     let z = zstd::encode_all(&json[..], 3)?;

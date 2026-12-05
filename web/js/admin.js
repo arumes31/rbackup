@@ -95,6 +95,8 @@ export async function pageHealth() {
   ribbon([["Verify", [
     { icon: "shield", label: "Verify now", off: !a, on: () => act(() => api("POST", "/api/health/verify", { full: false }), "Verification started (sample + test restores)") },
     { icon: "shield", label: "Full verify", off: !a, on: () => act(() => api("POST", "/api/health/verify", { full: true }), "Full verification started") },
+  ]], ["Repository", [
+    { icon: "key", label: "Migrate chunk IDs", off: !a || h.chunk_ids !== "plain", on: () => migrateDialog(h) },
   ]]]);
   const used = h.disk.total - h.disk.free;
   render(g, el("div", { class: "page" },
@@ -110,7 +112,10 @@ export async function pageHealth() {
       card("Deduplication", h.logical && h.disk.repo ? `${(h.logical.all / h.disk.repo).toFixed(1)} : 1` : "–",
         el("div", { class: "muted" }, h.logical ? `${fmtBytes(h.logical.all)} in all restore points, stored in ${fmtBytes(h.disk.repo)}` : "")),
       card("Latest restore points", h.logical ? fmtBytes(h.logical.latest) : "–",
-        el("div", { class: "muted" }, "newest restore point of every host together (what a full recovery restores)"))),
+        el("div", { class: "muted" }, "newest restore point of every host together (what a full recovery restores)")),
+      card("Chunk IDs", { plain: "plain BLAKE3", migrating: "migrating…", keyed: "keyed BLAKE3" }[h.chunk_ids] || "–",
+        h.chunk_ids === "keyed" ? el("div", { class: "muted" }, "chunk file names reveal nothing about the content")
+          : el("div", {}, st("warning", h.chunk_ids === "plain" ? "file names can confirm a known file is stored: migrate" : "backups and restores wait until it is done")))),
     growthChart(h),
     el("h2", {}, "Maintenance sessions (retention, GC, chunk verification, test restores)"),
     grid(h.maintenance, [["#", (m) => m.id, "num"], ["Status", (m) => st(jst(m))], ["Start time", (m) => fmtTime(m.started || m.created)],
@@ -138,6 +143,19 @@ export async function pageSettings(tab) {
   ribbon([]);
   render(g, el("div", { class: "page" }, el("h1", {}, icon("gear"), titles[tab] || "Settings"), body));
   stopRefresh();
+}
+
+function migrateDialog(h) {
+  const old = h.agents_before_0_6 || [];
+  dialog("Migrate chunk IDs", [
+    el("p", {}, "Every chunk is stored again under a keyed ID and every restore point is rewritten; then the old chunks are removed. ",
+      "This needs free space about the size of the repository and runs as one maintenance session; backups and restores wait in the queue until it is done. ",
+      "It resumes by itself after a restart."),
+    old.length ? el("p", {}, st("warning", `Agents older than 0.6.0 cannot back up or restore afterwards until they are updated: ${old.join(", ")}`)) : null,
+  ], "Start migration", async () => {
+    const r = await api("POST", "/api/health/migrate");
+    location.hash = "#/job/" + r.job;
+  });
 }
 
 export async function settingsForm(tab) {
