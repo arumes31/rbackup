@@ -17,6 +17,7 @@ use report::*;
 pub use restore::*;
 pub use update::*;
 
+use crate::plat;
 use crate::proto::BackupJob;
 use crate::proto::{Command, DbInfo, Enroll, EnrollReply, Finish, Health, Progress, ProgressReply};
 use crate::repo::{ChunkIds, Entry, Snapshot};
@@ -25,25 +26,35 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use upload::Uploader;
 
+#[cfg(unix)]
 pub const CONFIG: &str = "/etc/rbackup/agent.json";
+// shortcut: assumes ProgramData on C:, read %ProgramData% if a host has it elsewhere
+#[cfg(windows)]
+pub const CONFIG: &str = "C:/ProgramData/rbackup/agent.json";
 /// Agent state (update probation, later caches). Excluded from backups.
+#[cfg(unix)]
 pub const STATE_DIR: &str = "/var/lib/rbackup";
+#[cfg(windows)]
+pub const STATE_DIR: &str = "C:/ProgramData/rbackup/state";
 
 /// Backups should not slow down the services on the host: lowest CPU and idle I/O priority,
 /// inherited by every thread and child process (systemd sets the same; OpenRC does not).
 fn lower_priority() {
     // SAFETY: plain syscalls on the calling process; failures only leave the default priority.
+    #[cfg(unix)]
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS as _, 0, 10);
-        // ioprio_set(IOPRIO_WHO_PROCESS, self, IOPRIO_CLASS_BE << 13 | 7): lowest best-effort.
-        // Not "idle": on a busy disk that could starve the walk while services are stopped.
+    }
+    // ioprio_set(IOPRIO_WHO_PROCESS, self, IOPRIO_CLASS_BE << 13 | 7): lowest best-effort.
+    // Not "idle": on a busy disk that could starve the walk while services are stopped.
+    #[cfg(target_os = "linux")]
+    unsafe {
         libc::syscall(libc::SYS_ioprio_set, 1, 0, (2 << 13) | 7);
     }
 }
@@ -239,14 +250,17 @@ mod tests {
         assert!(already_restored(&p, &e));
         e.size = 6;
         assert!(!already_restored(&p, &e));
-        std::os::unix::fs::symlink("target", d.path().join("l")).unwrap();
-        let mut l = e.clone();
-        l.kind = 'l';
-        l.target = Some("target".into());
-        assert!(already_restored(&d.path().join("l"), &l));
-        l.target = Some("other".into());
-        assert!(!already_restored(&d.path().join("l"), &l));
         assert!(!already_restored(&d.path().join("missing"), &e));
+        #[cfg(unix)] // Windows: creating symlinks needs a privilege
+        {
+            plat::symlink("target", d.path().join("l")).unwrap();
+            let mut l = e.clone();
+            l.kind = 'l';
+            l.target = Some("target".into());
+            assert!(already_restored(&d.path().join("l"), &l));
+            l.target = Some("other".into());
+            assert!(!already_restored(&d.path().join("l"), &l));
+        }
     }
 
     #[test]
@@ -352,11 +366,12 @@ CREATE TABLE t (x int);"
     }
 
     #[test]
+    #[cfg(unix)] // Windows: creating symlinks needs a privilege
     fn symlinks_below_the_target_are_not_followed() {
         let d = tempfile::tempdir().unwrap();
         let t = d.path().join("restore");
         fs::create_dir_all(t.join("etc")).unwrap();
-        std::os::unix::fs::symlink("/etc", t.join("link")).unwrap();
+        plat::symlink("/etc", t.join("link")).unwrap();
         let ts = t.to_str().unwrap();
         assert!(!through_symlink(ts, &t.join("etc")));
         assert!(through_symlink(ts, &t.join("link")));

@@ -14,7 +14,6 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -109,7 +108,7 @@ impl Backend {
                 for e in walkdir::WalkDir::new(root).min_depth(1) {
                     let e = e?;
                     if e.file_type().is_file() && !e.file_name().to_string_lossy().starts_with(".tmp-") {
-                        let rel = e.path().strip_prefix(root)?.to_string_lossy().into_owned();
+                        let rel = crate::plat::slashes(e.path().strip_prefix(root)?);
                         m.insert(rel, e.metadata()?.len());
                     }
                 }
@@ -127,7 +126,7 @@ impl Backend {
                 fs::create_dir_all(dir)?;
                 let tmp = dir.join(format!(".tmp-{}", rand::random::<u64>()));
                 fs::write(&tmp, data)?;
-                fs::File::open(&tmp)?.sync_all()?;
+                fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
                 fs::rename(&tmp, &dst)?;
                 Ok(())
             }
@@ -197,8 +196,8 @@ fn local_files(root: &Path, dir: &str) -> Result<Vec<(String, u64, i64)>> {
         let e = e?;
         if e.file_type().is_file() && !e.file_name().to_string_lossy().starts_with(".tmp-") {
             let m = e.metadata()?;
-            let rel = e.path().strip_prefix(root)?.to_string_lossy().into_owned();
-            v.push((rel, m.len(), m.mtime() * 1_000_000_000 + m.mtime_nsec()));
+            let rel = crate::plat::slashes(e.path().strip_prefix(root)?);
+            v.push((rel, m.len(), crate::plat::mtime(&m)));
         }
     }
     v.sort();

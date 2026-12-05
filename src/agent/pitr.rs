@@ -171,11 +171,9 @@ pub(super) fn upload(
             .unwrap_or_default();
         plan.push((name, d.engine.clone(), dir, files, prev));
     }
-    let changed = plan.iter().any(|(_, _, _, files, prev)| {
-        files
-            .iter()
-            .any(|(f, m)| prev.get(f) != Some(&(m.len(), nanos(m.mtime(), m.mtime_nsec()))))
-    });
+    let changed = plan
+        .iter()
+        .any(|(_, _, _, files, prev)| files.iter().any(|(f, m)| prev.get(f) != Some(&(m.len(), plat::mtime(m)))));
     if !changed {
         rep.log("no new log data");
         return Ok(serde_json::json!({"files": 0, "warnings": warnings}));
@@ -187,7 +185,7 @@ pub(super) fn upload(
         let newest = files.last().map(|f| f.0.clone());
         let mut uploaded = HashMap::new();
         for (f, m) in files {
-            let mtime = nanos(m.mtime(), m.mtime_nsec());
+            let mtime = plat::mtime(m);
             let (chunks, hash, size) = up.stream(fs::File::open(dir.join(f))?)?;
             entries.push(file_entry(format!("/_pitr/{name}/{engine}/{f}"), size, chunks, hash, mtime));
             // WAL: renamed from .partial when full; binlog: every file but the one being written
@@ -285,7 +283,7 @@ fn restore_pg(
         bail!("{target} exists and is not an empty directory");
     }
     fs::create_dir_all(dir)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    plat::set_mode(dir, 0o700)?;
     // the base tar is unpacked while it downloads
     let (rd, mut wr) = std::io::pipe()?;
     let (c2, base2, live) = (c.clone(), base.clone(), rep.live.clone());
@@ -302,7 +300,7 @@ fn restore_pg(
     feeder.join().map_err(|_| anyhow!("download thread panicked"))??;
     unpacked.context("unpacking the base backup")?;
     let owner = fs::metadata(dir.join("PG_VERSION")).context("the base backup has no PG_VERSION")?;
-    let (uid, gid) = (owner.uid(), owner.gid());
+    let (_, uid, gid, _) = plat::unix_meta(&owner);
     let wal = dir.join("pitr_wal");
     fs::create_dir_all(&wal)?;
     let mut bytes = 0u64;
@@ -332,7 +330,7 @@ fn restore_pg(
         .map(|e| e.into_path())
         .chain([dir.join("recovery.signal"), dir.join("postgresql.auto.conf")])
     {
-        std::os::unix::fs::lchown(&p, Some(uid), Some(gid))?;
+        plat::lchown(&p, uid, gid)?;
     }
     let version = fs::read_to_string(dir.join("PG_VERSION")).unwrap_or_default();
     rep.log(format!(
