@@ -722,7 +722,9 @@ async fn agent_snapshot(State(app): St, headers: HeaderMap, Path(id): Path<i64>,
         if !missing.is_empty() {
             // Lost from the repository (the agent assumed them stored from its parent): as bad
             // chunks the next parent leaves out the files using them, which are read again.
-            db::record_bad_chunks(&app2.db(), &missing, "missing at snapshot commit");
+            // only well-formed ids: a malformed one could never heal and would warn forever
+            let lost: Vec<String> = missing.iter().filter(|h| crate::repo::valid_hash(h)).cloned().collect();
+            db::record_bad_chunks(&app2.db(), &lost, "missing at snapshot commit");
             return Err(err(
                 StatusCode::BAD_REQUEST,
                 format!("{} referenced chunks are missing, snapshot rejected", missing.len()),
