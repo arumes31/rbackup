@@ -4,3 +4,4 @@ docs/
 /data/
 .env
 dist/
+graphify-out/
