@@ -94,7 +94,7 @@ jobs:
         run: rustup toolchain install && rustup show active-toolchain
       # the server runs on Linux (and macOS/FreeBSD): on Windows only the agent's tests
       - name: Clippy and agent tests
-        run: cargo clippy --all-targets --locked -- -D warnings && cargo test --locked --no-fail-fast -- agent:: plat::
+        run: 'cargo clippy --all-targets --locked -- -D warnings && cargo test --locked --no-fail-fast -- agent:: plat::'
       - name: VSS snapshot (runner is elevated)
         shell: pwsh
         run: |
