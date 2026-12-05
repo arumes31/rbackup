@@ -127,7 +127,8 @@ backup containers that merely ship `pg_dumpall` are ignored.
 2. **Daily maintenance** (after the backups):
    - retention;
    - GC;
-   - decrypting and re-hashing a random 5% of all chunks (100% on the 1st of the month).
+   - decrypting and re-hashing a random 5% of all chunks (100% on the 1st of the month);
+   - SQLite upkeep: WAL checkpoint and `ANALYZE` daily, `VACUUM` with the monthly full verification.
 3. **Weekly test restore (Sunday):** for each host, 25 random files plus every DB dump are restored and hash-verified, and each dump's header is checked.
 4. **Self-healing:** a chunk that fails verification (or the check after an unclean shutdown) is removed and recorded. Until it is back, the server leaves the files that used it out of the parent it sends, so the next backup reads them again and uploads the chunk anew; that also repairs older restore points that share it.
 5. **Continuous:** agent online status, no successful backup for more than 26 h, and free space on the backup disk. Uploads are refused below `min_free_gb` so other services on the disk are not starved.

@@ -71,6 +71,7 @@ test("maintenance phases", () => {
   assert.equal(maintenancePhases("04:00:00 gc skipped: a backup is running").phases[1].status, "skipped");
   // the server logs the pack count after every verification
   assert.equal(maintenancePhases("04:00:00 78 chunks stored in 1 packs").phases[2].status, "ok");
+  assert.equal(maintenancePhases("04:00:00 database: analyzed (96 KiB -> 96 KiB)").phases[4].status, "ok");
 });
 
 test("rates from counter samples", () => {

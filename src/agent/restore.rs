@@ -1,0 +1,348 @@
+use super::*;
+
+pub(super) fn fetch_entries(c: &Client, job: i64) -> Result<Vec<Entry>> {
+    let z = c.get(&format!("/api/agent/job/{job}/entries"))?;
+    Ok(serde_json::from_slice(&zstd::decode_all(&z[..])?)?)
+}
+
+/// Download a file's chunks into `out`; `done` counts restored bytes for the progress.
+pub(super) fn fetch_file(
+    c: &Client,
+    e: &Entry,
+    out: &mut dyn Write,
+    limit: Option<&upload::Limiter>,
+    done: &mut u64,
+    live: Option<&upload::Live>,
+) -> Result<()> {
+    let mut hasher = blake3::Hasher::new();
+    for h in &e.chunks {
+        let z = c.get(&format!("/api/agent/chunk/{h}"))?;
+        if let Some(l) = limit {
+            l.take(z.len());
+        }
+        let data = zstd::decode_all(&z[..])?;
+        if hash_hex(&data) != *h {
+            bail!("chunk {h} corrupt in transit");
+        }
+        hasher.update(&data);
+        out.write_all(&data)?;
+        *done += data.len() as u64;
+        if let Some(l) = live {
+            l.read.store(*done, std::sync::atomic::Ordering::Relaxed);
+            l.cancelled()?;
+        }
+    }
+    if let Some(h) = &e.hash
+        && hasher.finalize().to_hex().as_str() != h
+    {
+        bail!("{}: content hash mismatch", e.path);
+    }
+    Ok(())
+}
+
+/// Join a snapshot path below a restore target without letting it escape.
+pub fn target_path(target: &str, p: &str) -> Result<PathBuf> {
+    if p.split('/').any(|c| c == "..") {
+        bail!("refusing path with ..: {p}");
+    }
+    Ok(if target.is_empty() {
+        PathBuf::from(p)
+    } else {
+        Path::new(target).join(p.trim_start_matches('/'))
+    })
+}
+
+/// A symlink between the restore target and `dst` (inclusive) would redirect the write outside
+/// the target, e.g. a link restored earlier from the same snapshot, or one already on disk.
+pub fn through_symlink(target: &str, dst: &Path) -> bool {
+    let t = Path::new(target);
+    !target.is_empty()
+        && dst
+            .ancestors()
+            .take_while(|a| *a != t && a.starts_with(t))
+            .any(|a| a.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()))
+}
+
+/// Owner, mode, extended attributes and mtime (in that order: chown clears capabilities).
+/// Returns the number of extended attributes that could not be set.
+pub(super) fn set_meta(path: &Path, e: &Entry, symlink: bool, keep_owner: bool, strip_acls: bool) -> usize {
+    let mut failed = 0;
+    if keep_owner {
+        let _ = std::os::unix::fs::lchown(path, Some(e.uid), Some(e.gid));
+        if !symlink {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(e.mode));
+            // A default ACL of the target directory is inherited by new files; the backup
+            // recorded the real ACLs, so drop any the original did not have.
+            if strip_acls {
+                for acl in ["system.posix_acl_access", "system.posix_acl_default"] {
+                    if !e.xattrs.iter().any(|(n, _)| n == acl) {
+                        fsx::remove_xattr(path, acl);
+                    }
+                }
+            }
+        }
+        failed = fsx::write_xattrs(path, &e.xattrs);
+    }
+    if symlink {
+        return failed;
+    }
+    let t = std::time::UNIX_EPOCH + Duration::from_nanos(e.mtime.max(0) as u64);
+    if let Ok(f) = fs::File::open(path) {
+        let _ = f.set_modified(t);
+    }
+    failed
+}
+
+pub(super) fn pct(done: u64, total: u64) -> String {
+    if total == 0 {
+        "100%".into()
+    } else {
+        format!("{:.1}%", done as f64 * 100.0 / total as f64)
+    }
+}
+
+/// Time left at the average rate so far, e.g. "ETA 3m 20s".
+pub(super) fn eta(done: u64, total: u64, started: Instant) -> String {
+    let secs = started.elapsed().as_secs_f64();
+    if done == 0 || secs < 1.0 || done >= total {
+        return String::new();
+    }
+    let left = ((total - done) as f64 / (done as f64 / secs)) as u64;
+    format!(", ETA {}m {}s", left / 60, left % 60)
+}
+
+pub struct RestoreOpts<'a> {
+    pub target: &'a str,
+    pub overwrite: &'a str,
+    pub bwlimit_kbit: u64,
+    pub dry_run: bool,
+    pub no_meta: bool,
+    pub strip_acls: bool,
+}
+
+pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter) -> Result<serde_json::Value> {
+    let entries = fetch_entries(c, job)?;
+    let total: u64 = entries.iter().filter(|e| e.kind == 'f').map(|e| e.size).sum();
+    let where_to = if o.target.is_empty() { "original location" } else { o.target };
+    rep.log(format!(
+        "{} {} entries ({} bytes) to {where_to}{}",
+        if o.dry_run { "dry run: would restore" } else { "restoring" },
+        entries.len(),
+        total,
+        if o.no_meta { ", without owner/permissions" } else { "" }
+    ));
+    if o.dry_run {
+        return restore_plan(&entries, o, rep);
+    }
+    let limit = upload::Limiter::new(o.bwlimit_kbit);
+    let live = rep.live.clone();
+    let started = Instant::now();
+    let (mut files, mut skipped, mut errors, mut done, mut xattr_failed) = (0u64, 0u64, 0u64, 0u64, 0usize);
+    let mut dirs = vec![];
+    for e in &entries {
+        let mut dst = target_path(o.target, &e.path)?;
+        let before = done;
+        let res: Result<bool> = (|| match e.kind {
+            // a file or link at dst itself is replaced by the rename below, never followed
+            _ if through_symlink(o.target, if e.kind == 'd' { &dst } else { dst.parent().unwrap_or(&dst) }) => {
+                bail!("refusing to restore through a symlink below the target: {}", dst.display())
+            }
+            'd' => {
+                fs::create_dir_all(&dst)?;
+                dirs.push((dst.clone(), e));
+                Ok(true)
+            }
+            'l' | 'f' => {
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if dst.symlink_metadata().is_ok() {
+                    match o.overwrite {
+                        "overwrite" => {}
+                        "rename" => dst = PathBuf::from(format!("{}.rbackup-restored", dst.display())),
+                        _ => return Ok(false),
+                    }
+                }
+                let tmp = dst.with_file_name(format!(".rbackup-tmp-{}", rand::random::<u64>()));
+                if e.kind == 'l' {
+                    std::os::unix::fs::symlink(e.target.as_deref().unwrap_or(""), &tmp)?;
+                } else {
+                    let f = fs::File::create(&tmp)?;
+                    let written = if e.sparse {
+                        let mut w = fsx::SparseWriter::new(f);
+                        fetch_file(c, e, &mut w, limit.as_deref(), &mut done, Some(&*live)).and_then(|_| Ok(w.finish()?))
+                    } else {
+                        let mut f = f;
+                        fetch_file(c, e, &mut f, limit.as_deref(), &mut done, Some(&*live)).map(|_| f)
+                    };
+                    match written {
+                        Ok(f) => f.sync_all()?,
+                        Err(err) => {
+                            let _ = fs::remove_file(&tmp);
+                            return Err(err);
+                        }
+                    }
+                }
+                xattr_failed += set_meta(&tmp, e, e.kind == 'l', !o.no_meta, o.strip_acls);
+                fs::rename(&tmp, &dst)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        })();
+        match res {
+            Ok(true) if e.kind == 'f' => files += 1,
+            Ok(true) => {}
+            Ok(false) => {
+                skipped += 1;
+                done += e.size;
+            }
+            Err(err) => {
+                errors += 1;
+                done = before + e.size;
+                rep.log(format!("ERROR {}: {err:#}", e.path));
+            }
+        }
+        rep.tick(
+            format!(
+                "{} of {} MiB ({}){}: {files} files restored, {skipped} skipped, {errors} errors",
+                done >> 20,
+                total >> 20,
+                pct(done, total),
+                eta(done, total, started)
+            ),
+            0,
+            done,
+        )?;
+    }
+    // Directory metadata last, deepest first, so file writes do not bump mtimes again.
+    for (d, e) in dirs.iter().rev() {
+        // checked again: a directory may have been swapped for a symlink while files were written
+        if through_symlink(o.target, d) {
+            rep.log(format!(
+                "ERROR {}: became a symlink during the restore, metadata not set",
+                d.display()
+            ));
+            continue;
+        }
+        xattr_failed += set_meta(d, e, false, !o.no_meta, o.strip_acls);
+    }
+    if xattr_failed > 0 {
+        rep.log(format!(
+            "{xattr_failed} extended attributes could not be set (e.g. SELinux labels on a host without SELinux)"
+        ));
+    }
+    rep.totals(0, done);
+    rep.log(format!(
+        "restore finished: {files} files ({done} bytes), {skipped} skipped, {errors} errors"
+    ));
+    if errors > 0 {
+        bail!("{errors} entries failed to restore");
+    }
+    Ok(serde_json::json!({"files": files, "skipped": skipped, "bytes": done}))
+}
+
+/// Dry run: what a restore with these options would do, without writing anything.
+pub(super) fn restore_plan(entries: &[Entry], o: &RestoreOpts, rep: &mut Reporter) -> Result<serde_json::Value> {
+    let (mut new, mut replace, mut skip, mut rename, mut bytes) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut shown = 0;
+    for e in entries.iter().filter(|e| e.kind != 'd') {
+        let dst = target_path(o.target, &e.path)?;
+        let action = if through_symlink(o.target, dst.parent().unwrap_or(&dst)) {
+            skip += 1;
+            "refuse (passes through a symlink below the target)"
+        } else if dst.symlink_metadata().is_err() {
+            new += 1;
+            "new"
+        } else {
+            match o.overwrite {
+                "overwrite" => {
+                    replace += 1;
+                    "overwrite"
+                }
+                "rename" => {
+                    rename += 1;
+                    "write *.rbackup-restored next to it"
+                }
+                _ => {
+                    skip += 1;
+                    "skip (exists)"
+                }
+            }
+        };
+        if !action.starts_with("skip") && !action.starts_with("refuse") {
+            bytes += e.size;
+        }
+        if shown < 200 {
+            rep.log(format!("{action}: {}", dst.display()));
+            shown += 1;
+        }
+    }
+    rep.log(format!(
+        "dry run: {new} new, {replace} overwritten, {rename} renamed copies, {skip} skipped, {bytes} bytes to write"
+    ));
+    Ok(serde_json::json!({"dry_run": true, "new": new, "overwrite": replace, "rename": rename, "skip": skip, "bytes": bytes}))
+}
+
+pub(super) fn db_restore(
+    c: &Client,
+    job: i64,
+    engine: &str,
+    container: &str,
+    database: &str,
+    table: &str,
+    rep: &mut Reporter,
+) -> Result<serde_json::Value> {
+    let entries = fetch_entries(c, job)?;
+    let [e] = entries.as_slice() else {
+        bail!("expected exactly one dump file")
+    };
+    // A full PostgreSQL dump drops the databases first: never start a load that cannot finish.
+    let uniq: Vec<&String> = e.chunks.iter().collect::<HashSet<_>>().into_iter().collect();
+    for part in uniq.chunks(2000) {
+        let missing: Vec<String> = c.post_json("/api/agent/missing", &part)?;
+        if !missing.is_empty() {
+            bail!(
+                "{} chunks of {} are missing on the server; nothing was loaded",
+                missing.len(),
+                e.path
+            );
+        }
+    }
+    let ctrs = db::containers();
+    let args = db::load_cmd(engine, container, &ctrs, database, table)?;
+    rep.log(format!(
+        "loading {} ({} bytes) into {} {engine}{}{}",
+        e.path,
+        e.size,
+        if container.is_empty() { "native" } else { container },
+        if database.is_empty() {
+            String::new()
+        } else {
+            format!(", database {database}")
+        },
+        if table.is_empty() {
+            String::new()
+        } else {
+            format!(", table {table} only")
+        }
+    ));
+    let mut child = std::process::Command::new(&args[0])
+        .args(&args[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("no stdin")?;
+    let fed = fetch_file(c, e, &mut stdin, None, &mut 0, Some(rep.live.as_ref()));
+    drop(stdin);
+    let out = child.wait_with_output()?;
+    fed?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    for l in err.lines().take(50) {
+        rep.log(l.to_string());
+    }
+    if !out.status.success() {
+        bail!("load exited with {}", out.status);
+    }
+    Ok(serde_json::json!({"loaded": e.path}))
+}

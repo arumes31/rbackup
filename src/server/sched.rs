@@ -358,6 +358,17 @@ fn run_maintenance(app: &Arc<App>, job: i64, full_verify: bool, test_restore: bo
         &serde_json::json!({"ts": db::now(), "checked": n, "total": chunks.len(), "bad": bad}).to_string(),
     )?;
 
+    // SQLite upkeep; VACUUM only with the monthly full verification (it rewrites the whole file).
+    match db::optimize(&app.db(), full_verify) {
+        Ok((a, b)) => log(format!(
+            "database: analyzed{} ({} KiB -> {} KiB)",
+            if full_verify { ", vacuumed" } else { "" },
+            a >> 10,
+            b >> 10
+        )),
+        Err(e) => problems.push(format!("database upkeep: {e:#}")),
+    }
+
     if test_restore {
         for h in &hosts {
             let last: Option<String> = app

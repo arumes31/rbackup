@@ -84,6 +84,14 @@ fn add_column(c: &Connection, table: &str, col: &str, decl: &str) -> Result<()> 
 pub fn open(path: &std::path::Path) -> Result<Connection> {
     let c = Connection::open(path)?;
     c.busy_timeout(std::time::Duration::from_secs(10))?;
+    // WAL lets the UI read while a backup commits; it silently stays "delete" on filesystems
+    // without shared memory (some network mounts), so check what SQLite actually chose.
+    let mode: String = c.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        eprintln!("warning: SQLite journal mode is {mode:?}, not WAL (filesystem without shared memory?)");
+    }
+    // In WAL mode NORMAL only risks the last commits on power loss, never corruption.
+    c.execute_batch("PRAGMA synchronous=NORMAL;")?;
     c.execute_batch(SCHEMA)?;
     // Columns added after the first release (CREATE TABLE IF NOT EXISTS keeps old tables as they are).
     for (table, col, decl) in COLUMNS {
@@ -109,6 +117,26 @@ pub fn open(path: &std::path::Path) -> Result<Connection> {
         c.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?1, ?2)", params![k, v])?;
     }
     Ok(c)
+}
+
+/// Daily upkeep: fold the WAL back into the database, refresh the planner statistics and,
+/// when `vacuum` is set, rebuild the file to return the space of deleted rows.
+/// Returns (bytes before, bytes after).
+pub fn optimize(c: &Connection, vacuum: bool) -> Result<(i64, i64)> {
+    let size = |c: &Connection| -> Result<i64> {
+        Ok(c.query_row(
+            "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()",
+            [],
+            |r| r.get(0),
+        )?)
+    };
+    let before = size(c)?;
+    c.execute_batch("ANALYZE; PRAGMA optimize;")?;
+    if vacuum {
+        c.execute_batch("VACUUM;")?;
+    }
+    c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    Ok((before, size(c)?))
 }
 
 pub fn setting(c: &Connection, k: &str) -> String {
@@ -203,5 +231,20 @@ mod tests {
                 .unwrap()
         };
         assert_eq!((get("a"), get("b")), (1000, 5));
+    }
+
+    #[test]
+    fn wal_and_optimize() {
+        let d = tempfile::tempdir().unwrap();
+        let c = super::open(&d.path().join("t.db")).unwrap();
+        let mode: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, "wal");
+        for i in 0..2000 {
+            super::audit(&c, "u", "a", &"x".repeat(200 + i % 7));
+        }
+        c.execute("DELETE FROM audit", []).unwrap();
+        let (before, after) = super::optimize(&c, true).unwrap();
+        assert!(after < before, "{before} -> {after}");
+        super::optimize(&c, false).unwrap();
     }
 }
