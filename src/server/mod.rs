@@ -1,8 +1,10 @@
 //! rbackup server: agent API, web UI API, scheduler and maintenance.
 
+mod copy;
 pub mod db;
 mod migrate;
 mod policy;
+mod s3;
 mod sched;
 mod web;
 
@@ -27,6 +29,8 @@ pub struct App {
     pub data: PathBuf,
     /// Set while GC runs; no backup is dispatched and no chunk accepted meanwhile.
     pub gc_running: AtomicBool,
+    /// Held by a running copy backup; GC waits for it (the copy reads packs and chunks).
+    pub copy_lock: Mutex<()>,
     pub snap_cache: Mutex<Vec<(String, Arc<Snapshot>)>>,
     /// Signs the agent binaries handed out for self-update (agents pin the public key).
     pub sign: ed25519_dalek::SigningKey,
@@ -135,7 +139,7 @@ pub async fn run_server() -> Result<()> {
     reindex(&conn, &repo)?;
     // Jobs that were running when the server stopped will never report back.
     conn.execute(
-        "UPDATE jobs SET status='failed', error='server restarted while job was running', finished=?1 WHERE status='running' AND kind IN ('maintenance','verify')",
+        "UPDATE jobs SET status='failed', error='server restarted while job was running', finished=?1 WHERE status='running' AND kind IN ('maintenance','verify','copy')",
         [db::now()],
     )?;
     let app = Arc::new(App {
@@ -143,6 +147,7 @@ pub async fn run_server() -> Result<()> {
         repo,
         data,
         gc_running: AtomicBool::new(false),
+        copy_lock: Mutex::new(()),
         snap_cache: Mutex::new(vec![]),
         sign,
         events: tokio::sync::watch::channel(String::new()).0,

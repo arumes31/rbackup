@@ -9,7 +9,7 @@ IMAGE=${IMAGE:-rbackup:test}
 P=rbit$$
 NET=$P-net
 cleanup() {
-  docker rm -f $P-server $P-agent $P-pg $P-mdb $P-mail $P-cli >/dev/null 2>&1 || true
+  docker rm -f $P-server $P-agent $P-pg $P-mdb $P-mail $P-cli $P-minio >/dev/null 2>&1 || true
   docker network rm $NET >/dev/null 2>&1 || true
 }
 [ "${KEEP:-}" = 1 ] || trap cleanup EXIT
@@ -19,6 +19,7 @@ docker network create $NET >/dev/null
 docker run -d --name $P-pg --network $NET -e POSTGRES_PASSWORD=pgpw -e POSTGRES_USER=app postgres:16-alpine >/dev/null
 docker run -d --name $P-mdb --network $NET -e MARIADB_ROOT_PASSWORD=mdbpw mariadb:11 >/dev/null
 docker run -d --name $P-mail --network $NET axllent/mailpit:latest >/dev/null
+docker run -d --name $P-minio --network $NET -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minio-pass-123 minio/minio:latest server /data >/dev/null
 # Retention lock off: the test prunes restore points made seconds ago.
 docker run -d --name $P-server --network $NET -e RBACKUP_ADMIN_PASSWORD=admin-pass-123 -e RBACKUP_LISTEN=0.0.0.0:8470 -e RBACKUP_RETENTION_LOCK_DAYS=0 "$IMAGE" >/dev/null
 # Privileged: the btrfs snapshot stage mounts a loop device (the docker socket gives root anyway).
@@ -399,6 +400,28 @@ docker exec $P-server sh -c '
   rbackup dr-restore /data/repo /data/keys/repo.key testhost "$id" /testdata/sub /tmp/dr
   grep -q hello /tmp/dr/testdata/sub/hello.txt'
 echo "DR restore ok"
+
+echo "== copy backups (directory + S3 on MinIO)"
+docker exec $P-server mkdir -p /data/copy
+docker run --rm --network $NET --entrypoint sh minio/mc:latest -c   "until mc alias set m http://$P-minio:9000 minioadmin minio-pass-123 >/dev/null 2>&1; do sleep 1; done; mc mb -q m/rb" >/dev/null
+capi POST /api/copies -d '{"name":"usb","config":{"kind":"path","path":"/data/copy"}}' >/dev/null
+S3CFG='{"kind":"s3","s3":{"endpoint":"http://'$P'-minio:9000","region":"us-east-1","bucket":"rb","prefix":"site1/","access_key":"minioadmin","secret_key":"minio-pass-123","path_style":true}}'
+capi POST /api/copy-test -d '{"name":"s3","config":'"$S3CFG"'}' >/dev/null || { echo "FAIL: S3 connection test"; exit 1; }
+capi POST /api/copies -d '{"name":"s3","config":'"$S3CFG"'}' >/dev/null
+for t in usb s3; do
+  J=$(capi POST /api/copies/$t/run | docker exec -i $P-cli jq .job)
+  [ "$(wait_done $J)" = success ] || { job_field $J '.error, .log' | tail -20; echo "FAIL: copy to $t"; exit 1; }
+done
+# the secret key is never sent back
+capi GET /api/copies | docker exec -i $P-cli jq -e 'map(select(.name=="s3"))[0].config.s3.secret_key == "********"' >/dev/null || { echo "FAIL: secret key exposed"; exit 1; }
+N=$(docker exec $P-server sh -c 'ls /data/repo/snapshots/testhost | wc -l')
+docker exec $P-server sh -c 'rbackup dr-list /data/copy /data/keys/repo.key testhost | tail -1' | grep -q . || { echo "FAIL: directory copy not readable"; exit 1; }
+M=$(docker run --rm --network $NET --entrypoint sh minio/mc:latest -c   "mc alias set m http://$P-minio:9000 minioadmin minio-pass-123 >/dev/null && mc ls --recursive m/rb/site1/snapshots/testhost/ | wc -l")
+[ "$M" = "$N" ] || { echo "FAIL: S3 copy has $M restore points, repository $N"; exit 1; }
+# a second run sends nothing new
+J=$(capi POST /api/copies/s3/run | docker exec -i $P-cli jq .job)
+[ "$(wait_done $J)" = success ] && job_field $J .log | grep -q "done: 0 files" || { job_field $J .log | tail -5; echo "FAIL: unchanged repository copied again"; exit 1; }
+echo "copy backups ok ($N restore points in both copies)"
 
 # Browser tests of the web UI (wizards, grid, roles) against this environment.
 here=$(cd "$(dirname "$0")/.." && (pwd -W 2>/dev/null || pwd))

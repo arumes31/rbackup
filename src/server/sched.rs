@@ -175,6 +175,8 @@ fn tick_once(app: &Arc<App>) -> Result<Alerts> {
         let test_restore = local.weekday() == jiff::civil::Weekday::Sunday;
         if let Some(job) = start_maintenance(app, full_verify, test_restore, "scheduler")? {
             alerts.extend(maintenance(app, job, full_verify, test_restore));
+            // copies run after GC, so they do not send data that is about to be collected
+            super::copy::start_all(app);
         }
     }
     Ok(alerts)
@@ -335,7 +337,12 @@ fn run_maintenance(app: &Arc<App>, job: i64, full_verify: bool, test_restore: bo
         }
         running == 0
     };
-    if locked {
+    // A running copy backup reads packs and chunks: GC waits for the next run then.
+    let copy_guard = if locked { app.copy_lock.try_lock().ok() } else { None };
+    if locked && copy_guard.is_none() {
+        app.gc_running.store(false, Ordering::SeqCst);
+        log("gc skipped: a copy backup is running".into());
+    } else if locked {
         let r = app.repo.gc();
         let packed = app.repo.repack_loose();
         app.gc_running.store(false, Ordering::SeqCst);
@@ -348,6 +355,7 @@ fn run_maintenance(app: &Arc<App>, job: i64, full_verify: bool, test_restore: bo
             Ok(n) => log(format!("moved {n} small chunk files into packs")),
             Err(e) => problems.push(format!("repack: {e:#}")),
         }
+        drop(copy_guard);
     } else {
         log("gc skipped: a backup is running".into());
     }

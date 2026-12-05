@@ -17,17 +17,19 @@ blake3 = "1"
 chacha20poly1305 = "0.10"
 fastcdc = "3"
 hex = "0.4"
+hmac = "0.13"
 jiff = { version = "1", features = ["tzdb-bundle-always"] }
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls-tls", "hostname"] }
 rand = "0.8"
 rusqlite = { version = "0.43", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 tar = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "fs", "io-util"] }
 tokio-util = { version = "0.7", features = ["io", "io-util"] }
 libc = "0.2"
-ureq = { version = "3", default-features = false }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 walkdir = "2"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 zip = { version = "9.8", default-features = false, features = ["deflate"] }

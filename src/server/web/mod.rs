@@ -20,10 +20,12 @@ use std::sync::Arc;
 
 mod admin;
 mod auth;
+mod copies;
 mod hosts;
 mod snapshots;
 use admin::*;
 pub use auth::*;
+use copies::*;
 pub(crate) use hosts::min_agent_version;
 use hosts::*;
 use snapshots::*;
@@ -82,6 +84,10 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/health", get(health))
         .route("/api/health/verify", post(health_verify))
         .route("/api/health/migrate", post(health_migrate))
+        .route("/api/copies", get(copies_list).post(copy_add))
+        .route("/api/copies/{name}", put(copy_put).delete(copy_delete))
+        .route("/api/copies/{name}/run", post(copy_run))
+        .route("/api/copy-test", post(copy_test))
         .route("/api/settings", get(settings_get).put(settings_put))
         .route("/api/settings/test-mail", post(test_mail))
         .route("/api/users", get(users).post(user_add))

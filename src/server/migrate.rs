@@ -242,6 +242,7 @@ mod tests {
             repo: Arc::new(Repo::open(&dir.join("repo"), [9u8; 32]).unwrap()),
             data: dir.to_path_buf(),
             gc_running: AtomicBool::new(false),
+            copy_lock: Mutex::new(()),
             snap_cache: Mutex::new(vec![]),
             sign: ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]),
             events: tokio::sync::watch::channel(String::new()).0,

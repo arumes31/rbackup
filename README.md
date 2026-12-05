@@ -187,6 +187,17 @@ each failure (about one guess per second), and a password change ends the user's
 
 Agents run on systemd and OpenRC (e.g. Alpine) hosts, x86_64 and aarch64.
 
+## Copy backups
+
+**Settings → Copy backups** mirrors the encrypted repository to a second place after each daily maintenance run (and on
+**Run now**): a directory (USB disk, NFS mount, ...) or an S3 bucket (AWS, MinIO, Backblaze B2, Wasabi; signature V4,
+path-style for self-hosted stores). Each copy is named and can be disabled. **Test** writes, reads back and removes a
+small file with the settings in the dialog.
+
+- Only changed files are sent (by size and modification time); files gone from the repository (pruned restore points, rewritten packs) are removed from the copy afterwards. Snapshots are copied after the data they reference, so a copy interrupted half-way is still consistent.
+- The copy holds only encrypted data. With the repository key it is a complete repository: a directory copy opens directly with `rbackup dr-list <copy> <keyfile>`; an S3 copy after downloading it (e.g. `aws s3 sync` or `mc mirror`).
+- GC is skipped for the day while a copy runs; a failed copy raises an alert. The S3 secret key is stored in the server's database and never sent back to the browser.
+
 ## Disaster recovery
 
 Export the repository key (Settings → Repository key) and keep it offline. **Without the key the backups cannot be read.** With a copy of the `repo` folder in the data directory and the key, no server or database is needed:
