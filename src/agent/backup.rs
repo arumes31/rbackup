@@ -375,6 +375,8 @@ pub(super) struct Opts<'a> {
     resume: &'a HashMap<String, Entry>,
     /// ignore patterns of the job
     ignore: &'a [String],
+    /// database containers with point-in-time recovery
+    pitr: &'a [String],
 }
 
 pub(super) fn backup(c: &Client, b: &BackupJob, rep: &mut Reporter) -> Result<serde_json::Value> {
@@ -391,6 +393,7 @@ pub(super) fn backup(c: &Client, b: &BackupJob, rep: &mut Reporter) -> Result<se
         per_db_dumps,
         ref chunk_ids,
         ref ignore,
+        ref pitr,
     } = *b;
     let ids = ChunkIds::from_wire(chunk_ids)?;
     let started = crate::clock::now();
@@ -449,6 +452,7 @@ pub(super) fn backup(c: &Client, b: &BackupJob, rep: &mut Reporter) -> Result<se
         prev: &prev,
         resume: &resume,
         ignore,
+        pitr,
     };
     let res = backup_inner(&mut up, &o, includes, excludes, stop, &tmpdir, rep);
     let parent_id = parent.as_ref().map(|p| p.id.clone());
@@ -522,6 +526,11 @@ pub(super) fn backup_inner(
         })
         .collect();
     let dbs = db::detect(&ctrs);
+    // log streamers first: they must already run when the base backups below are taken
+    for w in super::pitr::sync(&ctrs, &dbs, o.pitr) {
+        rep.log(format!("WARNING {w}"));
+        warnings.push(w);
+    }
     let mut db_excludes = vec![];
     for d in &dbs {
         let label = if d.container.is_empty() {
@@ -541,10 +550,22 @@ pub(super) fn backup_inner(
             if tcp && d.engine != "postgres" {
                 break;
             }
-            match dump_one(up, d, &ctrs, tcp, tmpdir, now) {
+            let pitr = !d.container.is_empty() && o.pitr.contains(&d.container);
+            match dump_one(up, d, &ctrs, tcp, tmpdir, now, pitr) {
                 Ok(e) => {
                     rep.log(format!("dumped {label}: {} bytes", e.size));
                     entries.push(e);
+                    if pitr && d.engine == "postgres" {
+                        match db::pg_basebackup_cmd(d, &ctrs).and_then(|a| stream_cmd(up, &a, tmpdir)) {
+                            Ok((chunks, hash, size)) => {
+                                rep.log(format!("base backup for point-in-time recovery of {label}: {size} bytes"));
+                                entries.push(file_entry(format!("/_db/{}/pitr-base.tar", d.container), size, chunks, hash, now));
+                            }
+                            Err(e) => warnings.push(format!(
+                                "base backup {label}: {e:#} (no point-in-time recovery from this restore point)"
+                            )),
+                        }
+                    }
                     if d.engine == "postgres" && o.per_db_dumps {
                         dump_each_db(up, d, &ctrs, tcp, tmpdir, now, rep, &mut entries, &mut warnings);
                     }
@@ -615,8 +636,30 @@ pub(super) fn backup_inner(
     Ok((entries, warnings, dbs, containers, stats))
 }
 
-pub(super) fn dump_one(up: &mut Uploader, d: &DbInfo, ctrs: &[db::Ctr], tcp: bool, tmpdir: &Path, now: i64) -> Result<Entry> {
-    let args = db::dump_cmd(d, ctrs, tcp)?;
+/// A regular file entry for generated data (dumps, base backups, logs), root-owned and private.
+pub(super) fn file_entry(path: String, size: u64, chunks: Vec<String>, hash: String, mtime: i64) -> Entry {
+    Entry {
+        path,
+        kind: 'f',
+        mode: 0o600,
+        uid: 0,
+        gid: 0,
+        mtime,
+        ctime: mtime,
+        ino: 0,
+        size,
+        target: None,
+        chunks,
+        hash: Some(hash),
+        sqlite: false,
+        xattrs: vec![],
+        sparse: false,
+        wal: None,
+    }
+}
+
+pub(super) fn dump_one(up: &mut Uploader, d: &DbInfo, ctrs: &[db::Ctr], tcp: bool, tmpdir: &Path, now: i64, pitr: bool) -> Result<Entry> {
+    let args = db::dump_cmd(d, ctrs, tcp, pitr)?;
     let errf = tmpdir.join(format!("dump-err-{}", rand::random::<u32>()));
     let mut child = std::process::Command::new(&args[0])
         .args(&args[1..])

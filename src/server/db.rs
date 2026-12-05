@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS bad_chunks(hash TEXT PRIMARY KEY, ts INTEGER, reason 
 CREATE TABLE IF NOT EXISTS copy_targets(name TEXT PRIMARY KEY, config TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
   last_job INTEGER, last_status TEXT, last_ts INTEGER);
 CREATE TABLE IF NOT EXISTS copy_state(target TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL, PRIMARY KEY(target, path)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS pitr_logs(host TEXT NOT NULL, id TEXT NOT NULL, started INTEGER, finished INTEGER,
+  ctrs TEXT NOT NULL DEFAULT '[]', size INTEGER, PRIMARY KEY(host, id));
 CREATE TABLE IF NOT EXISTS stats(day TEXT PRIMARY KEY, ts INTEGER, repo INTEGER, free INTEGER);
 "#;
 
@@ -43,6 +45,10 @@ pub const DEFAULT_EXCLUDES: &str = r#"["/proc","/sys","/dev","/run","/tmp","/var
 
 /// (table, column, declaration) added by later versions.
 const COLUMNS: &[(&str, &str, &str)] = &[
+    // point-in-time recovery: database containers whose transaction log is streamed (JSON list)
+    ("hosts", "pitr", "TEXT NOT NULL DEFAULT '[]'"),
+    // minutes between log uploads
+    ("hosts", "pitr_interval", "INTEGER NOT NULL DEFAULT 15"),
     // agent-reported health: load, uptime, disk, memory, OS, kernel, clock skew (JSON)
     ("hosts", "health", "TEXT"),
     // pending agent key during a rotation; both keys work until the agent uses the new one

@@ -91,6 +91,8 @@ fn tick_once(app: &Arc<App>) -> Result<Alerts> {
                 Some(&day),
             )?;
         }
+        // Point-in-time recovery: transaction log uploads every few minutes.
+        super::pitr::schedule(&c, now)?;
         // 2. Missed: still queued after the retry window (agent offline).
         let missed: Vec<(i64, String)> = c
             .prepare("SELECT id, host FROM jobs WHERE status='queued' AND deadline IS NOT NULL AND deadline < ?1")?
@@ -220,6 +222,10 @@ pub fn prune_host(app: &Arc<App>, host: &str) -> Result<Vec<String>> {
             .execute("DELETE FROM snapshots WHERE host=?1 AND id=?2", params![host, id])?;
         deleted.push(id.clone());
     }
+    let logs = super::pitr::prune(app, host)?;
+    if logs > 0 {
+        deleted.push(format!("{logs} log uploads older than the oldest restore point"));
+    }
     Ok(deleted)
 }
 
@@ -329,9 +335,11 @@ fn run_maintenance(app: &Arc<App>, job: i64, full_verify: bool, test_restore: bo
     // GC under the repo lock: only when no backup runs, and none starts meanwhile.
     let locked = {
         let c = app.db();
-        let running: i64 = c.query_row("SELECT count(*) FROM jobs WHERE kind='backup' AND status='running'", [], |r| {
-            r.get(0)
-        })?;
+        let running: i64 = c.query_row(
+            "SELECT count(*) FROM jobs WHERE kind IN ('backup','pitr') AND status='running'",
+            [],
+            |r| r.get(0),
+        )?;
         if running == 0 {
             app.gc_running.store(true, Ordering::SeqCst);
         }

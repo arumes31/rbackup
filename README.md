@@ -125,6 +125,17 @@ backup containers that merely ship `pg_dumpall` are ignored.
 - A dump that fails or exits non-zero is *not* stored. Instead the raw files are kept, and the run ends with a warning and an e-mail alert.
 - For anything without a consistent online method, list the container or systemd unit under **Stop during backup**. It is stopped for the file walk and always restarted afterwards.
 
+### Point-in-time recovery
+
+Optional, per database container (**Job settings → Application-aware processing**), for
+PostgreSQL and MySQL/MariaDB in Docker:
+
+- The agent starts a helper container `rbackup-pitr-<container>` from the database's own image, in the database container's network, that streams the transaction log into `/var/lib/rbackup/pitr/<container>` on the host: `pg_receivewal` (no replication slot, so a stopped agent never fills the database's disk; a gap shows up when a restore needs the missing log) or `mariadb-binlog`/`mysqlbinlog --raw --stop-never`. It restarts with Docker and survives agent restarts; switching the option off removes it at the next backup.
+- Every *interval* minutes (default 15) a log upload sends the spool as a log manifest (repository `pitr/<host>/`, encrypted and deduplicated like everything else; copy backups include it) and deletes the complete files. Uploads older than the oldest restore point are pruned with it.
+- Backups add a base: `pg_basebackup` as `/_db/<container>/pitr-base.tar` for PostgreSQL; MySQL/MariaDB dumps record their binlog position (`--master-data=2` / `--source-data=2`). MySQL/MariaDB need binary logging (`--log-bin`).
+- **Databases & services → Restore to a point in time** picks the newest restore point before the chosen second plus the logs after it. PostgreSQL: a new data directory on the target host with `recovery.signal`, `restore_command` and `recovery_target_time` set; start PostgreSQL of the same major version on it and it opens at that time (the running database is not touched). MySQL/MariaDB: the dump is loaded into the target container and the binlogs are replayed until that time.
+- When the agent itself runs in a container, mount `/var/lib/rbackup/pitr` at the same path inside it as on the Docker host (the helper bind-mounts the host path).
+
 ## Agent lifecycle
 
 - **Health:** with every poll the agent reports load, memory, root disk, uptime, OS, kernel, architecture and its clock. The host page shows them; a clock more than 30 s off and agents whose version differs from the server are flagged in the job grid and the status bar.

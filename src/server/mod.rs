@@ -3,6 +3,7 @@
 mod copy;
 pub mod db;
 mod migrate;
+mod pitr;
 mod policy;
 mod s3;
 mod sched;
@@ -137,6 +138,7 @@ pub async fn run_server() -> Result<()> {
     let conn = db::open(&data.join("db/rbackup.db"))?;
     web::ensure_admin(&conn, &data)?;
     reindex(&conn, &repo)?;
+    pitr::reindex(&conn, &repo)?;
     // Jobs that were running when the server stopped will never report back.
     conn.execute(
         "UPDATE jobs SET status='failed', error='server restarted while job was running', finished=?1 WHERE status='running' AND kind IN ('maintenance','verify','copy','export')",
@@ -492,7 +494,9 @@ fn dispatch(app: &App, host: &str, poll_began: i64) -> R<Option<Command>> {
         }
     }
     // While chunk ids are migrated, jobs that read or write chunks wait in the queue.
-    if app.repo.format() == crate::repo::Format::Migrating && matches!(kind.as_str(), "backup" | "restore" | "dbrestore") {
+    if app.repo.format() == crate::repo::Format::Migrating
+        && matches!(kind.as_str(), "backup" | "restore" | "dbrestore" | "pitr" | "pitrrestore")
+    {
         return Ok(None);
     }
     let chunk_ids = app.repo.chunk_ids().to_wire();
@@ -509,18 +513,30 @@ fn dispatch(app: &App, host: &str, poll_began: i64) -> R<Option<Command>> {
                 return Ok(None);
             }
             #[allow(clippy::type_complexity)]
-            let (includes, excludes, stop, one_fs, fs_snapshot, per_db, ignore): (
+            let (includes, excludes, stop, one_fs, fs_snapshot, per_db, ignore, pitr): (
                 String,
                 String,
                 String,
                 bool,
                 bool,
                 bool,
+                String,
                 String,
             ) = c.query_row(
-                "SELECT includes, excludes, stop_services, one_fs, fs_snapshot, per_db_dumps, ignore FROM hosts WHERE name=?1",
+                "SELECT includes, excludes, stop_services, one_fs, fs_snapshot, per_db_dumps, ignore, pitr FROM hosts WHERE name=?1",
                 [host],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
             )?;
             let bwlimit = host_bwlimit(&c, host)?;
             let mut ex = json_list(&db::setting(&c, "default_excludes"));
@@ -554,8 +570,33 @@ fn dispatch(app: &App, host: &str, poll_began: i64) -> R<Option<Command>> {
                 per_db_dumps: per_db,
                 chunk_ids,
                 ignore: json_list(&ignore),
+                pitr: json_list(&pitr),
             })
         }
+        "pitr" => {
+            if app.gc_running.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            let containers: String = c.query_row("SELECT pitr FROM hosts WHERE name=?1", [host], |r| r.get(0))?;
+            let snapshot_id = crate::clock::utc("%Y%m%dT%H%M%SZ");
+            c.execute(
+                "UPDATE jobs SET params=json_set(params, '$.snapshot_id', ?1) WHERE id=?2",
+                params![snapshot_id, id],
+            )?;
+            Command::PitrUpload {
+                job: id,
+                snapshot_id,
+                containers: json_list(&containers),
+                chunk_ids,
+            }
+        }
+        "pitrrestore" => Command::PitrRestore {
+            job: id,
+            engine: p["engine"].as_str().unwrap_or("").into(),
+            target: p["target"].as_str().unwrap_or("").into(),
+            time: p["time"].as_i64().unwrap_or(0),
+            chunk_ids,
+        },
         "restore" => Command::Restore {
             job: id,
             target: p["target"].as_str().unwrap_or("").into(),
@@ -768,7 +809,7 @@ async fn agent_progress(
 async fn agent_snapshot(State(app): St, headers: HeaderMap, Path(id): Path<i64>, body: Body) -> R<StatusCode> {
     let host = agent_host(&app, &headers)?;
     let (kind, p) = running_job(&app, &host, id)?;
-    if kind != "backup" {
+    if kind != "backup" && kind != "pitr" {
         return Err(err(StatusCode::BAD_REQUEST, "not a backup job"));
     }
     let body = agent_body(body).await?;
@@ -811,6 +852,16 @@ async fn agent_snapshot(State(app): St, headers: HeaderMap, Path(id): Path<i64>,
         }
         // Make all uploaded chunks durable before the snapshot that references them.
         app2.repo.sync()?;
+        if kind == "pitr" {
+            if s.entries.iter().any(|e| !e.path.starts_with("/_pitr/")) {
+                return Err(err(StatusCode::BAD_REQUEST, "a log upload holds only /_pitr/ entries"));
+            }
+            s.kind = "pitr".into();
+            pitr::commit(&app2, &s)?;
+            let c = app2.db();
+            db::append_log(&c, id, &[format!("logs stored ({} files)", s.entries.len())])?;
+            return Ok(());
+        }
         app2.repo.save_snapshot(&s)?;
         let c = app2.db();
         let healed: Vec<String> = c
@@ -879,6 +930,31 @@ async fn agent_entries(State(app): St, headers: HeaderMap, Path(id): Path<i64>) 
     let (kind, p) = running_job(&app, &host, id)?;
     let src_host = p["src_host"].as_str().unwrap_or("").to_string();
     let snap = p["snapshot"].as_str().unwrap_or("").to_string();
+    if kind == "pitrrestore" {
+        let app2 = app.clone();
+        return Ok(tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let find = |s: &Snapshot, path: &str| {
+                s.entries
+                    .iter()
+                    .find(|e| e.path == path)
+                    .cloned()
+                    .context("file gone from the repository")
+            };
+            let base = app2.snapshot(&src_host, p["base"][0].as_str().unwrap_or(""))?;
+            let mut sel = vec![find(&base, p["base"][1].as_str().unwrap_or(""))?];
+            let mut logs: std::collections::HashMap<String, Snapshot> = std::collections::HashMap::new();
+            for l in p["logs"].as_array().into_iter().flatten() {
+                let (log, path) = (l[0].as_str().unwrap_or(""), l[1].as_str().unwrap_or(""));
+                if !logs.contains_key(log) {
+                    logs.insert(log.to_string(), app2.repo.load_log(&src_host, log)?);
+                }
+                sel.push(find(&logs[log], path)?);
+            }
+            Ok(zstd::encode_all(&serde_json::to_vec(&sel)?[..], 3)?)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!(e))??);
+    }
     let paths: Vec<String> = match kind.as_str() {
         "restore" => serde_json::from_value(p["paths"].clone()).unwrap_or_default(),
         "dbrestore" => vec![p["path"].as_str().unwrap_or("").to_string()],

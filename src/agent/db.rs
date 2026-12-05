@@ -88,6 +88,8 @@ pub fn containers() -> Vec<Ctr> {
             mounts: i.mounts.into_iter().map(|m| (m.source, m.destination)).collect(),
             cmd: i.config.cmd.unwrap_or_default(),
         })
+        // our log streamers share the database's network: not a database of their own
+        .filter(|c| !c.name.starts_with("rbackup-pitr-"))
         .collect()
 }
 
@@ -178,7 +180,7 @@ fn patroni(name: &str) -> Option<Patroni> {
 }
 
 /// Extra docker-exec env and pg arguments for a container's Postgres.
-fn pg_conn(c: &Ctr, tcp: bool) -> (Vec<String>, Vec<String>) {
+pub(super) fn pg_conn(c: &Ctr, tcp: bool) -> (Vec<String>, Vec<String>) {
     if let Some(p) = patroni(&c.name) {
         let mut env = vec![format!("PGPASSWORD={}", p.password)];
         if !p.sslmode.is_empty() {
@@ -221,7 +223,7 @@ fn cmd_arg(cmd: &[String], flag: &str) -> Option<String> {
     })
 }
 
-fn env_first(c: &Ctr, keys: &[&str]) -> Option<String> {
+pub(super) fn env_first(c: &Ctr, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|k| c.env.get(*k).filter(|v| !v.is_empty()).cloned())
 }
 
@@ -311,10 +313,34 @@ pub fn detect(ctrs: &[Ctr]) -> Vec<DbInfo> {
 
 const MYSQL_SH: &str = r#"exec "$(command -v mariadb-dump || command -v mysqldump)" "$@""#;
 const MYSQL_CLI_SH: &str = r#"exec "$(command -v mariadb || command -v mysql)" "$@""#;
+/// Dump that records the binlog position (a comment), where point-in-time replay starts.
+const MYSQL_PITR_SH: &str = r#"D="$(command -v mariadb-dump || command -v mysqldump)"; case "$D" in *mariadb*) P=--master-data=2 ;; *) P=--source-data=2 ;; esac; exec "$D" "$P" "$@""#;
+
+/// Login for MySQL/MariaDB client tools in a container: root if its password is known, else
+/// the application user.
+pub(super) fn mysql_login(c: &Ctr) -> (String, Option<String>) {
+    match env_first(c, &["MYSQL_ROOT_PASSWORD", "MARIADB_ROOT_PASSWORD"]) {
+        Some(pw) => ("root".into(), Some(pw)),
+        None => (
+            env_first(c, &["MYSQL_USER", "MARIADB_USER"]).unwrap_or_else(|| "root".into()),
+            env_first(c, &["MYSQL_PASSWORD", "MARIADB_PASSWORD"]),
+        ),
+    }
+}
+
+/// Physical base backup of a Postgres container as one tar on stdout (WAL comes from the log
+/// streamer: point-in-time recovery).
+pub fn pg_basebackup_cmd(db: &DbInfo, ctrs: &[Ctr]) -> Result<Vec<String>> {
+    let (mut a, conn) = pg_tool(db, ctrs, false, "pg_basebackup", false)?;
+    a.extend(conn);
+    a.extend(["-D", "-", "-Ft", "-X", "none", "-c", "fast"].map(String::from));
+    Ok(a)
+}
 
 /// Argument vector that writes a full logical dump of the database to stdout.
 /// `tcp` retries Postgres over 127.0.0.1 when the socket is not usable.
-pub fn dump_cmd(db: &DbInfo, ctrs: &[Ctr], tcp: bool) -> Result<Vec<String>> {
+pub fn dump_cmd(db: &DbInfo, ctrs: &[Ctr], tcp: bool, pitr: bool) -> Result<Vec<String>> {
+    let mysql_sh = if pitr { MYSQL_PITR_SH } else { MYSQL_SH };
     let s = |x: &str| x.to_string();
     if db.container.is_empty() {
         return Ok(match db.engine.as_str() {
@@ -324,7 +350,7 @@ pub fn dump_cmd(db: &DbInfo, ctrs: &[Ctr], tcp: bool) -> Result<Vec<String>> {
             "mysql" => [
                 "sh",
                 "-c",
-                MYSQL_SH,
+                mysql_sh,
                 "sh",
                 "--all-databases",
                 "--single-transaction",
@@ -371,7 +397,7 @@ pub fn dump_cmd(db: &DbInfo, ctrs: &[Ctr], tcp: bool) -> Result<Vec<String>> {
             } else {
                 "--single-transaction"
             };
-            a.extend([c.name.clone(), s("sh"), s("-c"), s(MYSQL_SH), s("sh"), format!("-u{user}")]);
+            a.extend([c.name.clone(), s("sh"), s("-c"), s(mysql_sh), s("sh"), format!("-u{user}")]);
             a.extend(scope);
             a.extend([s(consistency), s("--routines"), s("--events"), s("--triggers"), s("--hex-blob")]);
         }
@@ -494,13 +520,7 @@ pub fn load_cmd(engine: &str, container: &str, ctrs: &[Ctr], database: &str, tab
             a.extend([s("-d"), s("postgres"), s("-q")]);
         }
         "mysql" => {
-            let (user, pw) = match env_first(c, &["MYSQL_ROOT_PASSWORD", "MARIADB_ROOT_PASSWORD"]) {
-                Some(pw) => (s("root"), Some(pw)),
-                None => (
-                    env_first(c, &["MYSQL_USER", "MARIADB_USER"]).unwrap_or_else(|| s("root")),
-                    env_first(c, &["MYSQL_PASSWORD", "MARIADB_PASSWORD"]),
-                ),
-            };
+            let (user, pw) = mysql_login(c);
             if let Some(pw) = pw {
                 a.extend([s("-e"), format!("MYSQL_PWD={pw}")]);
             }
@@ -682,7 +702,7 @@ crond"
             method: "dump".into(),
             data_dir: String::new(),
         };
-        let a = dump_cmd(&db, &[c], false).unwrap();
+        let a = dump_cmd(&db, &[c], false, false).unwrap();
         assert!(a.contains(&"MYSQL_PWD=pw".to_string()));
         assert!(a.contains(&"--lock-all-tables".to_string()));
         assert!(a.contains(&"--all-databases".to_string()));
@@ -696,7 +716,7 @@ crond"
             method: "dump".into(),
             data_dir: String::new(),
         };
-        let a = dump_cmd(&db, &[p], true).unwrap();
+        let a = dump_cmd(&db, &[p], true, false).unwrap();
         assert_eq!(
             &a[2..],
             ["pg", "pg_dumpall", "-U", "app", "-h", "127.0.0.1", "--clean", "--if-exists"]

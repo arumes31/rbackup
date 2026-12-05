@@ -5,6 +5,7 @@ mod backup;
 mod client;
 pub mod db;
 mod fsx;
+mod pitr;
 mod report;
 mod restore;
 mod update;
@@ -116,7 +117,11 @@ fn describe(cmd: &Command) -> String {
     let mut cmd = cmd.clone();
     match &mut cmd {
         Command::RotateKey { job, .. } => return format!("RotateKey {{ job: {job}, key: <redacted> }}"),
-        Command::Backup(BackupJob { chunk_ids, .. }) | Command::Restore { chunk_ids, .. } | Command::DbRestore { chunk_ids, .. }
+        Command::Backup(BackupJob { chunk_ids, .. })
+        | Command::Restore { chunk_ids, .. }
+        | Command::DbRestore { chunk_ids, .. }
+        | Command::PitrUpload { chunk_ids, .. }
+        | Command::PitrRestore { chunk_ids, .. }
             if !chunk_ids.is_empty() =>
         {
             *chunk_ids = "<keyed>".into()
@@ -162,6 +167,19 @@ fn execute(c: &Client, cmd: &Command, rep: &mut Reporter) -> Result<serde_json::
             table,
             chunk_ids,
         } => db_restore(c, *job, engine, container, database, table, ChunkIds::from_wire(chunk_ids)?, rep),
+        Command::PitrUpload {
+            job,
+            snapshot_id,
+            containers,
+            chunk_ids,
+        } => pitr::upload(c, *job, snapshot_id, containers, ChunkIds::from_wire(chunk_ids)?, rep),
+        Command::PitrRestore {
+            job,
+            engine,
+            target,
+            time,
+            chunk_ids,
+        } => pitr::restore(c, *job, engine, target, *time, ChunkIds::from_wire(chunk_ids)?, rep),
         Command::Detect { .. } => {
             let ctrs = db::containers();
             Ok(serde_json::json!({
@@ -229,6 +247,24 @@ mod tests {
         l.target = Some("other".into());
         assert!(!already_restored(&d.path().join("l"), &l));
         assert!(!already_restored(&d.path().join("missing"), &e));
+    }
+
+    #[test]
+    fn binlog_positions() {
+        let maria = "-- MariaDB dump
+--
+-- CHANGE MASTER TO MASTER_LOG_FILE='binlog.000002', MASTER_LOG_POS=325;
+";
+        assert_eq!(pitr::binlog_position(maria), Some(("binlog.000002".into(), 325)));
+        let mysql = "-- CHANGE REPLICATION SOURCE TO SOURCE_LOG_FILE='mysql-bin.000010', SOURCE_LOG_POS=157;";
+        assert_eq!(pitr::binlog_position(mysql), Some(("mysql-bin.000010".into(), 157)));
+        assert_eq!(
+            pitr::binlog_position(
+                "-- no position here
+CREATE TABLE t (x int);"
+            ),
+            None
+        );
     }
 
     #[test]
