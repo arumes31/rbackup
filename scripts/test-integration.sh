@@ -9,7 +9,7 @@ IMAGE=${IMAGE:-rbackup:test}
 P=rbit$$
 NET=$P-net
 cleanup() {
-  docker rm -f $P-server $P-agent $P-pg $P-mdb $P-mail $P-cli $P-minio >/dev/null 2>&1 || true
+  docker rm -f $P-server $P-agent $P-pg $P-mdb $P-mail $P-cli $P-s3 >/dev/null 2>&1 || true
   docker network rm $NET >/dev/null 2>&1 || true
 }
 [ "${KEEP:-}" = 1 ] || trap cleanup EXIT
@@ -19,7 +19,9 @@ docker network create $NET >/dev/null
 docker run -d --name $P-pg --network $NET -e POSTGRES_PASSWORD=pgpw -e POSTGRES_USER=app postgres:16-alpine >/dev/null
 docker run -d --name $P-mdb --network $NET -e MARIADB_ROOT_PASSWORD=mdbpw mariadb:11 >/dev/null
 docker run -d --name $P-mail --network $NET axllent/mailpit:latest >/dev/null
-docker run -d --name $P-minio --network $NET -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minio-pass-123 minio/minio:latest server /data >/dev/null
+docker run -d --name $P-s3 --network $NET --entrypoint sh chrislusf/seaweedfs:latest -c   'echo "{\"identities\":[{\"name\":\"admin\",\"credentials\":[{\"accessKey\":\"s3admin\",\"secretKey\":\"s3-pass-123\"}],\"actions\":[\"Admin\",\"Read\",\"Write\",\"List\"]}]}" > /tmp/s3.json && exec weed server -dir=/data -s3 -s3.config=/tmp/s3.json' >/dev/null
+# aws-cli against the S3 test server
+s3cli() { MSYS_NO_PATHCONV=1 docker run --rm --network $NET -e AWS_ACCESS_KEY_ID=s3admin -e AWS_SECRET_ACCESS_KEY=s3-pass-123 -e AWS_DEFAULT_REGION=us-east-1   --entrypoint sh amazon/aws-cli:latest -c "$1"; }
 # Retention lock off: the test prunes restore points made seconds ago.
 docker run -d --name $P-server --network $NET -e RBACKUP_ADMIN_PASSWORD=admin-pass-123 -e RBACKUP_LISTEN=0.0.0.0:8470 -e RBACKUP_RETENTION_LOCK_DAYS=0 "$IMAGE" >/dev/null
 # Privileged: the btrfs snapshot stage mounts a loop device (the docker socket gives root anyway).
@@ -401,11 +403,11 @@ docker exec $P-server sh -c '
   grep -q hello /tmp/dr/testdata/sub/hello.txt'
 echo "DR restore ok"
 
-echo "== copy backups (directory + S3 on MinIO)"
+echo "== copy backups (directory + S3 on SeaweedFS)"
 docker exec $P-server mkdir -p /data/copy
-docker run --rm --network $NET --entrypoint sh minio/mc:latest -c   "until mc alias set m http://$P-minio:9000 minioadmin minio-pass-123 >/dev/null 2>&1; do sleep 1; done; mc mb -q m/rb" >/dev/null
+s3cli "for i in \$(seq 60); do aws --endpoint-url http://$P-s3:8333 s3 mb s3://rbk >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1" || { echo "FAIL: S3 test server"; exit 1; }
 capi POST /api/copies -d '{"name":"usb","config":{"kind":"path","path":"/data/copy"}}' >/dev/null
-S3CFG='{"kind":"s3","s3":{"endpoint":"http://'$P'-minio:9000","region":"us-east-1","bucket":"rb","prefix":"site1/","access_key":"minioadmin","secret_key":"minio-pass-123","path_style":true}}'
+S3CFG='{"kind":"s3","s3":{"endpoint":"http://'$P'-s3:8333","region":"us-east-1","bucket":"rbk","prefix":"site1/","access_key":"s3admin","secret_key":"s3-pass-123","path_style":true}}'
 capi POST /api/copy-test -d '{"name":"s3","config":'"$S3CFG"'}' >/dev/null || { echo "FAIL: S3 connection test"; exit 1; }
 capi POST /api/copies -d '{"name":"s3","config":'"$S3CFG"'}' >/dev/null
 for t in usb s3; do
@@ -416,7 +418,7 @@ done
 capi GET /api/copies | docker exec -i $P-cli jq -e 'map(select(.name=="s3"))[0].config.s3.secret_key == "********"' >/dev/null || { echo "FAIL: secret key exposed"; exit 1; }
 N=$(docker exec $P-server sh -c 'ls /data/repo/snapshots/testhost | wc -l')
 docker exec $P-server sh -c 'rbackup dr-list /data/copy /data/keys/repo.key testhost | tail -1' | grep -q . || { echo "FAIL: directory copy not readable"; exit 1; }
-M=$(docker run --rm --network $NET --entrypoint sh minio/mc:latest -c   "mc alias set m http://$P-minio:9000 minioadmin minio-pass-123 >/dev/null && mc ls --recursive m/rb/site1/snapshots/testhost/ | wc -l")
+M=$(s3cli "aws --endpoint-url http://$P-s3:8333 s3 ls --recursive s3://rbk/site1/snapshots/testhost/ | wc -l")
 [ "$M" = "$N" ] || { echo "FAIL: S3 copy has $M restore points, repository $N"; exit 1; }
 # a second run sends nothing new
 J=$(capi POST /api/copies/s3/run | docker exec -i $P-cli jq .job)
