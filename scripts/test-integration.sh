@@ -351,6 +351,20 @@ job_field $B .error | grep -q "agent restarted" || { job_field $B .error; echo "
 B=$(capi POST /api/hosts/testhost/run -d '{"full":false}' | docker exec -i $P-cli jq .job)
 [ "$(wait_done $B)" = success ] || { job_field $B '.error, .log' | tail -20; echo "FAIL: backup after agent kill"; exit 1; }
 job_field $B .log | grep -q "resuming: [1-9]" || { job_field $B .log | head -5; echo "FAIL: interrupted run not resumed"; exit 1; }
+# a restore interrupted by an agent restart continues on its own and skips finished files
+SN=$(capi GET /api/hosts/testhost/snapshots | docker exec -i $P-cli jq -r '.[0].id')
+R=$(capi POST /api/restore -d "{\"host\":\"testhost\",\"snapshot\":\"$SN\",\"paths\":[\"/testdata/c1\"],\"target_host\":\"testhost\",\"target_path\":\"/restore-c1\",\"overwrite\":\"skip\"}" | docker exec -i $P-cli jq .job)
+wait_read $R 100
+docker exec $P-agent pkill -x rbackup
+[ "$(wait_done $R)" = failed ] || { echo "FAIL: interrupted restore not failed"; exit 1; }
+for i in $(seq 20); do R2=$(job_field $R .log | grep -o 'resumed as job [0-9]*' | awk '{print $4}'); [ -n "$R2" ] && break; sleep 1; done
+[ -n "$R2" ] || { job_field $R .log | tail -5; echo "FAIL: interrupted restore not resumed"; exit 1; }
+[ "$(wait_done $R2)" = success ] || { job_field $R2 '.error, .log' | tail -20; echo "FAIL: resumed restore"; exit 1; }
+job_field $R2 .log | grep -q "already restored by the interrupted run" || { job_field $R2 .log | tail -3; echo "FAIL: resumed restore started over"; exit 1; }
+[ "$(docker exec $P-agent sh -c 'ls /restore-c1/testdata/c1 | wc -l')" = 300 ] || { echo "FAIL: resumed restore incomplete"; exit 1; }
+docker exec $P-agent sh -c 'cd /testdata/c1 && sha256sum f* | sort > /tmp/a; cd /restore-c1/testdata/c1 && sha256sum f* | sort > /tmp/b; cmp -s /tmp/a /tmp/b && ! ls -A /restore-c1/testdata/c1 | grep -q rbackup-tmp' || { echo "FAIL: resumed restore differs"; exit 1; }
+docker exec $P-agent rm -rf /restore-c1
+echo "restore resumed after an agent restart"
 docker exec $P-agent rm -rf /testdata/c1 /testdata/c2 /testdata/c3
 capi PUT /api/hosts/testhost -d '{"schedule":"","tz":"","includes":["/testdata"],"excludes":[],"stop_services":[],"retention":14,"full_day":0,"paused":false,"bwlimit_kbit":0}' >/dev/null
 echo "killed agent: job failed at once, next run resumed from the checkpoint"
