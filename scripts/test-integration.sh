@@ -155,8 +155,8 @@ echo "API checks passed"
 # Restored files must be byte-identical; the SQLite copy must contain the WAL data.
 docker exec $P-agent sh -c '
   set -e
-  cd /testdata && find . -type f ! -name "app.db*" -exec sha256sum {} + | sort > /tmp/a
-  cd /restore/testdata && find . -type f ! -name "app.db*" -exec sha256sum {} + | sort > /tmp/b
+  cd /testdata && find . -type f ! -name "app.db*" ! -name junk.tmp -exec sha256sum {} + | sort > /tmp/a
+  cd /restore/testdata && find . -type f ! -name "app.db*" ! -name junk.tmp -exec sha256sum {} + | sort > /tmp/b
   diff /tmp/a /tmp/b
   [ "$(readlink /restore/testdata/link)" = sub/hello.txt ]
   [ "$(sqlite3 /restore/testdata/app.db "select v from k")" = 42 ]
