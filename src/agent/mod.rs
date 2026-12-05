@@ -216,6 +216,8 @@ mod tests {
         assert!(!sub.matches("/mnt/usb1/other"));
         assert!(sub.matches("/mnt/usb1/cache/x"));
         assert!(ex.for_include("/").matches("/mnt/usb1"));
+        // an include of "/" overrides an exclude of "/"
+        assert!(!Excludes::new(["/".to_string()]).for_include("/").matches("/etc"));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! SQLite: configuration, jobs, run history, users. Snapshot rows are a cache of the repo
 //! and are rebuilt from it at startup (`reindex`).
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub const SCHEMA: &str = r#"
@@ -87,11 +87,12 @@ pub fn open(path: &std::path::Path) -> Result<Connection> {
     // WAL lets the UI read while a backup commits; it silently stays "delete" on filesystems
     // without shared memory (some network mounts), so check what SQLite actually chose.
     let mode: String = c.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
-    if !mode.eq_ignore_ascii_case("wal") {
+    if mode.eq_ignore_ascii_case("wal") {
+        // In WAL mode NORMAL only risks the last commits on power loss, never corruption.
+        c.execute_batch("PRAGMA synchronous=NORMAL;")?;
+    } else {
         eprintln!("warning: SQLite journal mode is {mode:?}, not WAL (filesystem without shared memory?)");
     }
-    // In WAL mode NORMAL only risks the last commits on power loss, never corruption.
-    c.execute_batch("PRAGMA synchronous=NORMAL;")?;
     c.execute_batch(SCHEMA)?;
     // Columns added after the first release (CREATE TABLE IF NOT EXISTS keeps old tables as they are).
     for (table, col, decl) in COLUMNS {
@@ -135,7 +136,10 @@ pub fn optimize(c: &Connection, vacuum: bool) -> Result<(i64, i64)> {
     if vacuum {
         c.execute_batch("VACUUM;")?;
     }
-    c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    let busy: i64 = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    if busy != 0 {
+        bail!("WAL checkpoint incomplete: a reader kept the database busy (retried at the next upkeep)");
+    }
     Ok((before, size(c)?))
 }
 

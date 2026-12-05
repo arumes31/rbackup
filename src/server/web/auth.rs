@@ -79,10 +79,6 @@ pub fn ensure_admin(c: &Connection, data: &std::path::Path) -> Result<()> {
         return Ok(());
     }
     let pw = std::env::var("RBACKUP_ADMIN_PASSWORD").unwrap_or_else(|_| hex::encode(rand::random::<[u8; 12]>()));
-    c.execute(
-        "INSERT INTO users(name, hash, role) VALUES ('admin', ?1, 'admin')",
-        [hash_password(&pw)?],
-    )?;
     {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
@@ -95,6 +91,11 @@ pub fn ensure_admin(c: &Connection, data: &std::path::Path) -> Result<()> {
             .open(&f)?;
         w.write_all(format!("{pw}\n").as_bytes())?;
     }
+    // after the file: if writing it failed, the next start creates the account again
+    c.execute(
+        "INSERT INTO users(name, hash, role) VALUES ('admin', ?1, 'admin')",
+        [hash_password(&pw)?],
+    )?;
     eprintln!("created user 'admin'; password written to {}", f.display());
     Ok(())
 }
@@ -131,12 +132,17 @@ pub(super) async fn login(State(app): St, Json(l): Json<Login>) -> R<Response> {
         return Err(err(StatusCode::UNAUTHORIZED, "wrong user or password"));
     }
     drop(_gate);
-    let role = row.map(|r| r.1).unwrap_or_default();
+    let (hash, role) = row.unwrap_or_default();
     let tok = hex::encode(rand::random::<[u8; 32]>());
-    app.db().execute(
-        "INSERT INTO sessions(token_hash, user, expires) VALUES (?1, ?2, ?3)",
-        params![crate::repo::hash_hex(tok.as_bytes()), l.user, db::now() + SESSION_TTL],
+    // Only while the checked password is still current: a password change in between has
+    // already ended the user's sessions and must not miss this one.
+    let n = app.db().execute(
+        "INSERT INTO sessions(token_hash, user, expires) SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM users WHERE name=?2 AND hash=?4)",
+        params![crate::repo::hash_hex(tok.as_bytes()), l.user, db::now() + SESSION_TTL, hash],
     )?;
+    if n == 0 {
+        return Err(err(StatusCode::UNAUTHORIZED, "the password was changed, log in again"));
+    }
     db::audit(&app.db(), &l.user, "login", "");
     Ok((
         [(

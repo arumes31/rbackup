@@ -40,7 +40,11 @@ impl Excludes {
     /// Excludes that still apply below `include`: an explicit include wins over an exclude
     /// covering it (e.g. include /mnt/usb1 despite the default /mnt exclude).
     pub fn for_include(&self, include: &str) -> Excludes {
-        let inc = include.trim_end_matches('/');
+        let inc = if include.len() > 1 {
+            include.trim_end_matches('/')
+        } else {
+            include
+        };
         let covers = |ex: &str| !ex.starts_with('*') && (inc == ex || (inc.starts_with(ex) && inc.as_bytes().get(ex.len()) == Some(&b'/')));
         Excludes(self.0.iter().filter(|ex| !covers(ex)).cloned().collect())
     }
@@ -327,6 +331,16 @@ pub(super) fn backup(
 
     let tmpdir = PathBuf::from(format!("/var/tmp/rbackup-{job}"));
     fs::create_dir_all(&tmpdir)?;
+    // Staged database copies: private to the agent, and not a directory another user prepared.
+    #[cfg(unix)]
+    {
+        let m = fs::symlink_metadata(&tmpdir)?;
+        // SAFETY: geteuid has no preconditions.
+        if !m.is_dir() || std::os::unix::fs::MetadataExt::uid(&m) != unsafe { libc::geteuid() } {
+            bail!("{} is not a directory owned by the agent", tmpdir.display());
+        }
+        fs::set_permissions(&tmpdir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    }
     let o = Opts {
         full,
         per_db_dumps,

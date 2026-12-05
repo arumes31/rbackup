@@ -718,11 +718,14 @@ async fn agent_snapshot(State(app): St, headers: HeaderMap, Path(id): Path<i64>,
                 uniq.insert(ch.as_str());
             }
         }
-        let missing = uniq.iter().filter(|h| !app2.repo.has_chunk(h)).count();
-        if missing > 0 {
+        let missing: Vec<String> = uniq.iter().filter(|h| !app2.repo.has_chunk(h)).map(|h| h.to_string()).collect();
+        if !missing.is_empty() {
+            // Lost from the repository (the agent assumed them stored from its parent): as bad
+            // chunks the next parent leaves out the files using them, which are read again.
+            db::record_bad_chunks(&app2.db(), &missing, "missing at snapshot commit");
             return Err(err(
                 StatusCode::BAD_REQUEST,
-                format!("{missing} referenced chunks are missing, snapshot rejected"),
+                format!("{} referenced chunks are missing, snapshot rejected", missing.len()),
             ));
         }
         // Make all uploaded chunks durable before the snapshot that references them.
