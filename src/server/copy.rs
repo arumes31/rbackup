@@ -33,6 +33,25 @@ pub struct TargetConfig {
 
 pub const SECRET_MASK: &str = "********";
 
+/// `p` with symlinks resolved, also when it does not exist yet (its nearest existing ancestor
+/// is resolved and the rest appended): a link must not hide that a path is inside another.
+fn resolved(p: &Path) -> PathBuf {
+    let mut rest = vec![];
+    let mut base = p;
+    loop {
+        if let Ok(c) = base.canonicalize() {
+            return rest.iter().rev().fold(c, |a, n| a.join(n));
+        }
+        match (base.parent(), base.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                base = parent;
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
 impl TargetConfig {
     pub fn validate(&self, repo_root: &Path) -> Result<()> {
         match self.kind.as_str() {
@@ -41,8 +60,7 @@ impl TargetConfig {
                 if !p.is_absolute() || self.path.contains("/../") || self.path.ends_with("/..") {
                     bail!("the copy directory must be an absolute path");
                 }
-                let root = repo_root.canonicalize().unwrap_or_else(|_| repo_root.to_path_buf());
-                let target = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+                let (root, target) = (resolved(repo_root), resolved(p));
                 if target.starts_with(&root) || root.starts_with(&target) {
                     bail!("the copy directory must be outside the repository");
                 }
@@ -424,5 +442,21 @@ mod tests {
             ..Default::default()
         };
         assert!(bad.validate(a.repo.root()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn target_through_a_symlink_into_the_repository_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        std::os::unix::fs::symlink(&repo, d.path().join("link")).unwrap();
+        let t = |p: PathBuf| TargetConfig {
+            kind: "path".into(),
+            path: p.to_string_lossy().into(),
+            ..Default::default()
+        };
+        assert!(t(d.path().join("link/new/dir")).validate(&repo).is_err());
+        assert!(t(d.path().join("elsewhere/dir")).validate(&repo).is_ok());
     }
 }
