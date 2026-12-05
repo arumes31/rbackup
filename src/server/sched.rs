@@ -359,7 +359,9 @@ fn run_maintenance(app: &Arc<App>, job: i64, full_verify: bool, test_restore: bo
     )?;
 
     // SQLite upkeep; VACUUM only with the monthly full verification (it rewrites the whole file).
-    match db::optimize(&app.db(), full_verify) {
+    // separate statement: a guard in the match scrutinee would live through the arms (log locks too)
+    let upkeep = db::optimize(&app.db(), full_verify);
+    match upkeep {
         Ok((a, b)) => log(format!(
             "database: analyzed{} ({} KiB -> {} KiB)",
             if full_verify { ", vacuumed" } else { "" },
