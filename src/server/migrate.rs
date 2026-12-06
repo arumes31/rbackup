@@ -8,7 +8,7 @@
 //! queue while it runs.
 
 use super::{App, db, sched};
-use crate::repo::{ChunkIds, Format, hash_hex, key_of};
+use crate::repo::{ChunkIds, Format, Snapshot, hash_hex, key_of};
 use anyhow::{Result, bail};
 use rusqlite::{OptionalExtension, params};
 use std::sync::Arc;
@@ -82,7 +82,7 @@ fn run(app: &Arc<App>, job: i64) -> Result<()> {
     let mut waited = false;
     loop {
         let busy: i64 = app.db().query_row(
-            "SELECT count(*) FROM jobs WHERE status='running' AND kind IN ('backup','restore','dbrestore')",
+            "SELECT count(*) FROM jobs WHERE status='running' AND kind IN ('backup','restore','dbrestore','pitr','pitrrestore')",
             [],
             |r| r.get(0),
         )?;
@@ -176,28 +176,40 @@ fn run(app: &Arc<App>, job: i64) -> Result<()> {
 
     // 2. Manifests: map every chunk id; a manifest marked keyed is done.
     let (mut rewritten, mut unmapped) = (0usize, vec![]);
+    let map_ids = |s: &mut Snapshot, unmapped: &mut Vec<String>| -> Result<()> {
+        let c = app.db();
+        let mut q = c.prepare_cached("SELECT new FROM chunk_map WHERE old=?1")?;
+        for e in &mut s.entries {
+            for ch in &mut e.chunks {
+                let Some(k) = key_of(ch) else { continue };
+                match q.query_row([&k[..]], |r| r.get::<_, Vec<u8>>(0)).optional()? {
+                    Some(n) => *ch = hex::encode(n),
+                    // missing before the migration: stays listed as damaged, so the
+                    // next backup reads the file again and uploads it keyed
+                    None => unmapped.push(ch.clone()),
+                }
+            }
+        }
+        s.keyed = true;
+        Ok(())
+    };
+    // transaction logs (point-in-time recovery) first: they are not listed anywhere else
+    for host in app.repo.log_hosts()? {
+        for id in app.repo.list_logs(&host)? {
+            let mut s = app.repo.load_log(&host, &id)?;
+            if !s.keyed {
+                map_ids(&mut s, &mut unmapped)?;
+                app.repo.save_log(&s)?;
+            }
+        }
+    }
     for host in app.repo.hosts()? {
         for id in app.repo.list_snapshots(&host)? {
             let mut s = app.repo.load_snapshot(&host, &id)?;
             if s.keyed {
                 continue;
             }
-            {
-                let c = app.db();
-                let mut q = c.prepare_cached("SELECT new FROM chunk_map WHERE old=?1")?;
-                for e in &mut s.entries {
-                    for ch in &mut e.chunks {
-                        let Some(k) = key_of(ch) else { continue };
-                        match q.query_row([&k[..]], |r| r.get::<_, Vec<u8>>(0)).optional()? {
-                            Some(n) => *ch = hex::encode(n),
-                            // missing before the migration: stays listed as damaged, so the
-                            // next backup reads the file again and uploads it keyed
-                            None => unmapped.push(ch.clone()),
-                        }
-                    }
-                }
-            }
-            s.keyed = true;
+            map_ids(&mut s, &mut unmapped)?;
             app.repo.save_snapshot(&s)?;
             app.forget_snapshot(&host, &id);
             rewritten += 1;

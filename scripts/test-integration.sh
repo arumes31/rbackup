@@ -9,7 +9,8 @@ IMAGE=${IMAGE:-rbackup:test}
 P=rbit$$
 NET=$P-net
 cleanup() {
-  docker rm -f $P-server $P-agent $P-pg $P-mdb $P-mail $P-cli $P-s3 >/dev/null 2>&1 || true
+  docker rm -f $P-server $P-agent $P-pg $P-mdb $P-mail $P-cli $P-s3 $P-pgr rbackup-pitr-$P-pg rbackup-pitr-$P-mdb >/dev/null 2>&1 || true
+  docker run --rm -v /var/lib/rbackup/pitr:/p alpine:3.22 rm -rf /p/$P-pg /p/$P-mdb >/dev/null 2>&1 || true
   docker network rm $NET >/dev/null 2>&1 || true
 }
 [ "${KEEP:-}" = 1 ] || trap cleanup EXIT
@@ -17,7 +18,7 @@ cleanup
 
 docker network create $NET >/dev/null
 docker run -d --name $P-pg --network $NET -e POSTGRES_PASSWORD=pgpw -e POSTGRES_USER=app postgres:16-alpine >/dev/null
-docker run -d --name $P-mdb --network $NET -e MARIADB_ROOT_PASSWORD=mdbpw mariadb:11 >/dev/null
+docker run -d --name $P-mdb --network $NET -e MARIADB_ROOT_PASSWORD=mdbpw mariadb:11 --log-bin=binlog --server-id=1 >/dev/null
 docker run -d --name $P-mail --network $NET axllent/mailpit:latest >/dev/null
 docker run -d --name $P-s3 --network $NET --entrypoint sh chrislusf/seaweedfs:latest -c   'echo "{\"identities\":[{\"name\":\"admin\",\"credentials\":[{\"accessKey\":\"s3admin\",\"secretKey\":\"s3-pass-123\"}],\"actions\":[\"Admin\",\"Read\",\"Write\",\"List\"]}]}" > /tmp/s3.json && exec weed server -dir=/data -s3 -s3.config=/tmp/s3.json' >/dev/null
 # aws-cli against the S3 test server
@@ -26,7 +27,8 @@ s3cli() { MSYS_NO_PATHCONV=1 docker run --rm --network $NET -e AWS_ACCESS_KEY_ID
 docker run -d --name $P-server --network $NET -e RBACKUP_ADMIN_PASSWORD=admin-pass-123 -e RBACKUP_LISTEN=0.0.0.0:8470 -e RBACKUP_RETENTION_LOCK_DAYS=0 "$IMAGE" >/dev/null
 # Privileged: the btrfs snapshot stage mounts a loop device (the docker socket gives root anyway).
 # Install the fixture tools in one foreground transaction before using them.
-docker run -d --name $P-agent --network $NET --user 0 --privileged -v /var/run/docker.sock:/var/run/docker.sock \
+# the log spool at the same path as on the Docker host: the point-in-time streamers bind-mount it
+docker run -d --name $P-agent --network $NET --user 0 --privileged -v /var/run/docker.sock:/var/run/docker.sock -v /var/lib/rbackup/pitr:/var/lib/rbackup/pitr \
   --entrypoint sleep "$IMAGE" infinity >/dev/null
 docker exec $P-agent apk add -q docker-cli sqlite attr acl btrfs-progs >/dev/null
 
@@ -217,6 +219,55 @@ CHECK
 docker exec $P-pg psql -U app -d app -tAc "select 1 from keep_me" >/dev/null || { echo "FAIL: table restore touched other tables"; exit 1; }
 echo "single table restored from the per-database dump"
 
+docker run -d --name $P-cli --network $NET -e S=http://$P-server:8470 alpine:3.22 sleep infinity >/dev/null
+docker exec $P-cli sh -c 'apk add -q curl jq >/dev/null && cat > /usr/local/bin/api <<EOF
+#!/bin/sh
+m=\$1; u=\$2; shift 2
+exec curl -fsS -b /tmp/j -c /tmp/j -X "\$m" -H "x-rbackup: 1" -H "Content-Type: application/json" "\$S\$u" "\$@"
+EOF
+chmod 755 /usr/local/bin/api && api POST /api/login -d "{\"user\":\"admin\",\"pass\":\"admin-pass-123\"}" >/dev/null'
+capi() { docker exec $P-cli api "$@"; }
+job_field() { (capi GET /api/jobs/$1 2>/dev/null || echo '{}') | docker exec -i $P-cli jq -r "$2 // empty"; }
+wait_done() { for i in $(seq 300); do s=$(job_field $1 .status); case $s in queued|running|"") sleep 1;; *) echo $s; return;; esac; done; echo timeout; }
+
+echo "== point-in-time recovery (PostgreSQL WAL, MariaDB binlog)"
+CFG='"schedule":"","tz":"","includes":["/testdata"],"excludes":[],"stop_services":[],"retention":14,"full_day":0,"paused":false'
+capi PUT /api/hosts/testhost -d '{'"$CFG"',"pitr":["'$P'-pg","'$P'-mdb"],"pitr_interval":5}' >/dev/null
+B=$(capi POST /api/hosts/testhost/run -d '{"full":false}' | docker exec -i $P-cli jq .job)
+[ "$(wait_done $B)" = success ] || { job_field $B '.error, .log' | tail -20; echo "FAIL: backup with point-in-time recovery"; exit 1; }
+job_field $B .log | grep -q "base backup for point-in-time recovery" || { job_field $B .log | tail -20; echo "FAIL: no base backup"; exit 1; }
+docker exec $P-pg psql -U app -d app -qc "CREATE TABLE pit(x int); INSERT INTO pit VALUES (1);"
+docker exec $P-mdb mariadb -uroot -pmdbpw -e "CREATE TABLE shop.pit(x int); INSERT INTO shop.pit VALUES (1);"
+sleep 2; T=$(date +%s); sleep 2
+# after the target time: more data, then the accident
+docker exec $P-pg psql -U app -d app -qc "INSERT INTO pit VALUES (2); DROP TABLE pit;"
+docker exec $P-mdb mariadb -uroot -pmdbpw -e "INSERT INTO shop.pit VALUES (2); DROP DATABASE shop;"
+sleep 1
+U=$(capi POST /api/hosts/testhost/pitr/upload | docker exec -i $P-cli jq .job)
+[ "$(wait_done $U)" = success ] || { job_field $U '.error, .log' | tail -20; echo "FAIL: log upload"; exit 1; }
+capi GET /api/hosts/testhost/pitr | docker exec -i $P-cli jq -e 'length == 2' >/dev/null || { echo "FAIL: log ranges"; exit 1; }
+# PostgreSQL: a data directory that recovers until T, started in a fresh container
+R=$(capi POST /api/pitr-restore -d '{"host":"testhost","container":"'$P'-pg","time":'$T',"target_host":"testhost","target":"/pitr-pg"}' | docker exec -i $P-cli jq .job)
+[ "$(wait_done $R)" = success ] || { job_field $R '.error, .log' | tail -20; echo "FAIL: PostgreSQL point-in-time restore"; exit 1; }
+docker create --name $P-pgr -e PGDATA=/var/lib/postgresql/pitr-pg postgres:16-alpine >/dev/null
+docker cp -a $P-agent:/pitr-pg - | docker cp -a - $P-pgr:/var/lib/postgresql/
+docker start $P-pgr >/dev/null
+for i in $(seq 60); do [ "$(docker exec $P-pgr psql -U app -d app -tAc 'select pg_is_in_recovery()' 2>/dev/null)" = f ] && break; sleep 1; done
+[ "$(docker exec $P-pgr psql -U app -d app -tAc 'select count(*) from pit' 2>&1)" = 1 ] || { job_field $R .log | tail -10; docker logs --tail 20 $P-pgr; echo "FAIL: PostgreSQL not recovered to the target time"; exit 1; }
+docker rm -f $P-pgr >/dev/null  # a database the agent would try to dump
+# MariaDB: the dump loaded, the binlogs replayed until T (before the DROP DATABASE)
+R=$(capi POST /api/pitr-restore -d '{"host":"testhost","container":"'$P'-mdb","time":'$T',"target_host":"testhost","target":"'$P'-mdb","confirm":"testhost/'$P'-mdb"}' | docker exec -i $P-cli jq .job)
+[ "$(wait_done $R)" = success ] || { job_field $R '.error, .log' | tail -20; echo "FAIL: MariaDB point-in-time restore"; exit 1; }
+[ "$(docker exec $P-mdb mariadb -uroot -pmdbpw -N -e 'select count(*) from shop.pit')" = 1 ] || { echo "FAIL: MariaDB not replayed to the target time"; exit 1; }
+[ "$(docker exec $P-mdb mariadb -uroot -pmdbpw -N -e 'select count(*) from shop.items')" = 2 ] || { echo "FAIL: MariaDB dump not loaded"; exit 1; }
+# switched off: the next backup removes the streamers
+capi PUT /api/hosts/testhost -d '{'"$CFG"',"pitr":[]}' >/dev/null
+B=$(capi POST /api/hosts/testhost/run -d '{"full":false}' | docker exec -i $P-cli jq .job)
+[ "$(wait_done $B)" = success ] || { job_field $B '.error, .log' | tail -10; echo "FAIL: backup after point-in-time recovery was switched off"; exit 1; }
+! docker ps -a --format '{{.Names}}' | grep -q "rbackup-pitr-$P-" || { echo "FAIL: log streamers left running"; exit 1; }
+docker rm -f $P-pgr >/dev/null
+echo "point-in-time recovery ok (PostgreSQL and MariaDB to the second before the accident)"
+
 # Live SQLite in WAL mode: a write that only lands in the -wal file leaves the main file's
 # mtime/ctime unchanged. The next incremental must still capture it.
 docker exec -d $P-agent sh -c '(echo "INSERT INTO k VALUES (43);"; sleep 300) | sqlite3 /testdata/app.db'
@@ -304,21 +355,11 @@ docker exec $P-agent rbackup version | grep -q "^[0-9]" || { echo "FAIL: agent b
 echo "agent lifecycle ok"
 
 # Chaos: server restart, network loss and a killed agent during backups.
-docker run -d --name $P-cli --network $NET -e S=http://$P-server:8470 alpine:3.22 sleep infinity >/dev/null
-docker exec $P-cli sh -c 'apk add -q curl jq >/dev/null && cat > /usr/local/bin/api <<EOF
-#!/bin/sh
-m=\$1; u=\$2; shift 2
-exec curl -fsS -b /tmp/j -c /tmp/j -X "\$m" -H "x-rbackup: 1" -H "Content-Type: application/json" "\$S\$u" "\$@"
-EOF
-chmod 755 /usr/local/bin/api && api POST /api/login -d "{\"user\":\"admin\",\"pass\":\"admin-pass-123\"}" >/dev/null'
-capi() { docker exec $P-cli api "$@"; }
-job_field() { (capi GET /api/jobs/$1 2>/dev/null || echo '{}') | docker exec -i $P-cli jq -r "$2 // empty"; }
 wait_read() { # wait until job $1 has read more than $2 MiB
   for i in $(seq 300); do
     [ "$(job_field $1 .status)" = running ] && [ "$(job_field $1 .bytes_read)" -gt $(( $2 << 20 )) ] 2>/dev/null && return 0
     sleep 0.5
   done; echo "FAIL: job $1 never got going"; exit 1; }
-wait_done() { for i in $(seq 300); do s=$(job_field $1 .status); case $s in queued|running|"") sleep 1;; *) echo $s; return;; esac; done; echo timeout; }
 chaos_files() { docker exec $P-agent sh -c "mkdir -p /testdata/$1 && for i in \$(seq 300); do head -c 1048576 /dev/urandom > /testdata/$1/f\$i; done"; }
 # 160 Mbit/s keeps each run long enough to interfere with
 capi PUT /api/hosts/testhost -d '{"schedule":"","tz":"","includes":["/testdata"],"excludes":[],"stop_services":[],"retention":14,"full_day":0,"paused":false,"bwlimit_kbit":160000}' >/dev/null

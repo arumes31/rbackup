@@ -22,12 +22,14 @@ mod admin;
 mod auth;
 mod copies;
 mod hosts;
+mod pitr;
 mod snapshots;
 use admin::*;
 pub use auth::*;
 use copies::*;
 pub(crate) use hosts::min_agent_version;
 use hosts::*;
+use pitr::*;
 use snapshots::*;
 
 const INDEX: &str = include_str!("../../../web/index.html");
@@ -83,6 +85,9 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/jobs/{id}", get(job_get))
         .route("/api/jobs/{id}/cancel", post(job_cancel))
         .route("/api/jobs/{id}/resume", post(job_resume))
+        .route("/api/hosts/{name}/pitr", get(pitr_ranges))
+        .route("/api/hosts/{name}/pitr/upload", post(pitr_upload))
+        .route("/api/pitr-restore", post(pitr_restore))
         .route("/api/health", get(health))
         .route("/api/health/verify", post(health_verify))
         .route("/api/health/migrate", post(health_migrate))

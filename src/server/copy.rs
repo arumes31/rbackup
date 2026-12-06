@@ -14,7 +14,6 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -109,7 +108,7 @@ impl Backend {
                 for e in walkdir::WalkDir::new(root).min_depth(1) {
                     let e = e?;
                     if e.file_type().is_file() && !e.file_name().to_string_lossy().starts_with(".tmp-") {
-                        let rel = e.path().strip_prefix(root)?.to_string_lossy().into_owned();
+                        let rel = crate::plat::slashes(e.path().strip_prefix(root)?);
                         m.insert(rel, e.metadata()?.len());
                     }
                 }
@@ -127,7 +126,7 @@ impl Backend {
                 fs::create_dir_all(dir)?;
                 let tmp = dir.join(format!(".tmp-{}", rand::random::<u64>()));
                 fs::write(&tmp, data)?;
-                fs::File::open(&tmp)?.sync_all()?;
+                fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
                 fs::rename(&tmp, &dst)?;
                 Ok(())
             }
@@ -190,12 +189,15 @@ pub fn test_target(cfg: &TargetConfig) -> Result<()> {
 /// Repository files below `dir` (relative to the repo root) with size and mtime.
 fn local_files(root: &Path, dir: &str) -> Result<Vec<(String, u64, i64)>> {
     let mut v = vec![];
+    if !root.join(dir).exists() {
+        return Ok(v);
+    }
     for e in walkdir::WalkDir::new(root.join(dir)).min_depth(1) {
         let e = e?;
         if e.file_type().is_file() && !e.file_name().to_string_lossy().starts_with(".tmp-") {
             let m = e.metadata()?;
-            let rel = e.path().strip_prefix(root)?.to_string_lossy().into_owned();
-            v.push((rel, m.len(), m.mtime() * 1_000_000_000 + m.mtime_nsec()));
+            let rel = crate::plat::slashes(e.path().strip_prefix(root)?);
+            v.push((rel, m.len(), crate::plat::mtime(&m)));
         }
     }
     v.sort();
@@ -284,7 +286,9 @@ fn run(app: &Arc<App>, job: i64, name: &str) -> Result<serde_json::Value> {
         }
     ));
     // Snapshots first (see the module docs), then the data they reference.
-    let snaps = local_files(&root, "snapshots")?;
+    let mut snaps = local_files(&root, "snapshots")?;
+    let restore_points = snaps.len();
+    snaps.extend(local_files(&root, "pitr")?);
     let mut data = local_files(&root, "packs")?;
     data.extend(local_files(&root, "chunks")?);
     let remote = target.list()?;
@@ -337,7 +341,7 @@ fn run(app: &Arc<App>, job: i64, name: &str) -> Result<serde_json::Value> {
         .collect();
     let mut deleted = 0u64;
     for rel in remote.keys() {
-        let ours = rel.starts_with("chunks/") || rel.starts_with("packs/") || rel.starts_with("snapshots/");
+        let ours = ["chunks/", "packs/", "snapshots/", "pitr/"].iter().any(|p| rel.starts_with(p));
         if ours && !keep.contains(rel.as_str()) {
             target.delete(rel)?;
             app.db()
@@ -348,9 +352,9 @@ fn run(app: &Arc<App>, job: i64, name: &str) -> Result<serde_json::Value> {
     log(format!(
         "done: {sent} files ({} MiB) sent, {deleted} removed, {} restore points in the copy",
         bytes >> 20,
-        snaps.len()
+        restore_points
     ));
-    Ok(serde_json::json!({"sent": sent, "bytes": bytes, "deleted": deleted, "snapshots": snaps.len()}))
+    Ok(serde_json::json!({"sent": sent, "bytes": bytes, "deleted": deleted, "snapshots": restore_points}))
 }
 
 /// Start every enabled copy target (after the daily maintenance).

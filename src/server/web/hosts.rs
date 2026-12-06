@@ -106,7 +106,7 @@ pub(super) async fn host_get(State(app): St, _u: User, Path(name): Path<String>)
     let c = app.db();
     let mut v = rows(
         &c,
-        "SELECT name, schedule, tz, includes, excludes, stop_services, retention, full_day, paused, bwlimit_kbit, one_fs, fs_snapshot, per_db_dumps, gfs, bw_schedule, ignore, last_seen, agent_version, agent_hostname, detect, health, enroll_token IS NOT NULL AS pending_enroll, agent_key_hash IS NOT NULL AS enrolled FROM hosts WHERE name=?1",
+        "SELECT name, schedule, tz, includes, excludes, stop_services, retention, full_day, paused, bwlimit_kbit, one_fs, fs_snapshot, per_db_dumps, gfs, bw_schedule, ignore, pitr, pitr_interval, last_seen, agent_version, agent_hostname, detect, health, enroll_token IS NOT NULL AS pending_enroll, agent_key_hash IS NOT NULL AS enrolled FROM hosts WHERE name=?1",
         [&name],
     )?;
     let mut h = v.pop().ok_or_else(|| err(StatusCode::NOT_FOUND, "no such host"))?;
@@ -119,6 +119,7 @@ pub(super) async fn host_get(State(app): St, _u: User, Path(name): Path<String>)
         "gfs",
         "bw_schedule",
         "ignore",
+        "pitr",
     ] {
         if let Some(s) = h[k].as_str() {
             h[k] = serde_json::from_str(s).unwrap_or(Value::Null);
@@ -160,10 +161,21 @@ pub(super) struct HostCfg {
     /// file name patterns never backed up
     #[serde(default)]
     ignore: Option<Vec<String>>,
+    /// database containers with point-in-time recovery
+    #[serde(default)]
+    pitr: Option<Vec<String>>,
+    /// minutes between log uploads
+    #[serde(default)]
+    pitr_interval: Option<i64>,
 }
 
 pub(super) fn clean_paths(v: Vec<String>) -> R<Vec<String>> {
-    let v: Vec<String> = v.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    // Windows agents: C:/Users is stored as /C:/Users, the form their restore points use
+    let v: Vec<String> = v
+        .into_iter()
+        .map(|s| crate::plat::to_logical(s.trim()))
+        .filter(|s| !s.is_empty())
+        .collect();
     if v.iter()
         .any(|p| !(p.starts_with('/') || p.starts_with('*') || p.strip_prefix("volume:").is_some_and(valid_volume)))
     {
@@ -229,6 +241,19 @@ pub(super) async fn host_put(State(app): St, u: User, Path(name): Path<String>, 
     };
     let ignore = h.ignore.map(clean_ignore).transpose()?.map(|v| json!(v).to_string());
     let gfs = h.gfs.map(|g| if g.enabled() { json!(g).to_string() } else { String::new() });
+    let pitr = match h.pitr {
+        Some(v) => {
+            let v: Vec<String> = v.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            if v.iter().any(|n| n == "*" || !valid_volume(n)) {
+                return Err(err(StatusCode::BAD_REQUEST, "point-in-time recovery: database container names"));
+            }
+            Some(json!(v).to_string())
+        }
+        None => None,
+    };
+    if h.pitr_interval.is_some_and(|m| !(5..=1440).contains(&m)) {
+        return Err(err(StatusCode::BAD_REQUEST, "log upload interval: 5 to 1440 minutes"));
+    }
     let includes = clean_paths(h.includes)?;
     if includes.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "at least one include path"));
@@ -263,8 +288,9 @@ pub(super) async fn host_put(State(app): St, u: User, Path(name): Path<String>, 
     // Options sent as null/absent keep their value.
     c.execute(
         "UPDATE hosts SET bwlimit_kbit=coalesce(?1, bwlimit_kbit), one_fs=coalesce(?2, one_fs), fs_snapshot=coalesce(?3, fs_snapshot), per_db_dumps=coalesce(?4, per_db_dumps),
-         gfs=coalesce(?5, gfs), bw_schedule=coalesce(?6, bw_schedule), ignore=coalesce(?7, ignore) WHERE name=?8",
-        params![h.bwlimit_kbit, h.one_fs, h.fs_snapshot, h.per_db_dumps, gfs, bw_schedule, ignore, name],
+         gfs=coalesce(?5, gfs), bw_schedule=coalesce(?6, bw_schedule), ignore=coalesce(?7, ignore),
+         pitr=coalesce(?8, pitr), pitr_interval=coalesce(?9, pitr_interval) WHERE name=?10",
+        params![h.bwlimit_kbit, h.one_fs, h.fs_snapshot, h.per_db_dumps, gfs, bw_schedule, ignore, pitr, h.pitr_interval, name],
     )?;
     db::audit(&c, &u.name, "host-edit", &name);
     Ok(StatusCode::NO_CONTENT)
@@ -296,6 +322,7 @@ pub(super) struct RunReq {
 /// `keyed`: the repository uses keyed chunk ids, which agents before 0.6.0 cannot compute.
 pub(crate) fn min_agent_version(kind: &str, p: &Value, keyed: bool) -> Option<&'static str> {
     match kind {
+        "pitr" | "pitrrestore" => Some("0.6.0"),
         "backup" | "restore" | "dbrestore" if keyed => Some("0.6.0"),
         "rotate" => Some("0.5.0"),
         // older agents ignore these: a dry run would restore, no_meta would set owners anyway,
