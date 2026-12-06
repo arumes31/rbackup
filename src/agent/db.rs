@@ -62,7 +62,8 @@ pub fn have(bin: &str) -> bool {
 }
 
 pub fn containers() -> Vec<Ctr> {
-    if !have("docker") {
+    // Docker Desktop (Windows, macOS) runs its containers in a VM the agent does not back up
+    if !cfg!(target_os = "linux") || !have("docker") {
         return vec![];
     }
     let Ok(ids) = run(&["docker", "ps", "-q"]) else { return vec![] };

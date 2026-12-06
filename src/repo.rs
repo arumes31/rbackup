@@ -21,7 +21,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -257,12 +256,11 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
 /// durable in bulk by `Repo::sync` before a snapshot referencing them is committed.
 /// `mode` is the creation mode (before the umask).
 fn write_file(path: &Path, data: &[u8], durable: bool, mode: u32) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
     let dir = path.parent().ok_or_else(|| anyhow!("no parent"))?;
     fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(".tmp-{}", rand::random::<u64>()));
     {
-        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+        let mut f = crate::plat::create_mode(fs::OpenOptions::new().write(true).create_new(true), mode).open(&tmp)?;
         f.write_all(data)?;
         if durable {
             f.sync_all()?;
@@ -456,7 +454,7 @@ impl Repo {
     fn read_packed(&self, loc: Loc) -> Result<Vec<u8>> {
         let f = fs::File::open(self.pack_path(loc.pack))?;
         let mut buf = vec![0u8; loc.len as usize];
-        f.read_exact_at(&mut buf, loc.off)?;
+        crate::plat::read_exact_at(&f, &mut buf, loc.off)?;
         Ok(buf)
     }
 
@@ -561,17 +559,18 @@ impl Repo {
 
     /// Flush everything written to the repo filesystem (one syncfs instead of an fsync per chunk).
     pub fn sync(&self) -> Result<()> {
-        let d = fs::File::open(&self.root)?;
         #[cfg(target_os = "linux")]
         {
+            let d = fs::File::open(&self.root)?;
             use std::os::fd::AsRawFd;
             // SAFETY: valid open file descriptor.
             if unsafe { libc::syncfs(d.as_raw_fd()) } != 0 {
                 bail!("syncfs: {}", std::io::Error::last_os_error());
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        d.sync_all()?;
+        #[cfg(all(unix, not(target_os = "linux")))]
+        fs::File::open(&self.root)?.sync_all()?;
+        // shortcut: no flush on Windows (the server runs on Linux; only tests run it there)
         Ok(())
     }
 
@@ -1191,6 +1190,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn new_key_is_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();

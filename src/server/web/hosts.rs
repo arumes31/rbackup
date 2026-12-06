@@ -170,7 +170,12 @@ pub(super) struct HostCfg {
 }
 
 pub(super) fn clean_paths(v: Vec<String>) -> R<Vec<String>> {
-    let v: Vec<String> = v.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    // Windows agents: C:/Users is stored as /C:/Users, the form their restore points use
+    let v: Vec<String> = v
+        .into_iter()
+        .map(|s| crate::plat::to_logical(s.trim()))
+        .filter(|s| !s.is_empty())
+        .collect();
     if v.iter()
         .any(|p| !(p.starts_with('/') || p.starts_with('*') || p.strip_prefix("volume:").is_some_and(valid_volume)))
     {

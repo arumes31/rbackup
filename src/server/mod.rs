@@ -112,18 +112,7 @@ impl App {
 }
 
 /// (free, total) bytes of the filesystem holding `p`; zeros when it cannot be read.
-pub fn disk_space(p: &std::path::Path) -> (u64, u64) {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
-        return (0, 0);
-    };
-    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: valid NUL-terminated path and a zeroed out-struct.
-    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
-        return (0, 0);
-    }
-    (s.f_bavail as u64 * s.f_frsize as u64, s.f_blocks as u64 * s.f_frsize as u64)
-}
+pub use crate::plat::disk_space;
 
 pub async fn run_server() -> Result<()> {
     let data = PathBuf::from(std::env::var("RBACKUP_DATA").unwrap_or_else(|_| "/data".into()));
@@ -1052,18 +1041,25 @@ async fn agent_finish(State(app): St, headers: HeaderMap, Path(id): Path<i64>, a
 struct ArchQ {
     #[serde(default)]
     arch: String,
+    /// empty from agents before 0.6.0: linux
+    #[serde(default)]
+    os: String,
 }
 
 /// Agent binary for deployment/self-update. Other architectures are shipped next to the
 /// server binary as /usr/local/share/rbackup/rbackup-<arch>.
 async fn agent_binary(Query(q): Query<ArchQ>) -> R<Vec<u8>> {
-    Ok(tokio::fs::read(agent_binary_path(&q.arch)?).await.map_err(anyhow::Error::from)?)
+    Ok(tokio::fs::read(agent_binary_path(&q.arch, &q.os)?)
+        .await
+        .map_err(anyhow::Error::from)?)
 }
 
 /// Ed25519 signature (hex) of the agent binary; agents verify it before replacing themselves.
 async fn agent_binary_sig(State(app): St, Query(q): Query<ArchQ>) -> R<String> {
     use ed25519_dalek::Signer;
-    let bin = tokio::fs::read(agent_binary_path(&q.arch)?).await.map_err(anyhow::Error::from)?;
+    let bin = tokio::fs::read(agent_binary_path(&q.arch, &q.os)?)
+        .await
+        .map_err(anyhow::Error::from)?;
     Ok(hex::encode(app.sign.sign(&bin).to_bytes()))
 }
 
@@ -1073,8 +1069,19 @@ async fn agent_sign_key(State(app): St, headers: HeaderMap) -> R<String> {
     Ok(hex::encode(app.sign.verifying_key().as_bytes()))
 }
 
-fn agent_binary_path(arch: &str) -> R<PathBuf> {
+fn agent_binary_path(arch: &str, os: &str) -> R<PathBuf> {
     let arch = if arch.is_empty() { std::env::consts::ARCH } else { arch };
+    if !matches!(os, "" | "linux") {
+        if !matches!(os, "windows" | "macos" | "freebsd") || !matches!(arch, "x86_64" | "aarch64") {
+            return Err(err(StatusCode::BAD_REQUEST, "unsupported platform"));
+        }
+        let exe = if os == "windows" { ".exe" } else { "" };
+        let p = PathBuf::from(format!("/usr/local/share/rbackup/rbackup-{os}-{arch}{exe}"));
+        if !p.exists() {
+            return Err(err(StatusCode::NOT_FOUND, format!("no agent build for {os}/{arch} on this server")));
+        }
+        return Ok(p);
+    }
     let path = match arch {
         "x86_64" | "aarch64" => {
             let p = PathBuf::from(format!("/usr/local/share/rbackup/rbackup-{arch}"));

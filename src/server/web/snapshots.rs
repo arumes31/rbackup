@@ -528,7 +528,7 @@ pub(super) async fn restore(State(app): St, u: User, Json(r): Json<RestoreReq>) 
     if r.paths.is_empty() || r.paths.iter().any(|p| !p.starts_with('/') || p.contains("/../")) {
         return Err(err(StatusCode::BAD_REQUEST, "select absolute paths to restore"));
     }
-    if !r.target_path.is_empty() && !r.target_path.starts_with('/') {
+    if !r.target_path.is_empty() && !crate::plat::to_logical(&r.target_path).starts_with('/') {
         return Err(err(
             StatusCode::BAD_REQUEST,
             "target path must be absolute (empty = original location)",

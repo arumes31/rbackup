@@ -61,6 +61,20 @@ cat $D/data/initial-admin-password
 SERVER_SSH=<server ssh alias> SERVER_URL=http://<private address>:8470 scripts/deploy-agent.sh <ssh-alias>
 ```
 
+Without ssh, install a package on the host instead (built by CI as the `packages` artifact, or
+locally with `scripts/packages.sh`): `.deb`, `.rpm` and `.apk` for amd64 and arm64 put the binary in
+`/usr/bin/rbackup` and the agent service in place, not yet enabled. The packages are not signed
+(hence `--nosignature` and `--allow-untrusted`); check them against the CI artifact:
+
+```sh
+sudo dpkg -i rbackup_*_amd64.deb            # or: rpm -i --nosignature rbackup-*.rpm / apk add --allow-untrusted rbackup_*.apk
+sudo rbackup enroll http://<server>:8470 <token>   # token: Add host in the UI, or rbackup host-add
+sudo systemctl enable --now rbackup-agent   # Alpine: rc-update add rbackup-agent && rc-service rbackup-agent start
+```
+
+The server image is published for linux/amd64 and linux/arm64 (e.g. a Raspberry Pi 4/5); both
+carry agent binaries for both architectures.
+
 Running `deploy-agent.sh` again on an enrolled host updates the agent binary. The UI also has
 **Update agent**, which makes the agent fetch the server's build for its own architecture and restart.
 Before running it yourself, see [Adapting to your environment](#adapting-to-your-environment).
@@ -146,6 +160,33 @@ PostgreSQL and MySQL/MariaDB in Docker:
 - A restarted agent's running jobs are marked failed at once instead of after 30 minutes without progress.
 - Jobs an old agent would misread (unknown commands, options it would ignore) are refused with a message to update the agent first.
 - **Uninstall:** `scripts/uninstall-agent.sh <ssh-alias>` removes the service, binary, config and state. The host's restore points stay on the server.
+
+### Windows, macOS, FreeBSD and Kubernetes
+
+The agent also runs on Windows, macOS and FreeBSD (CI builds and tests the macOS and FreeBSD
+agents and uploads them as artifacts; the image carries the Windows build). Install by hand:
+
+- **Windows** (elevated PowerShell): `deploy\install-agent.ps1 -Exe .\rbackup.exe -Server http://<server>:8470 -Token <token>`
+  copies the binary to `Program Files\rbackup`, enrolls (config in `C:\ProgramData\rbackup`) and
+  registers the scheduled task `rbackup-agent` (SYSTEM, at boot, started again when it exits).
+  Includes name a drive: `C:\Users` is stored as `/C:/Users`, the form restore points use; an
+  include without a drive is skipped with a warning. With filesystem snapshots on, each drive
+  is read from a Volume Shadow Copy. Restored into a directory, `/C:/Users/x` becomes
+  `<dir>/C/Users/x`, so Windows restore points also restore on Linux and the other way round.
+- **macOS:** copy the binary to `/usr/local/bin/rbackup`, `sudo rbackup enroll ...`, then load
+  `deploy/rbackup-agent.plist` as a launch daemon (steps in the file). Snapshots are APFS local
+  snapshots (`tmutil`) of the data volume, which shows at `/` through firmlinks; files of the
+  sealed system volume are not in them.
+- **FreeBSD:** binary to `/usr/local/bin/rbackup`, enroll, and `deploy/rbackup_agent.rc` as
+  `/usr/local/etc/rc.d/rbackup_agent`. ZFS datasets are snapshotted as on Linux.
+- **Kubernetes:** `deploy/kubernetes/rbackup-agent.yaml` runs the agent on every node (one host
+  per node, enrolled from a Secret of per-node tokens) and backs up volumes where the kubelet
+  mounts them; setup steps are in the file.
+
+Not on these systems: extended attributes and ACLs, I/O priority (Linux only); owners and Unix
+modes on Windows (only the read-only flag); point-in-time recovery and Docker database dumps
+(Linux hosts). **Update agent** needs the matching build on the server: the image carries
+Windows x86_64; add others as `/usr/local/share/rbackup/rbackup-<macos|freebsd>-<arch>`.
 
 ## Health checks
 
