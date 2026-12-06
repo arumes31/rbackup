@@ -140,34 +140,31 @@ pub(super) fn expand_volumes(list: &[String], rep: &mut Reporter, warnings: &mut
     out
 }
 
-pub(super) fn nanos(secs: i64, ns: i64) -> i64 {
-    secs.saturating_mul(1_000_000_000).saturating_add(ns)
-}
-
 pub(super) fn meta_entry(path: &str, m: &fs::Metadata, kind: char) -> Entry {
+    let (mode, uid, gid, ino) = plat::unix_meta(m);
     Entry {
         path: path.to_string(),
         kind,
-        mode: m.mode() & 0o7777,
-        uid: m.uid(),
-        gid: m.gid(),
-        mtime: nanos(m.mtime(), m.mtime_nsec()),
-        ctime: nanos(m.ctime(), m.ctime_nsec()),
-        ino: m.ino(),
+        mode,
+        uid,
+        gid,
+        mtime: plat::mtime(m),
+        ctime: plat::ctime(m),
+        ino,
         size: if kind == 'f' { m.len() } else { 0 },
         target: None,
         chunks: vec![],
         hash: None,
         sqlite: false,
         xattrs: vec![],
-        sparse: kind == 'f' && m.blocks().saturating_mul(512) < m.len(),
+        sparse: kind == 'f' && plat::sparse(m),
         wal: None,
     }
 }
 
 pub(super) fn is_sqlite(f: &fs::File, len: u64) -> bool {
     let mut magic = [0u8; 16];
-    len >= 512 && f.read_exact_at(&mut magic, 0).is_ok() && &magic == b"SQLite format 3\0"
+    len >= 512 && plat::read_exact_at(f, &mut magic, 0).is_ok() && &magic == b"SQLite format 3\0"
 }
 
 /// Consistent copy of a live SQLite database through the online backup API.
@@ -215,21 +212,22 @@ impl Drop for Stopped {
 }
 
 pub(super) const SQLITE_MAX: u64 = 4 << 30;
+#[cfg(unix)]
 pub(super) const PARENT_CACHE: &str = "/var/lib/rbackup/parent.json.zst";
+#[cfg(unix)]
 pub(super) const CHECKPOINT: &str = "/var/lib/rbackup/checkpoint.json.zst";
+#[cfg(windows)]
+pub(super) const PARENT_CACHE: &str = "C:/ProgramData/rbackup/state/parent.json.zst";
+#[cfg(windows)]
+pub(super) const CHECKPOINT: &str = "C:/ProgramData/rbackup/state/checkpoint.json.zst";
 
 /// Agent state holds file lists of the host: root-only directory and files.
 pub(super) fn write_state(path: &str, data: &[u8]) -> Result<()> {
     fs::create_dir_all(STATE_DIR)?;
-    fs::set_permissions(STATE_DIR, fs::Permissions::from_mode(0o700))?;
+    plat::set_mode(Path::new(STATE_DIR), 0o700)?;
     let tmp = format!("{path}.tmp");
     {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut f = plat::create_mode(fs::OpenOptions::new().write(true).create(true).truncate(true), 0o600).open(&tmp)?;
         f.write_all(data)?;
     }
     fs::rename(&tmp, path)?;
@@ -397,7 +395,7 @@ pub(super) fn backup(c: &Client, b: &BackupJob, rep: &mut Reporter) -> Result<se
     } = *b;
     let ids = ChunkIds::from_wire(chunk_ids)?;
     let started = crate::clock::now();
-    let hostname = fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
+    let hostname = plat::hostname();
     let parent = fetch_parent(c, ids.keyed())?;
     // Borrowed, not copied: on small hosts a second copy of a large manifest means swapping.
     let prev: HashMap<&str, &Entry> = parent
@@ -510,8 +508,10 @@ pub(super) fn backup_inner(
     rep: &mut Reporter,
 ) -> Result<Inner> {
     let mut warnings: Vec<String> = vec![];
-    let includes = &expand_volumes(includes, rep, &mut warnings);
-    let excludes = &expand_volumes(excludes, rep, &mut warnings);
+    // Windows paths (`C:/Users`) as restore point paths (`/C:/Users`)
+    let logical = |l: Vec<String>| l.iter().map(|p| plat::to_logical(p)).collect::<Vec<_>>();
+    let includes = &logical(expand_volumes(includes, rep, &mut warnings));
+    let excludes = &logical(expand_volumes(excludes, rep, &mut warnings));
     let mut entries: Vec<Entry> = vec![];
     let now = crate::clock::now_nanos();
 
@@ -608,9 +608,11 @@ pub(super) fn backup_inner(
     let mut ex: Vec<String> = excludes.to_vec();
     ex.extend(pseudo_mounts());
     ex.extend(db_excludes);
-    ex.push(tmpdir.to_string_lossy().into_owned());
-    ex.push("/etc/rbackup".into());
-    ex.push(STATE_DIR.into());
+    ex.push(plat::to_logical(&tmpdir.to_string_lossy()));
+    ex.push(plat::to_logical(
+        Path::new(CONFIG).parent().and_then(Path::to_str).unwrap_or("/etc/rbackup"),
+    ));
+    ex.push(plat::to_logical(STATE_DIR));
     let ex = Excludes::new(ex).with_ignore(o.ignore);
     if !o.ignore.is_empty() {
         rep.log(format!("ignoring {}", o.ignore.join(" ")));
@@ -790,10 +792,10 @@ pub(super) fn sqlite_source(db: &Path) -> Option<(String, bool)> {
     let m = fs::metadata(db).ok()?;
     let now = crate::clock::now_nanos();
     let fresh = |t: i64| now - t < 2_000_000_000;
-    let t = nanos(m.mtime(), m.mtime_nsec());
+    let t = plat::mtime(&m);
     let (wal, wal_fresh) = match fs::metadata(format!("{}-wal", db.display())) {
         Ok(w) => {
-            let wt = nanos(w.mtime(), w.mtime_nsec());
+            let wt = plat::mtime(&w);
             (format!("{}:{wt}", w.len()), fresh(wt))
         }
         Err(_) => ("-".into(), false),
@@ -847,7 +849,7 @@ pub(super) fn walk_roots(
     warnings: &mut Vec<String>,
 ) -> Vec<(PathBuf, String, bool)> {
     if !o.fs_snapshot {
-        return vec![(PathBuf::from(inc), inc.to_string(), o.one_fs)];
+        return vec![(plat::native(inc), inc.to_string(), o.one_fs)];
     }
     let ms = fsx::mounts();
     if snaps.is_empty() {
@@ -865,7 +867,7 @@ pub(super) fn walk_roots(
     let mut roots = vec![];
     for seg in segs {
         let Some(m) = fsx::mount_of(&ms, &seg) else {
-            roots.push((PathBuf::from(&seg), seg, true));
+            roots.push((plat::native(&seg), seg, true));
             continue;
         };
         if !snaps.iter().any(|s| s.mount_point == m.point) {
@@ -879,8 +881,8 @@ pub(super) fn walk_roots(
             }
         }
         let root = match snaps.iter().find(|s| s.mount_point == m.point) {
-            Some(s) => s.root.join(Path::new(&seg).strip_prefix(&m.point).unwrap_or(Path::new(""))),
-            None => PathBuf::from(&seg),
+            Some(s) => plat::join(&s.root, seg.get(m.point.len()..).unwrap_or("")),
+            None => plat::native(&seg),
         };
         roots.push((root, seg, true));
     }
@@ -905,6 +907,10 @@ pub(super) fn walk(
     // Snapshots are removed (dropped) when the walk ends, however it ends.
     let mut snaps: Vec<fsx::FsSnapshot> = vec![];
     for inc in includes {
+        if cfg!(windows) && !plat::drive(inc) {
+            warnings.push(format!("{inc}: a Windows include starts with a drive, e.g. C:/Users"));
+            continue;
+        }
         let ex = &ex.for_include(inc);
         let roots = walk_roots(o, inc, ex, tmpdir, &mut snaps, rep, warnings);
         // Mount points walked as their own root: a snapshot of the parent filesystem would show

@@ -47,9 +47,9 @@ pub fn target_path(target: &str, p: &str) -> Result<PathBuf> {
         bail!("refusing path with ..: {p}");
     }
     Ok(if target.is_empty() {
-        PathBuf::from(p)
+        plat::native(p)
     } else {
-        Path::new(target).join(p.trim_start_matches('/'))
+        plat::join(Path::new(target), &plat::relative(p))
     })
 }
 
@@ -69,9 +69,9 @@ pub fn through_symlink(target: &str, dst: &Path) -> bool {
 pub(super) fn set_meta(path: &Path, e: &Entry, symlink: bool, keep_owner: bool, strip_acls: bool) -> usize {
     let mut failed = 0;
     if keep_owner {
-        let _ = std::os::unix::fs::lchown(path, Some(e.uid), Some(e.gid));
+        let _ = plat::lchown(path, e.uid, e.gid);
         if !symlink {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(e.mode));
+            let _ = plat::set_mode(path, e.mode);
             // A default ACL of the target directory is inherited by new files; the backup
             // recorded the real ACLs, so drop any the original did not have.
             if strip_acls {
@@ -87,10 +87,7 @@ pub(super) fn set_meta(path: &Path, e: &Entry, symlink: bool, keep_owner: bool, 
     if symlink {
         return failed;
     }
-    let t = std::time::UNIX_EPOCH + Duration::from_nanos(e.mtime.max(0) as u64);
-    if let Ok(f) = fs::File::open(path) {
-        let _ = f.set_modified(t);
-    }
+    let _ = plat::set_mtime(path, e.mtime);
     failed
 }
 
@@ -128,7 +125,7 @@ pub struct RestoreOpts<'a> {
 pub(super) fn already_restored(dst: &Path, e: &Entry) -> bool {
     let Ok(m) = dst.symlink_metadata() else { return false };
     match e.kind {
-        'f' => m.is_file() && m.len() == e.size && nanos(m.mtime(), m.mtime_nsec()) == e.mtime,
+        'f' => m.is_file() && m.len() == e.size && plat::mtime(&m) == plat::kept_mtime(e.mtime),
         'l' => m.file_type().is_symlink() && fs::read_link(dst).ok().as_deref() == e.target.as_deref().map(Path::new),
         _ => false,
     }
@@ -205,7 +202,7 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
                 }
                 let tmp = dst.with_file_name(format!(".rbackup-tmp-{}", rand::random::<u64>()));
                 if e.kind == 'l' {
-                    std::os::unix::fs::symlink(e.target.as_deref().unwrap_or(""), &tmp)?;
+                    plat::symlink(e.target.as_deref().unwrap_or(""), &tmp)?;
                 } else {
                     let f = fs::File::create(&tmp)?;
                     let written = if e.sparse {
