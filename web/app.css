@@ -200,6 +200,8 @@ figure.chart figcaption { font-weight: 600; font-size: 12px; margin-bottom: 4px;
 figure.chart svg { width: 100%; height: 140px; display: block; }
 .chart-grid { stroke: var(--line); stroke-width: 1; }
 .chart-label { fill: var(--muted); font-size: 10px; }
+.timeline { width: 100%; height: 46px; display: block; margin-bottom: 8px; }
+.timeline a:focus-visible circle, .timeline a:hover circle { stroke-width: 3; }
 .chart-legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11px; color: var(--muted); margin-top: 4px; }
 .chart-legend i { display: inline-block; width: 10px; height: 3px; margin-right: 4px; vertical-align: middle; }
 /* calendar */

@@ -5,6 +5,7 @@ use crate::clock;
 use anyhow::{Result, bail};
 use rand::seq::SliceRandom;
 use rusqlite::{OptionalExtension, params};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -90,6 +91,8 @@ fn tick_once(app: &Arc<App>) -> Result<Alerts> {
                 Some(&day),
             )?;
         }
+        // Point-in-time recovery: transaction log uploads every few minutes.
+        super::pitr::schedule(&c, now)?;
         // 2. Missed: still queued after the retry window (agent offline).
         let missed: Vec<(i64, String)> = c
             .prepare("SELECT id, host FROM jobs WHERE status='queued' AND deadline IS NOT NULL AND deadline < ?1")?
@@ -174,6 +177,8 @@ fn tick_once(app: &Arc<App>) -> Result<Alerts> {
         let test_restore = local.weekday() == jiff::civil::Weekday::Sunday;
         if let Some(job) = start_maintenance(app, full_verify, test_restore, "scheduler")? {
             alerts.extend(maintenance(app, job, full_verify, test_restore));
+            // copies run after GC, so they do not send data that is about to be collected
+            super::copy::start_all(app);
         }
     }
     Ok(alerts)
@@ -181,27 +186,64 @@ fn tick_once(app: &Arc<App>) -> Result<Alerts> {
 
 /// Delete the oldest unprotected snapshots beyond the host's retention.
 pub fn prune_host(app: &Arc<App>, host: &str) -> Result<Vec<String>> {
-    let (retention, snaps): (i64, Vec<(String, i64)>) = {
+    #[allow(clippy::type_complexity)]
+    let (retention, gfs, tz, snaps): (i64, Option<super::policy::Gfs>, jiff::tz::TimeZone, Vec<(String, i64, i64)>) = {
         let c = app.db();
-        let r: i64 = c
-            .query_row("SELECT retention FROM hosts WHERE name=?1", [host], |r| r.get(0))
+        let (r, gfs, tz): (i64, String, String) = c
+            .query_row("SELECT retention, gfs, tz FROM hosts WHERE name=?1", [host], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
             .optional()?
-            .unwrap_or(14);
+            .unwrap_or((14, String::new(), String::new()));
+        let tz = clock::tz(&tz, &db::setting(&c, "tz"));
         let s = c
-            .prepare("SELECT id, protected FROM snapshots WHERE host=?1 ORDER BY id")?
-            .query_map([host], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<_, _>>()?;
-        (r.max(1), s)
+            .prepare("SELECT id, protected, coalesce(finished, started, 0) FROM snapshots WHERE host=?1 ORDER BY id")?
+            .query_map([host], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<(String, i64, i64)>, _>>()?;
+        (r.max(1), super::policy::Gfs::parse(&gfs), tz, s)
     };
+    // GFS keeps the newest restore point of each recent day/week/month/year on top.
+    let by_time: Vec<(String, i64)> = snaps.iter().map(|(id, _, f)| (id.clone(), *f)).collect();
+    let gfs_keep = gfs.map(|g| g.keep(&by_time, &tz)).unwrap_or_default();
+    let finished: HashMap<&str, i64> = snaps.iter().map(|(id, _, f)| (id.as_str(), *f)).collect();
+    let snaps: Vec<(String, i64)> = snaps.iter().map(|(id, p, _)| (id.clone(), *p)).collect();
+    let now = db::now();
     let mut deleted = vec![];
     for id in to_prune(&snaps, retention) {
+        if gfs_keep.contains(id.as_str()) {
+            continue;
+        }
+        if locked_until(finished[id.as_str()], now).is_some() {
+            continue; // kept until the retention lock expires; pruned by a later run
+        }
         app.repo.delete_snapshot(host, id)?;
         app.forget_snapshot(host, id);
         app.db()
             .execute("DELETE FROM snapshots WHERE host=?1 AND id=?2", params![host, id])?;
         deleted.push(id.clone());
     }
+    let logs = super::pitr::prune(app, host)?;
+    if logs > 0 {
+        deleted.push(format!("{logs} log uploads older than the oldest restore point"));
+    }
     Ok(deleted)
+}
+
+/// Retention lock: restore points younger than this many days cannot be deleted, neither by
+/// retention nor by an admin, so a stolen admin login cannot wipe recent backups. Set on the
+/// server only (`RBACKUP_RETENTION_LOCK_DAYS`, default 7, 0 = off), never through the UI.
+pub fn retention_lock_days() -> i64 {
+    std::env::var("RBACKUP_RETENTION_LOCK_DAYS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(7)
+        .clamp(0, 3650)
+}
+
+/// When a restore point finished at `finished` may be deleted, if that is still in the future.
+pub fn locked_until(finished: i64, now: i64) -> Option<i64> {
+    let until = finished + retention_lock_days() * 86400;
+    (until > now).then_some(until)
 }
 
 /// Oldest unprotected snapshots beyond `retention` (snaps sorted oldest first, with their
@@ -293,15 +335,22 @@ fn run_maintenance(app: &Arc<App>, job: i64, full_verify: bool, test_restore: bo
     // GC under the repo lock: only when no backup runs, and none starts meanwhile.
     let locked = {
         let c = app.db();
-        let running: i64 = c.query_row("SELECT count(*) FROM jobs WHERE kind='backup' AND status='running'", [], |r| {
-            r.get(0)
-        })?;
+        let running: i64 = c.query_row(
+            "SELECT count(*) FROM jobs WHERE kind IN ('backup','pitr') AND status='running'",
+            [],
+            |r| r.get(0),
+        )?;
         if running == 0 {
             app.gc_running.store(true, Ordering::SeqCst);
         }
         running == 0
     };
-    if locked {
+    // A running copy backup reads packs and chunks: GC waits for the next run then.
+    let copy_guard = if locked { app.copy_lock.try_lock().ok() } else { None };
+    if locked && copy_guard.is_none() {
+        app.gc_running.store(false, Ordering::SeqCst);
+        log("gc skipped: a copy backup is running".into());
+    } else if locked {
         let r = app.repo.gc();
         let packed = app.repo.repack_loose();
         app.gc_running.store(false, Ordering::SeqCst);
@@ -314,6 +363,7 @@ fn run_maintenance(app: &Arc<App>, job: i64, full_verify: bool, test_restore: bo
             Ok(n) => log(format!("moved {n} small chunk files into packs")),
             Err(e) => problems.push(format!("repack: {e:#}")),
         }
+        drop(copy_guard);
     } else {
         log("gc skipped: a backup is running".into());
     }
@@ -565,6 +615,16 @@ mod tests {
         assert!(to_prune(&s(&[(1, 1), (2, 1), (3, 0)]), 2).is_empty());
         assert_eq!(to_prune(&s(&[(1, 1), (2, 0), (3, 1), (4, 0)]), 2), ["s2"]);
         assert!(to_prune(&s(&[(1, 0)]), 1).is_empty());
+    }
+
+    #[test]
+    fn retention_lock() {
+        // default 7 days (the variable is only set by the integration test's server)
+        let now = 1_000_000_000;
+        assert_eq!(retention_lock_days(), 7);
+        assert_eq!(locked_until(now - 86400, now), Some(now + 6 * 86400));
+        assert_eq!(locked_until(now - 7 * 86400, now), None);
+        assert_eq!(locked_until(0, now), None);
     }
 
     #[test]

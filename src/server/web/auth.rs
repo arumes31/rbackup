@@ -72,7 +72,7 @@ pub fn ensure_admin(c: &Connection, data: &std::path::Path) -> Result<()> {
     let f = data.join("initial-admin-password");
     // files written by older versions were readable by other host users
     if f.exists() {
-        std::fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        crate::plat::set_mode(&f, 0o600)?;
     }
     let n: i64 = c.query_row("SELECT count(*) FROM users", [], |r| r.get(0))?;
     if n > 0 {
@@ -81,14 +81,8 @@ pub fn ensure_admin(c: &Connection, data: &std::path::Path) -> Result<()> {
     let pw = std::env::var("RBACKUP_ADMIN_PASSWORD").unwrap_or_else(|_| hex::encode(rand::random::<[u8; 12]>()));
     {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
         // owner-only from the start: the data directory may be readable by other host users
-        let mut w = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&f)?;
+        let mut w = crate::plat::create_mode(std::fs::OpenOptions::new().write(true).create(true).truncate(true), 0o600).open(&f)?;
         w.write_all(format!("{pw}\n").as_bytes())?;
     }
     // after the file: if writing it failed, the next start creates the account again

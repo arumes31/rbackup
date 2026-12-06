@@ -18,7 +18,29 @@ pub(super) fn pseudo_mounts() -> Vec<String> {
     v
 }
 
-pub struct Excludes(Vec<String>);
+pub struct Excludes(Vec<String>, Vec<String>);
+
+/// `*` matches any run of characters, `?` one character (bytes; names are not normalized).
+pub fn glob(pat: &[u8], s: &[u8]) -> bool {
+    let (mut p, mut i) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while i < s.len() {
+        if p < pat.len() && (pat[p] == b'?' || pat[p] == s[i]) {
+            p += 1;
+            i += 1;
+        } else if p < pat.len() && pat[p] == b'*' {
+            star = Some((p, i));
+            p += 1;
+        } else if let Some((sp, si)) = star {
+            p = sp + 1;
+            i = si + 1;
+            star = Some((sp, si + 1));
+        } else {
+            return false;
+        }
+    }
+    pat[p..].iter().all(|&c| c == b'*')
+}
 
 impl Excludes {
     pub fn new(list: impl IntoIterator<Item = String>) -> Self {
@@ -28,13 +50,33 @@ impl Excludes {
                 .filter(|s| !s.is_empty())
                 .map(|s| if s.len() > 1 { s.trim_end_matches('/').to_string() } else { s })
                 .collect(),
+            vec![],
         )
+    }
+    /// Ignore patterns: a name pattern (`*.tmp`) is matched against each file and directory
+    /// name, a pattern starting with `/` against the whole path (`/home/*/.cache`).
+    pub fn with_ignore(mut self, patterns: &[String]) -> Self {
+        self.1 = patterns.iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+        self
     }
     /// Prefix match on whole path components; "*suffix" matches file name endings.
     pub fn matches(&self, p: &str) -> bool {
         self.0.iter().any(|ex| match ex.strip_prefix('*') {
             Some(suf) => p.ends_with(suf),
             None => p == ex || (p.starts_with(ex.as_str()) && p.as_bytes().get(ex.len()) == Some(&b'/')),
+        }) || self.ignored(p)
+    }
+    fn ignored(&self, p: &str) -> bool {
+        if self.1.is_empty() {
+            return false;
+        }
+        let name = p.rsplit('/').next().unwrap_or(p);
+        self.1.iter().any(|g| {
+            if g.starts_with('/') {
+                glob(g.as_bytes(), p.as_bytes())
+            } else {
+                glob(g.as_bytes(), name.as_bytes())
+            }
         })
     }
     /// Excludes that still apply below `include`: an explicit include wins over an exclude
@@ -46,38 +88,83 @@ impl Excludes {
             include
         };
         let covers = |ex: &str| !ex.starts_with('*') && (inc == ex || (inc.starts_with(ex) && inc.as_bytes().get(ex.len()) == Some(&b'/')));
-        Excludes(self.0.iter().filter(|ex| !covers(ex)).cloned().collect())
+        Excludes(self.0.iter().filter(|ex| !covers(ex)).cloned().collect(), self.1.clone())
     }
 }
 
-pub(super) fn nanos(secs: i64, ns: i64) -> i64 {
-    secs.saturating_mul(1_000_000_000).saturating_add(ns)
+/// Replace `volume:<name>` (`volume:*` = every volume) by the volumes' mount points.
+pub(super) fn expand_volumes(list: &[String], rep: &mut Reporter, warnings: &mut Vec<String>) -> Vec<String> {
+    let mut out = vec![];
+    for item in list {
+        let Some(name) = item.strip_prefix("volume:") else {
+            out.push(item.clone());
+            continue;
+        };
+        let names: Vec<String> = if name == "*" {
+            match std::process::Command::new("docker").args(["volume", "ls", "-q"]).output() {
+                Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect(),
+                Ok(o) => {
+                    warnings.push(format!(
+                        "volume:*: docker volume ls failed: {}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    ));
+                    continue;
+                }
+                Err(e) => {
+                    warnings.push(format!("volume:*: cannot run docker: {e}"));
+                    continue;
+                }
+            }
+        } else {
+            vec![name.to_string()]
+        };
+        for n in names.iter().filter(|n| !n.is_empty()) {
+            match std::process::Command::new("docker")
+                .args(["volume", "inspect", "--format", "{{.Mountpoint}}", n])
+                .output()
+            {
+                Ok(o) if o.status.success() => {
+                    let mp = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    if mp.starts_with('/') {
+                        rep.log(format!("volume {n}: {mp}"));
+                        out.push(mp);
+                    } else {
+                        warnings.push(format!("volume {n}: no local mount point (driver without a host path?)"));
+                    }
+                }
+                Ok(o) => warnings.push(format!("volume {n}: {}", String::from_utf8_lossy(&o.stderr).trim())),
+                Err(e) => warnings.push(format!("volume {n}: cannot run docker: {e}")),
+            }
+        }
+    }
+    out
 }
 
 pub(super) fn meta_entry(path: &str, m: &fs::Metadata, kind: char) -> Entry {
+    let (mode, uid, gid, ino) = plat::unix_meta(m);
     Entry {
         path: path.to_string(),
         kind,
-        mode: m.mode() & 0o7777,
-        uid: m.uid(),
-        gid: m.gid(),
-        mtime: nanos(m.mtime(), m.mtime_nsec()),
-        ctime: nanos(m.ctime(), m.ctime_nsec()),
-        ino: m.ino(),
+        mode,
+        uid,
+        gid,
+        mtime: plat::mtime(m),
+        ctime: plat::ctime(m),
+        ino,
         size: if kind == 'f' { m.len() } else { 0 },
         target: None,
         chunks: vec![],
         hash: None,
         sqlite: false,
         xattrs: vec![],
-        sparse: kind == 'f' && m.blocks().saturating_mul(512) < m.len(),
+        sparse: kind == 'f' && plat::sparse(m),
         wal: None,
     }
 }
 
 pub(super) fn is_sqlite(f: &fs::File, len: u64) -> bool {
     let mut magic = [0u8; 16];
-    len >= 512 && f.read_exact_at(&mut magic, 0).is_ok() && &magic == b"SQLite format 3\0"
+    len >= 512 && plat::read_exact_at(f, &mut magic, 0).is_ok() && &magic == b"SQLite format 3\0"
 }
 
 /// Consistent copy of a live SQLite database through the online backup API.
@@ -125,21 +212,22 @@ impl Drop for Stopped {
 }
 
 pub(super) const SQLITE_MAX: u64 = 4 << 30;
+#[cfg(unix)]
 pub(super) const PARENT_CACHE: &str = "/var/lib/rbackup/parent.json.zst";
+#[cfg(unix)]
 pub(super) const CHECKPOINT: &str = "/var/lib/rbackup/checkpoint.json.zst";
+#[cfg(windows)]
+pub(super) const PARENT_CACHE: &str = "C:/ProgramData/rbackup/state/parent.json.zst";
+#[cfg(windows)]
+pub(super) const CHECKPOINT: &str = "C:/ProgramData/rbackup/state/checkpoint.json.zst";
 
 /// Agent state holds file lists of the host: root-only directory and files.
 pub(super) fn write_state(path: &str, data: &[u8]) -> Result<()> {
     fs::create_dir_all(STATE_DIR)?;
-    fs::set_permissions(STATE_DIR, fs::Permissions::from_mode(0o700))?;
+    plat::set_mode(Path::new(STATE_DIR), 0o700)?;
     let tmp = format!("{path}.tmp");
     {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut f = plat::create_mode(fs::OpenOptions::new().write(true).create(true).truncate(true), 0o600).open(&tmp)?;
         f.write_all(data)?;
     }
     fs::rename(&tmp, path)?;
@@ -148,11 +236,14 @@ pub(super) fn write_state(path: &str, data: &[u8]) -> Result<()> {
 
 /// Parent snapshot (the newest restore point). The agent keeps the last one it committed;
 /// the server only sends the manifest when that is no longer the newest one.
-pub(super) fn fetch_parent(c: &Client) -> Result<Option<Snapshot>> {
+/// The parent manifest, from the local cache while it is still the newest. A cached manifest
+/// with the other kind of chunk ids (the repository was migrated) is not used.
+pub(super) fn fetch_parent(c: &Client, keyed: bool) -> Result<Option<Snapshot>> {
     let cached: Option<Snapshot> = fs::read(PARENT_CACHE)
         .ok()
         .and_then(|z| zstd::decode_all(&z[..]).ok())
-        .and_then(|j| serde_json::from_slice(&j).ok());
+        .and_then(|j| serde_json::from_slice::<Snapshot>(&j).ok())
+        .filter(|s| s.keyed == keyed);
     let have = cached.as_ref().map(|s| s.id.as_str()).unwrap_or("");
     let (status, z) = c.get_status(&format!("/api/agent/parent?have={have}"))?;
     if status == 204 && cached.is_some() {
@@ -280,33 +371,42 @@ pub(super) struct Opts<'a> {
     tag: String,
     prev: &'a HashMap<&'a str, &'a Entry>,
     resume: &'a HashMap<String, Entry>,
+    /// ignore patterns of the job
+    ignore: &'a [String],
+    /// database containers with point-in-time recovery
+    pitr: &'a [String],
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn backup(
-    c: &Client,
-    job: i64,
-    snapshot_id: &str,
-    full: bool,
-    includes: &[String],
-    excludes: &[String],
-    stop: &[String],
-    bwlimit_kbit: u64,
-    one_fs: bool,
-    fs_snapshot: bool,
-    per_db_dumps: bool,
-    rep: &mut Reporter,
-) -> Result<serde_json::Value> {
+pub(super) fn backup(c: &Client, b: &BackupJob, rep: &mut Reporter) -> Result<serde_json::Value> {
+    let BackupJob {
+        job,
+        ref snapshot_id,
+        full,
+        ref includes,
+        ref excludes,
+        stop_services: ref stop,
+        bwlimit_kbit,
+        one_fs,
+        fs_snapshot,
+        per_db_dumps,
+        ref chunk_ids,
+        ref ignore,
+        ref pitr,
+    } = *b;
+    let ids = ChunkIds::from_wire(chunk_ids)?;
     let started = crate::clock::now();
-    let hostname = fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
-    let parent = fetch_parent(c)?;
+    let hostname = plat::hostname();
+    let parent = fetch_parent(c, ids.keyed())?;
     // Borrowed, not copied: on small hosts a second copy of a large manifest means swapping.
     let prev: HashMap<&str, &Entry> = parent
         .as_ref()
         .map(|p| p.entries.iter().map(|e| (e.path.as_str(), e)).collect())
         .unwrap_or_default();
     let resume = load_checkpoint(c, full);
-    let mut up = Uploader::new(c, upload::Limiter::new(bwlimit_kbit), rep.live.clone());
+    let limiter = upload::Limiter::new(bwlimit_kbit);
+    let _ = rep.live.limiter.set(limiter.clone());
+    let mut up = Uploader::new(c, Some(limiter), rep.live.clone());
+    up.ids = ids;
     // Chunks of the parent snapshot exist on the server (the server verified them at commit
     // and drops entries with chunks it lost from the parent it sends).
     for e in prev.values().copied().chain(resume.values()) {
@@ -349,6 +449,8 @@ pub(super) fn backup(
         tag: job.to_string(),
         prev: &prev,
         resume: &resume,
+        ignore,
+        pitr,
     };
     let res = backup_inner(&mut up, &o, includes, excludes, stop, &tmpdir, rep);
     let parent_id = parent.as_ref().map(|p| p.id.clone());
@@ -369,6 +471,7 @@ pub(super) fn backup(
         warnings: warnings.clone(),
         containers,
         xattrs: true,
+        keyed: ids.keyed(),
     };
     let json = serde_json::to_vec(&snap)?;
     let z = zstd::encode_all(&json[..], 3)?;
@@ -405,6 +508,10 @@ pub(super) fn backup_inner(
     rep: &mut Reporter,
 ) -> Result<Inner> {
     let mut warnings: Vec<String> = vec![];
+    // Windows paths (`C:/Users`) as restore point paths (`/C:/Users`)
+    let logical = |l: Vec<String>| l.iter().map(|p| plat::to_logical(p)).collect::<Vec<_>>();
+    let includes = &logical(expand_volumes(includes, rep, &mut warnings));
+    let excludes = &logical(expand_volumes(excludes, rep, &mut warnings));
     let mut entries: Vec<Entry> = vec![];
     let now = crate::clock::now_nanos();
 
@@ -419,6 +526,11 @@ pub(super) fn backup_inner(
         })
         .collect();
     let dbs = db::detect(&ctrs);
+    // log streamers first: they must already run when the base backups below are taken
+    for w in super::pitr::sync(&ctrs, &dbs, o.pitr) {
+        rep.log(format!("WARNING {w}"));
+        warnings.push(w);
+    }
     let mut db_excludes = vec![];
     for d in &dbs {
         let label = if d.container.is_empty() {
@@ -438,10 +550,22 @@ pub(super) fn backup_inner(
             if tcp && d.engine != "postgres" {
                 break;
             }
-            match dump_one(up, d, &ctrs, tcp, tmpdir, now) {
+            let pitr = !d.container.is_empty() && o.pitr.contains(&d.container);
+            match dump_one(up, d, &ctrs, tcp, tmpdir, now, pitr) {
                 Ok(e) => {
                     rep.log(format!("dumped {label}: {} bytes", e.size));
                     entries.push(e);
+                    if pitr && d.engine == "postgres" {
+                        match db::pg_basebackup_cmd(d, &ctrs).and_then(|a| stream_cmd(up, &a, tmpdir)) {
+                            Ok((chunks, hash, size)) => {
+                                rep.log(format!("base backup for point-in-time recovery of {label}: {size} bytes"));
+                                entries.push(file_entry(format!("/_db/{}/pitr-base.tar", d.container), size, chunks, hash, now));
+                            }
+                            Err(e) => warnings.push(format!(
+                                "base backup {label}: {e:#} (no point-in-time recovery from this restore point)"
+                            )),
+                        }
+                    }
                     if d.engine == "postgres" && o.per_db_dumps {
                         dump_each_db(up, d, &ctrs, tcp, tmpdir, now, rep, &mut entries, &mut warnings);
                     }
@@ -484,10 +608,15 @@ pub(super) fn backup_inner(
     let mut ex: Vec<String> = excludes.to_vec();
     ex.extend(pseudo_mounts());
     ex.extend(db_excludes);
-    ex.push(tmpdir.to_string_lossy().into_owned());
-    ex.push("/etc/rbackup".into());
-    ex.push(STATE_DIR.into());
-    let ex = Excludes::new(ex);
+    ex.push(plat::to_logical(&tmpdir.to_string_lossy()));
+    ex.push(plat::to_logical(
+        Path::new(CONFIG).parent().and_then(Path::to_str).unwrap_or("/etc/rbackup"),
+    ));
+    ex.push(plat::to_logical(STATE_DIR));
+    let ex = Excludes::new(ex).with_ignore(o.ignore);
+    if !o.ignore.is_empty() {
+        rep.log(format!("ignoring {}", o.ignore.join(" ")));
+    }
     let mut stats = Stats::default();
     // status for the time until the first file is done (one huge file can take minutes)
     rep.tick("reading files".into(), up.bytes_new(), up.bytes_read)?;
@@ -509,8 +638,30 @@ pub(super) fn backup_inner(
     Ok((entries, warnings, dbs, containers, stats))
 }
 
-pub(super) fn dump_one(up: &mut Uploader, d: &DbInfo, ctrs: &[db::Ctr], tcp: bool, tmpdir: &Path, now: i64) -> Result<Entry> {
-    let args = db::dump_cmd(d, ctrs, tcp)?;
+/// A regular file entry for generated data (dumps, base backups, logs), root-owned and private.
+pub(super) fn file_entry(path: String, size: u64, chunks: Vec<String>, hash: String, mtime: i64) -> Entry {
+    Entry {
+        path,
+        kind: 'f',
+        mode: 0o600,
+        uid: 0,
+        gid: 0,
+        mtime,
+        ctime: mtime,
+        ino: 0,
+        size,
+        target: None,
+        chunks,
+        hash: Some(hash),
+        sqlite: false,
+        xattrs: vec![],
+        sparse: false,
+        wal: None,
+    }
+}
+
+pub(super) fn dump_one(up: &mut Uploader, d: &DbInfo, ctrs: &[db::Ctr], tcp: bool, tmpdir: &Path, now: i64, pitr: bool) -> Result<Entry> {
+    let args = db::dump_cmd(d, ctrs, tcp, pitr)?;
     let errf = tmpdir.join(format!("dump-err-{}", rand::random::<u32>()));
     let mut child = std::process::Command::new(&args[0])
         .args(&args[1..])
@@ -641,10 +792,10 @@ pub(super) fn sqlite_source(db: &Path) -> Option<(String, bool)> {
     let m = fs::metadata(db).ok()?;
     let now = crate::clock::now_nanos();
     let fresh = |t: i64| now - t < 2_000_000_000;
-    let t = nanos(m.mtime(), m.mtime_nsec());
+    let t = plat::mtime(&m);
     let (wal, wal_fresh) = match fs::metadata(format!("{}-wal", db.display())) {
         Ok(w) => {
-            let wt = nanos(w.mtime(), w.mtime_nsec());
+            let wt = plat::mtime(&w);
             (format!("{}:{wt}", w.len()), fresh(wt))
         }
         Err(_) => ("-".into(), false),
@@ -698,7 +849,7 @@ pub(super) fn walk_roots(
     warnings: &mut Vec<String>,
 ) -> Vec<(PathBuf, String, bool)> {
     if !o.fs_snapshot {
-        return vec![(PathBuf::from(inc), inc.to_string(), o.one_fs)];
+        return vec![(plat::native(inc), inc.to_string(), o.one_fs)];
     }
     let ms = fsx::mounts();
     if snaps.is_empty() {
@@ -716,7 +867,7 @@ pub(super) fn walk_roots(
     let mut roots = vec![];
     for seg in segs {
         let Some(m) = fsx::mount_of(&ms, &seg) else {
-            roots.push((PathBuf::from(&seg), seg, true));
+            roots.push((plat::native(&seg), seg, true));
             continue;
         };
         if !snaps.iter().any(|s| s.mount_point == m.point) {
@@ -730,8 +881,8 @@ pub(super) fn walk_roots(
             }
         }
         let root = match snaps.iter().find(|s| s.mount_point == m.point) {
-            Some(s) => s.root.join(Path::new(&seg).strip_prefix(&m.point).unwrap_or(Path::new(""))),
-            None => PathBuf::from(&seg),
+            Some(s) => plat::join(&s.root, seg.get(m.point.len()..).unwrap_or("")),
+            None => plat::native(&seg),
         };
         roots.push((root, seg, true));
     }
@@ -756,6 +907,10 @@ pub(super) fn walk(
     // Snapshots are removed (dropped) when the walk ends, however it ends.
     let mut snaps: Vec<fsx::FsSnapshot> = vec![];
     for inc in includes {
+        if cfg!(windows) && !plat::drive(inc) {
+            warnings.push(format!("{inc}: a Windows include starts with a drive, e.g. C:/Users"));
+            continue;
+        }
         let ex = &ex.for_include(inc);
         let roots = walk_roots(o, inc, ex, tmpdir, &mut snaps, rep, warnings);
         // Mount points walked as their own root: a snapshot of the parent filesystem would show

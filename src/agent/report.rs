@@ -31,10 +31,30 @@ pub(super) fn send_progress(c: &Client, job: i64, live: &upload::Live, pending: 
         }
     };
     match c.post_json::<_, ProgressReply>(&format!("/api/agent/job/{job}/progress"), &body) {
-        Ok(r) if r.cancel => live.cancel.store(true, Ordering::Relaxed),
-        Ok(_) => {}
+        Ok(r) => {
+            if r.cancel {
+                live.cancel.store(true, Ordering::Relaxed);
+            }
+            if let (Some(k), Some(l)) = (r.bwlimit_kbit, live.limiter.get())
+                && l.kbit() != k
+            {
+                l.set_kbit(k);
+                p_log(
+                    pending,
+                    if k == 0 {
+                        "bandwidth limit lifted".into()
+                    } else {
+                        format!("bandwidth limit now {k} kbit/s")
+                    },
+                );
+            }
+        }
         Err(e) => eprintln!("progress: {e:#}"),
     }
+}
+
+fn p_log(pending: &std::sync::Mutex<Pending>, s: String) {
+    pending.lock().unwrap_or_else(|e| e.into_inner()).log.push(s);
 }
 
 impl Reporter {
@@ -69,6 +89,11 @@ impl Reporter {
         let s = s.into();
         eprintln!("job {}: {s}", self.job);
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).log.push(s);
+    }
+    /// Status setter usable while the job thread is busy elsewhere (e.g. inside a writer).
+    pub(super) fn status_setter(&self) -> impl Fn(String) + use<> {
+        let p = self.pending.clone();
+        move |s| p.lock().unwrap_or_else(|e| e.into_inner()).status = s
     }
     /// Time to refresh the status text (formatting it for every file would be wasted work).
     pub(super) fn due(&self) -> bool {

@@ -2,7 +2,7 @@
 //! compression and uploads in a few worker threads (high-latency links stay busy).
 
 use super::Client;
-use crate::repo::hash_hex;
+use crate::repo::{ChunkIds, hash_hex};
 use anyhow::{Result, anyhow};
 use std::collections::HashSet;
 use std::fs;
@@ -26,6 +26,8 @@ pub struct Live {
     pub read: AtomicU64,
     pub new: AtomicU64,
     pub cancel: AtomicBool,
+    /// the job's bandwidth limiter; the reporter applies limit changes from the server to it
+    pub limiter: std::sync::OnceLock<Arc<Limiter>>,
 }
 
 impl Live {
@@ -58,20 +60,35 @@ pub fn sizing(avail: u64) -> (usize, usize) {
 
 type Batch = Vec<(String, Vec<u8>)>;
 
-/// Bandwidth limit shared by all transfers of a job.
+/// Bandwidth limit shared by all transfers of a job. The rate can change during the run
+/// (bandwidth windows); 0 = unlimited.
 pub struct Limiter {
-    bytes_per_sec: f64,
+    bytes_per_sec: AtomicU64,
     next: Mutex<Instant>,
 }
 
 impl Limiter {
-    pub fn new(kbit: u64) -> Option<Arc<Limiter>> {
-        (kbit > 0).then(|| {
-            Arc::new(Limiter {
-                bytes_per_sec: kbit as f64 * 125.0,
-                next: Mutex::new(Instant::now()),
-            })
+    pub fn new(kbit: u64) -> Arc<Limiter> {
+        Arc::new(Limiter {
+            bytes_per_sec: AtomicU64::new(kbit.saturating_mul(125)),
+            next: Mutex::new(Instant::now()),
         })
+    }
+
+    pub fn kbit(&self) -> u64 {
+        self.bytes_per_sec.load(Ordering::Relaxed) / 125
+    }
+
+    pub fn set_kbit(&self, kbit: u64) {
+        self.bytes_per_sec.store(kbit.saturating_mul(125), Ordering::Relaxed);
+    }
+
+    /// Seconds `bytes` take at the current rate (0 when unlimited).
+    fn cost(&self, bytes: usize) -> Duration {
+        match self.bytes_per_sec.load(Ordering::Relaxed) {
+            0 => Duration::ZERO,
+            r => Duration::from_secs_f64(bytes as f64 / r as f64),
+        }
     }
 
     /// Like `take`, but returns early (Err) when the job is cancelled.
@@ -87,7 +104,7 @@ impl Limiter {
     fn reserve(&self, bytes: usize) -> Instant {
         let mut next = self.next.lock().unwrap_or_else(|p| p.into_inner());
         let start = (*next).max(Instant::now());
-        *next = start + Duration::from_secs_f64(bytes as f64 / self.bytes_per_sec);
+        *next = start + self.cost(bytes);
         *next
     }
 
@@ -98,7 +115,7 @@ impl Limiter {
             let mut next = self.next.lock().unwrap_or_else(|p| p.into_inner());
             let now = Instant::now();
             let start = (*next).max(now);
-            *next = start + Duration::from_secs_f64(bytes as f64 / self.bytes_per_sec);
+            *next = start + self.cost(bytes);
             next.saturating_duration_since(now)
         };
         if !wait.is_zero() {
@@ -134,6 +151,8 @@ pub struct Uploader {
     workers: Vec<std::thread::JoinHandle<()>>,
     /// first worker error: every later add/flush fails too, so the snapshot is never sent
     failed: Option<String>,
+    /// how chunk ids are computed (keyed from repository format 2 on)
+    pub ids: ChunkIds,
 }
 
 impl Uploader {
@@ -172,6 +191,7 @@ impl Uploader {
             finished: 0,
             workers,
             failed: None,
+            ids: ChunkIds::Plain,
         }
     }
 
@@ -266,7 +286,7 @@ impl Uploader {
             let ch = ch.map_err(|e| anyhow!("read: {e:?}"))?;
             hasher.update(&ch.data);
             size += ch.data.len() as u64;
-            let h = hash_hex(&ch.data);
+            let h = self.ids.of(&ch.data);
             self.add(&h, ch.data)?;
             chunks.push(h);
         }
@@ -279,7 +299,7 @@ impl Uploader {
         let mut chunks = vec![];
         for c in fastcdc::v2020::FastCDC::new(data, MIN_CHUNK, AVG_CHUNK, MAX_CHUNK) {
             let part = &data[c.offset..c.offset + c.length];
-            let h = hash_hex(part);
+            let h = self.ids.of(part);
             self.add(&h, part.to_vec())?;
             chunks.push(h);
         }
@@ -393,16 +413,21 @@ mod tests {
 
     #[test]
     fn limiter_paces() {
-        let l = Limiter::new(800).unwrap(); // 100 kB/s
+        let l = Limiter::new(800); // 100 kB/s
         let t = Instant::now();
         for _ in 0..3 {
             l.take(10_000); // 0.1 s each, also the first
         }
         let e = t.elapsed();
         assert!(e >= Duration::from_millis(280) && e < Duration::from_secs(2), "{e:?}");
-        assert!(Limiter::new(0).is_none());
+        // unlimited, and a rate change applies to the next transfer
+        let t = Instant::now();
+        l.set_kbit(0);
+        l.take(100_000_000);
+        assert!(t.elapsed() < Duration::from_millis(300), "{:?}", t.elapsed());
+        assert_eq!(Limiter::new(0).kbit(), 0);
         // a cancel ends a long wait early
-        let slow = Limiter::new(8).unwrap(); // 1 kB/s
+        let slow = Limiter::new(8); // 1 kB/s
         let live = Live::default();
         live.cancel.store(true, Ordering::Relaxed);
         let t = Instant::now();

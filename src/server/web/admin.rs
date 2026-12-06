@@ -31,6 +31,32 @@ pub(super) async fn job_cancel(State(app): St, u: User, Path(id): Path<i64>) -> 
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Continue a failed or cancelled restore: files it restored completely are skipped.
+pub(super) async fn job_resume(State(app): St, u: User, Path(id): Path<i64>) -> R<Json<Value>> {
+    u.admin()?;
+    let c = app.db();
+    let job: Option<(String, String, String, String)> = c
+        .query_row("SELECT host, kind, status, params FROM jobs WHERE id=?1", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()?;
+    let Some((host, kind, status, p)) = job else {
+        return Err(err(StatusCode::NOT_FOUND, "no such job"));
+    };
+    if kind != "restore" || !matches!(status.as_str(), "failed" | "cancelled") {
+        return Err(err(StatusCode::CONFLICT, "only failed or cancelled restores can be resumed"));
+    }
+    let Some(new) = super::super::resume_restore(&c, &host, id, &p, &u.name, i64::MAX)? else {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "this restore cannot be resumed (dry run, or the agent is older than 0.6.0)",
+        ));
+    };
+    db::append_log(&c, id, &[format!("resumed as job {new} by {}", u.name)])?;
+    db::audit(&c, &u.name, "restore-resume", &format!("{id} -> {new}"));
+    Ok(Json(json!({"job": new})))
+}
+
 // ---------- health ----------
 
 pub(super) async fn health(State(app): St, _u: User) -> R<Json<Value>> {
@@ -72,7 +98,25 @@ pub(super) async fn health(State(app): St, _u: User) -> R<Json<Value>> {
         "packs": {"packs": packs.0, "chunks": packs.1},
         "disk": {"free": free, "total": total, "repo": db::setting(&c, "repo_size").parse::<u64>().unwrap_or(0)},
         "last_verify": serde_json::from_str::<Value>(&db::setting(&c, "last_verify")).unwrap_or(Value::Null),
+        "chunk_ids": match app.repo.format() {
+            crate::repo::Format::Plain => "plain",
+            crate::repo::Format::Migrating => "migrating",
+            crate::repo::Format::Keyed => "keyed",
+        },
+        "agents_before_0_6": c
+            .prepare("SELECT name, coalesce(agent_version,'') FROM hosts WHERE agent_key_hash IS NOT NULL")?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .filter_map(|r| r.ok())
+            .filter(|(_, v)| crate::proto::version(v) < (0, 6, 0))
+            .map(|(n, _)| n)
+            .collect::<Vec<_>>(),
     })))
+}
+
+pub(super) async fn health_migrate(State(app): St, u: User) -> R<Json<Value>> {
+    u.admin()?;
+    let job = super::super::migrate::start(&app, &u.name).map_err(|e| err(StatusCode::CONFLICT, format!("{e:#}")))?;
+    Ok(Json(json!({"job": job})))
 }
 
 #[derive(Deserialize)]
@@ -133,6 +177,8 @@ pub(super) async fn settings_get(State(app): St, _u: User) -> R<Json<Value>> {
             }),
         );
     }
+    // read-only: set on the server (RBACKUP_RETENTION_LOCK_DAYS)
+    m.insert("retention_lock_days".into(), json!(sched::retention_lock_days()));
     Ok(Json(Value::Object(m)))
 }
 
