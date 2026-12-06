@@ -29,6 +29,9 @@ pub enum Command {
         /// chunk id key (`ChunkIds::to_wire`), "" = plain ids
         #[serde(default)]
         chunk_ids: String,
+        /// continue an interrupted restore: files already restored identically are skipped
+        #[serde(default)]
+        resume: bool,
     },
     /// Load a database dump (entries endpoint returns exactly one file) into a container
     /// ("" = native service on the host).
@@ -50,6 +53,27 @@ pub enum Command {
     Update {
         job: i64,
     },
+    /// Upload the transaction logs spooled for these database containers as log manifest
+    /// `snapshot_id` (point-in-time recovery).
+    PitrUpload {
+        job: i64,
+        snapshot_id: String,
+        containers: Vec<String>,
+        #[serde(default)]
+        chunk_ids: String,
+    },
+    /// Point-in-time restore: the entries endpoint returns the base (pg_basebackup tar or MySQL
+    /// dump) first, then the log files. postgres: a data directory at `target` set up to
+    /// recover until `time`; mysql: load into container `target`, replay binlogs until `time`.
+    PitrRestore {
+        job: i64,
+        engine: String,
+        target: String,
+        /// unix seconds
+        time: i64,
+        #[serde(default)]
+        chunk_ids: String,
+    },
     /// Replace the agent key. The server accepts the old key until the agent uses the new one.
     RotateKey {
         job: i64,
@@ -63,6 +87,8 @@ impl Command {
             Command::Backup(BackupJob { job, .. })
             | Command::Restore { job, .. }
             | Command::DbRestore { job, .. }
+            | Command::PitrUpload { job, .. }
+            | Command::PitrRestore { job, .. }
             | Command::Detect { job }
             | Command::Update { job }
             | Command::RotateKey { job, .. } => *job,
@@ -94,6 +120,13 @@ pub struct BackupJob {
     /// chunk id key (`ChunkIds::to_wire`), "" = plain ids (repository format 1)
     #[serde(default)]
     pub chunk_ids: String,
+    /// file name patterns (or absolute path patterns) never backed up: `*` and `?` wildcards
+    #[serde(default)]
+    pub ignore: Vec<String>,
+    /// database containers with point-in-time recovery: their log streamers are started (others
+    /// removed) and their dumps carry what log replay needs (base backup, binlog position)
+    #[serde(default)]
+    pub pitr: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -150,6 +183,9 @@ pub struct Progress {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct ProgressReply {
     pub cancel: bool,
+    /// current bandwidth limit of the job (bandwidth windows change it during a run)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bwlimit_kbit: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

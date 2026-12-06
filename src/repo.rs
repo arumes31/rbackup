@@ -21,7 +21,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -118,6 +117,28 @@ pub struct Snapshot {
     /// Chunk ids are keyed (repository format 2); false for manifests of format 1.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keyed: bool,
+}
+
+/// Where a manifest lives; the name is also bound into its encryption (no swapping).
+#[derive(Clone, Copy)]
+enum Area {
+    Snapshots,
+    Logs,
+}
+
+impl Area {
+    fn dir(self) -> &'static str {
+        match self {
+            Area::Snapshots => "snapshots",
+            Area::Logs => "pitr",
+        }
+    }
+    fn aad(self) -> &'static str {
+        match self {
+            Area::Snapshots => "snap",
+            Area::Logs => "pitr",
+        }
+    }
 }
 
 pub fn hash_hex(data: &[u8]) -> String {
@@ -235,12 +256,11 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
 /// durable in bulk by `Repo::sync` before a snapshot referencing them is committed.
 /// `mode` is the creation mode (before the umask).
 fn write_file(path: &Path, data: &[u8], durable: bool, mode: u32) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
     let dir = path.parent().ok_or_else(|| anyhow!("no parent"))?;
     fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(".tmp-{}", rand::random::<u64>()));
     {
-        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+        let mut f = crate::plat::create_mode(fs::OpenOptions::new().write(true).create_new(true), mode).open(&tmp)?;
         f.write_all(data)?;
         if durable {
             f.sync_all()?;
@@ -434,7 +454,7 @@ impl Repo {
     fn read_packed(&self, loc: Loc) -> Result<Vec<u8>> {
         let f = fs::File::open(self.pack_path(loc.pack))?;
         let mut buf = vec![0u8; loc.len as usize];
-        f.read_exact_at(&mut buf, loc.off)?;
+        crate::plat::read_exact_at(&f, &mut buf, loc.off)?;
         Ok(buf)
     }
 
@@ -539,17 +559,18 @@ impl Repo {
 
     /// Flush everything written to the repo filesystem (one syncfs instead of an fsync per chunk).
     pub fn sync(&self) -> Result<()> {
-        let d = fs::File::open(&self.root)?;
         #[cfg(target_os = "linux")]
         {
+            let d = fs::File::open(&self.root)?;
             use std::os::fd::AsRawFd;
             // SAFETY: valid open file descriptor.
             if unsafe { libc::syncfs(d.as_raw_fd()) } != 0 {
                 bail!("syncfs: {}", std::io::Error::last_os_error());
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        d.sync_all()?;
+        #[cfg(all(unix, not(target_os = "linux")))]
+        fs::File::open(&self.root)?.sync_all()?;
+        // shortcut: no flush on Windows (the server runs on Linux; only tests run it there)
         Ok(())
     }
 
@@ -686,56 +707,53 @@ impl Repo {
         (self.pack_ids().map(|v| v.len()).unwrap_or(0), self.packs().index.len())
     }
 
-    fn snap_path(&self, host: &str, id: &str) -> Result<PathBuf> {
+    fn manifest_path(&self, area: Area, host: &str, id: &str) -> Result<PathBuf> {
         if !valid_name(host) || !valid_name(id) {
             bail!("invalid host or snapshot id");
         }
-        Ok(self.root.join("snapshots").join(host).join(format!("{id}.snap")))
+        Ok(self.root.join(area.dir()).join(host).join(format!("{id}.snap")))
     }
 
-    pub fn save_snapshot(&self, s: &Snapshot) -> Result<()> {
-        let p = self.snap_path(&s.host, &s.id)?;
+    fn save_manifest(&self, area: Area, s: &Snapshot) -> Result<()> {
+        let p = self.manifest_path(area, &s.host, &s.id)?;
         let json = serde_json::to_vec(s)?;
         let z = zstd::encode_all(&json[..], 3)?;
-        let sealed = self.seal(&z, format!("snap:{}/{}", s.host, s.id).as_bytes())?;
+        let sealed = self.seal(&z, format!("{}:{}/{}", area.aad(), s.host, s.id).as_bytes())?;
         write_atomic(&p, &sealed)
     }
 
-    pub fn load_snapshot(&self, host: &str, id: &str) -> Result<Snapshot> {
-        Ok(serde_json::from_slice(&self.snapshot_json(host, id)?)?)
-    }
-
     /// Decrypted, decompressed manifest JSON.
-    fn snapshot_json(&self, host: &str, id: &str) -> Result<Vec<u8>> {
-        let p = self.snap_path(host, id)?;
-        let data = fs::read(&p).with_context(|| format!("snapshot {host}/{id} missing"))?;
-        let z = self.open_sealed(&data, format!("snap:{host}/{id}").as_bytes())?;
+    fn manifest_json(&self, area: Area, host: &str, id: &str) -> Result<Vec<u8>> {
+        let p = self.manifest_path(area, host, id)?;
+        let data = fs::read(&p).with_context(|| format!("{} {host}/{id} missing", area.aad()))?;
+        let z = self.open_sealed(&data, format!("{}:{host}/{id}", area.aad()).as_bytes())?;
         Ok(zstd::decode_all(&z[..])?)
     }
 
-    pub fn delete_snapshot(&self, host: &str, id: &str) -> Result<()> {
-        let p = self.snap_path(host, id)?;
+    fn delete_manifest(&self, area: Area, host: &str, id: &str) -> Result<()> {
+        let p = self.manifest_path(area, host, id)?;
         if p.exists() {
             fs::remove_file(p)?;
         }
         Ok(())
     }
 
-    pub fn hosts(&self) -> Result<Vec<String>> {
+    fn area_hosts(&self, area: Area) -> Result<Vec<String>> {
         let mut v = vec![];
-        for e in fs::read_dir(self.root.join("snapshots"))? {
-            let e = e?;
-            if e.file_type()?.is_dir() {
-                v.push(e.file_name().to_string_lossy().into_owned());
+        if let Ok(rd) = fs::read_dir(self.root.join(area.dir())) {
+            for e in rd {
+                let e = e?;
+                if e.file_type()?.is_dir() {
+                    v.push(e.file_name().to_string_lossy().into_owned());
+                }
             }
         }
         v.sort();
         Ok(v)
     }
 
-    /// Snapshot ids of a host, oldest first (ids are sortable timestamps).
-    pub fn list_snapshots(&self, host: &str) -> Result<Vec<String>> {
-        let dir = self.root.join("snapshots").join(host);
+    fn list_manifests(&self, area: Area, host: &str) -> Result<Vec<String>> {
+        let dir = self.root.join(area.dir()).join(host);
         let mut v = vec![];
         if let Ok(rd) = fs::read_dir(dir) {
             for e in rd {
@@ -747,6 +765,49 @@ impl Repo {
         }
         v.sort();
         Ok(v)
+    }
+
+    pub fn save_snapshot(&self, s: &Snapshot) -> Result<()> {
+        self.save_manifest(Area::Snapshots, s)
+    }
+
+    pub fn load_snapshot(&self, host: &str, id: &str) -> Result<Snapshot> {
+        Ok(serde_json::from_slice(&self.manifest_json(Area::Snapshots, host, id)?)?)
+    }
+
+    pub fn delete_snapshot(&self, host: &str, id: &str) -> Result<()> {
+        self.delete_manifest(Area::Snapshots, host, id)
+    }
+
+    pub fn hosts(&self) -> Result<Vec<String>> {
+        self.area_hosts(Area::Snapshots)
+    }
+
+    /// Snapshot ids of a host, oldest first (ids are sortable timestamps).
+    pub fn list_snapshots(&self, host: &str) -> Result<Vec<String>> {
+        self.list_manifests(Area::Snapshots, host)
+    }
+
+    /// Database transaction logs (point-in-time recovery) uploaded between backups: manifests
+    /// like snapshots, kept apart so they never count as restore points.
+    pub fn save_log(&self, s: &Snapshot) -> Result<()> {
+        self.save_manifest(Area::Logs, s)
+    }
+
+    pub fn load_log(&self, host: &str, id: &str) -> Result<Snapshot> {
+        Ok(serde_json::from_slice(&self.manifest_json(Area::Logs, host, id)?)?)
+    }
+
+    pub fn delete_log(&self, host: &str, id: &str) -> Result<()> {
+        self.delete_manifest(Area::Logs, host, id)
+    }
+
+    pub fn log_hosts(&self) -> Result<Vec<String>> {
+        self.area_hosts(Area::Logs)
+    }
+
+    pub fn list_logs(&self, host: &str) -> Result<Vec<String>> {
+        self.list_manifests(Area::Logs, host)
     }
 
     /// Delete chunks not referenced by any snapshot. Caller must hold the repo write lock
@@ -791,10 +852,13 @@ impl Repo {
             }
         }
         let mut referenced = HashSet::new();
-        for host in self.hosts()? {
-            for id in self.list_snapshots(&host)? {
-                let r: Refs = serde_json::from_slice(&self.snapshot_json(&host, &id)?).with_context(|| format!("snapshot {host}/{id}"))?;
-                referenced.extend(r.entries.into_iter().flat_map(|e| e.chunks).map(|c| c.0));
+        for area in [Area::Snapshots, Area::Logs] {
+            for host in self.area_hosts(area)? {
+                for id in self.list_manifests(area, &host)? {
+                    let r: Refs = serde_json::from_slice(&self.manifest_json(area, &host, &id)?)
+                        .with_context(|| format!("{} {host}/{id}", area.aad()))?;
+                    referenced.extend(r.entries.into_iter().flat_map(|e| e.chunks).map(|c| c.0));
+                }
             }
         }
         Ok(referenced)
@@ -1126,6 +1190,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn new_key_is_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();

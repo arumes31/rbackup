@@ -133,9 +133,10 @@ export async function pageHealth() {
 export async function pageSettings(tab) {
   const g = S.GEN;
   tab = tab || "general";
-  const titles = { general: "General", mail: "E-mail alerts", users: "Users", key: "Repository key", audit: "Audit log" };
+  const titles = { general: "General", mail: "E-mail alerts", copies: "Copy backups", users: "Users", key: "Repository key", audit: "Audit log" };
   let body;
   if (tab === "users") body = await settingsUsers();
+  else if (tab === "copies") body = await settingsCopies();
   else if (tab === "key") body = settingsKey();
   else if (tab === "audit") body = await settingsAudit();
   else body = await settingsForm(tab);
@@ -178,6 +179,53 @@ export async function settingsForm(tab) {
   return el("div", { class: "panel" }, el("div", { class: "form2" }, fields), lock, ex ? field("Default excludes for all hosts (one per line)", ex) : null,
     el("div", { class: "row" }, el("button", { disabled: !isAdmin(), onclick: save }, "Save"),
       tab === "mail" && isAdmin() ? el("button", { class: "ghost", onclick: () => save().then(() => act(() => api("POST", "/api/settings/test-mail"), "Test mail sent")) }, "Save & send test mail") : null));
+}
+
+export async function settingsCopies() {
+  const list = await api("GET", "/api/copies");
+  const a = isAdmin();
+  const where = (c) => c.config.kind === "path" ? c.config.path : `${c.config.s3.endpoint} / ${c.config.s3.bucket}${c.config.s3.prefix ? "/" + c.config.s3.prefix : ""}`;
+  return el("div", {},
+    el("p", { class: "muted" }, "A copy backup mirrors the encrypted repository to a second place after each daily maintenance run (or on Run now): a directory such as a USB disk or NFS mount, or an S3 bucket (AWS, MinIO, Backblaze B2, Wasabi, ...). ",
+      "The copy holds only encrypted data; with the repository key it is a complete repository for rbackup dr-list / dr-restore."),
+    el("div", { class: "panel", style: "padding:0" }, grid(list, [
+      ["Name", (c) => el("span", { class: "nm" }, icon("download"), c.name)],
+      ["Target", (c) => el("span", { class: "mono trunc wide", title: where(c) }, (c.config.kind === "s3" ? "S3: " : "") + where(c))],
+      ["Enabled", (c) => (c.enabled ? "yes" : "no")],
+      ["Last run", (c) => (c.last_job ? el("a", { href: "#/job/" + c.last_job }, st(c.last_status === "success" ? "success" : "failed", `${c.last_status} · ${ago(c.last_ts)}`)) : "never")],
+      ["", (c) => el("span", { class: "row", style: "gap:2px;flex-wrap:nowrap" },
+        el("button", { class: "icon", title: "Run now", "aria-label": "Run now", disabled: !a, onclick: async () => { const r = await act(() => api("POST", `/api/copies/${enc(c.name)}/run`)); if (r) location.hash = "#/job/" + r.job; } }, icon("play")),
+        el("button", { class: "icon", title: "Edit", "aria-label": "Edit", disabled: !a, onclick: () => copyDialog(c) }, icon("edit")),
+        el("button", { class: "icon", title: "Delete (the copied data stays where it is)", "aria-label": "Delete", disabled: !a, onclick: () => act(() => api("DELETE", `/api/copies/${enc(c.name)}`), "Deleted").then(() => pageSettings("copies")) }, icon("trash")))],
+    ], { empty: "No copy backups configured." })),
+    el("div", { class: "row" }, el("button", { disabled: !a, onclick: () => copyDialog(null) }, "Add copy backup")));
+}
+
+function copyDialog(c) {
+  const cfg = c ? c.config : { kind: "path", path: "", s3: { endpoint: "", region: "", bucket: "", prefix: "", access_key: "", secret_key: "", path_style: false } };
+  const name = el("input", { value: c ? c.name : "", disabled: !!c, placeholder: "offsite", "aria-label": "Name" });
+  const kind = el("select", { "aria-label": "Type" }, el("option", { value: "path", selected: cfg.kind === "path" }, "Directory (USB disk, NFS, ...)"), el("option", { value: "s3", selected: cfg.kind === "s3" }, "S3 bucket"));
+  const path = el("input", { value: cfg.path, placeholder: "/mnt/usb-backup/rbackup" });
+  const s = cfg.s3, inp = (k, ph, type = "text") => el("input", { value: s[k] || "", placeholder: ph, type, "aria-label": k });
+  const s3 = { endpoint: inp("endpoint", "https://s3.eu-central-1.amazonaws.com"), region: inp("region", "eu-central-1"), bucket: inp("bucket", "my-backups"),
+    prefix: inp("prefix", "rbackup/"), access_key: inp("access_key", "access key"), secret_key: inp("secret_key", "secret key", "password") };
+  const pathStyle = el("input", { type: "checkbox", checked: !!s.path_style });
+  const enabled = el("input", { type: "checkbox", checked: c ? c.enabled : true });
+  const pathBox = el("div", {}, field("Directory (absolute, outside the repository; it must exist)", path));
+  const s3Box = el("div", {}, el("div", { class: "form2" }, field("Endpoint", s3.endpoint), field("Region", s3.region), field("Bucket", s3.bucket), field("Key prefix (optional)", s3.prefix),
+    field("Access key", s3.access_key), field("Secret key", s3.secret_key)), el("label", { class: "row" }, pathStyle, " Path-style requests (MinIO and most self-hosted stores)"));
+  const show = () => { pathBox.hidden = kind.value !== "path"; s3Box.hidden = kind.value !== "s3"; };
+  kind.onchange = show;
+  show();
+  const body = () => ({ name: name.value.trim(), enabled: enabled.checked, config: { kind: kind.value, path: path.value.trim(),
+    s3: { ...Object.fromEntries(Object.entries(s3).map(([k, i]) => [k, i.value.trim()])), path_style: pathStyle.checked } } });
+  const test = el("button", { type: "button", class: "ghost", onclick: () => act(() => api("POST", "/api/copy-test", body()), "Connection works: a test file was written, read back and removed") }, "Test");
+  dialog(c ? "Edit copy backup " + c.name : "Add copy backup", [field("Name", name), field("Type", kind), pathBox, s3Box,
+    el("label", { class: "row" }, enabled, " Run after each daily maintenance"), el("div", { class: "row" }, test)], "Save", async () => {
+    const b = body();
+    await api(c ? "PUT" : "POST", c ? `/api/copies/${enc(c.name)}` : "/api/copies", b);
+    pageSettings("copies");
+  });
 }
 
 export async function settingsUsers() {

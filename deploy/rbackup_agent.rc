@@ -1,0 +1,21 @@
+#!/bin/sh
+# FreeBSD: install as /usr/local/etc/rc.d/rbackup_agent (mode 755), then
+#   sysrc rbackup_agent_enable=YES && service rbackup_agent start
+# daemon(8) starts the agent again 10 s after it exits (self-update, crash).
+
+# PROVIDE: rbackup_agent
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=rbackup_agent
+rcvar=rbackup_agent_enable
+load_rc_config $name
+: ${rbackup_agent_enable:=NO}
+
+pidfile="/var/run/${name}.pid"
+command=/usr/sbin/daemon
+command_args="-r -R 10 -P ${pidfile} -o /var/log/rbackup-agent.log /usr/local/bin/rbackup agent"
+
+run_rc_command "$1"

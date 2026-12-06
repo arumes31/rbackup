@@ -1,17 +1,21 @@
 //! Filesystem helpers for the agent: extended attributes, sparse restores, mount points and
-//! filesystem snapshots (btrfs, ZFS, LVM) for crash-consistent reads.
+//! filesystem snapshots (btrfs, ZFS, LVM; APFS on macOS, VSS on Windows) for crash-consistent reads.
 
 use anyhow::{Context, Result, bail};
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
 use std::fs;
 use std::io::{Seek, SeekFrom, Write};
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
 fn cpath(p: &Path) -> Result<CString> {
     Ok(CString::new(p.as_os_str().as_bytes())?)
 }
 
+#[cfg(target_os = "linux")]
 /// Extended attributes of a path (not following symlinks) as (name, hex value), sorted.
 /// Covers POSIX ACLs (system.posix_acl_*), file capabilities and SELinux labels.
 pub fn read_xattrs(p: &Path) -> Vec<(String, String)> {
@@ -48,6 +52,7 @@ pub fn read_xattrs(p: &Path) -> Vec<(String, String)> {
     out
 }
 
+#[cfg(target_os = "linux")]
 /// Set extended attributes (after chown, which clears file capabilities). Returns how many
 /// failed (e.g. SELinux labels on a host without SELinux).
 pub fn write_xattrs(p: &Path, attrs: &[(String, String)]) -> usize {
@@ -66,6 +71,7 @@ pub fn write_xattrs(p: &Path, attrs: &[(String, String)]) -> usize {
     failed
 }
 
+#[cfg(target_os = "linux")]
 /// Remove one extended attribute (ignored when it is not set).
 pub fn remove_xattr(p: &Path, name: &str) {
     if let (Ok(c), Ok(n)) = (cpath(p), CString::new(name)) {
@@ -73,6 +79,21 @@ pub fn remove_xattr(p: &Path, name: &str) {
         unsafe { libc::lremovexattr(c.as_ptr(), n.as_ptr()) };
     }
 }
+
+// shortcut: extended attributes (ACLs, capabilities) are Linux-only; macOS and FreeBSD have
+// their own xattr calls if a user needs them there.
+#[cfg(not(target_os = "linux"))]
+pub fn read_xattrs(_: &Path) -> Vec<(String, String)> {
+    vec![]
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn write_xattrs(_: &Path, attrs: &[(String, String)]) -> usize {
+    attrs.len()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn remove_xattr(_: &Path, _: &str) {}
 
 /// Writes a file, leaving holes for runs of zero blocks (files that were sparse when backed up).
 pub struct SparseWriter {
@@ -118,10 +139,61 @@ pub struct Mount {
     pub fstype: String,
 }
 
-pub const REAL_FS: &[&str] = &["ext2", "ext3", "ext4", "xfs", "btrfs", "vfat", "zfs", "f2fs", "jfs", "reiserfs"];
+pub const REAL_FS: &[&str] = &[
+    "ext2", "ext3", "ext4", "xfs", "btrfs", "vfat", "zfs", "f2fs", "jfs", "reiserfs", "apfs", "hfs", "ufs", "ntfs",
+];
 
 pub fn mounts() -> Vec<Mount> {
-    parse_mounts(&fs::read_to_string("/proc/self/mounts").unwrap_or_default())
+    if cfg!(target_os = "linux") {
+        parse_mounts(&fs::read_to_string("/proc/self/mounts").unwrap_or_default())
+    } else if cfg!(target_os = "freebsd") {
+        // fstab format: device, mount point, type, options
+        parse_mounts(&run(&["mount", "-p"]).unwrap_or_default())
+    } else if cfg!(target_os = "macos") {
+        macos_mounts(&run(&["mount"]).unwrap_or_default())
+    } else if cfg!(windows) {
+        drives()
+    } else {
+        vec![]
+    }
+}
+
+/// `mount` on macOS: `/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled)`.
+/// The data volume shows through firmlinks at `/` (/Users, /Applications, /usr/local): it takes
+/// the place of the sealed system volume, which needs no backup and cannot be snapshotted.
+pub fn macos_mounts(s: &str) -> Vec<Mount> {
+    let mut v: Vec<Mount> = s
+        .lines()
+        .filter_map(|l| {
+            let (device, rest) = l.split_once(" on ")?;
+            let (point, opts) = rest.rsplit_once(" (")?;
+            Some(Mount {
+                device: device.to_string(),
+                point: point.to_string(),
+                fstype: opts.split([',', ')']).next()?.trim().to_string(),
+            })
+        })
+        .collect();
+    if v.iter().any(|m| m.point == "/System/Volumes/Data") {
+        v.retain(|m| m.point != "/");
+        for m in v.iter_mut().filter(|m| m.point == "/System/Volumes/Data") {
+            m.point = "/".into();
+        }
+    }
+    v
+}
+
+/// Windows drives as mounts at `/C:` (the form restore point paths use).
+fn drives() -> Vec<Mount> {
+    (b'A'..=b'Z')
+        .map(|d| d as char)
+        .filter(|d| Path::new(&format!("{d}:\\")).is_dir())
+        .map(|d| Mount {
+            device: format!("{d}:\\"),
+            point: format!("/{d}:"),
+            fstype: "ntfs".into(),
+        })
+        .collect()
 }
 
 pub fn parse_mounts(s: &str) -> Vec<Mount> {
@@ -171,8 +243,8 @@ pub fn segments(ms: &[Mount], include: &str, excluded: impl Fn(&str) -> bool) ->
 pub fn logical(walk_root: &Path, logical_root: &str, p: &Path) -> String {
     match p.strip_prefix(walk_root) {
         Ok(rel) if rel.as_os_str().is_empty() => logical_root.to_string(),
-        Ok(rel) => format!("{}/{}", logical_root.trim_end_matches('/'), rel.to_string_lossy()),
-        Err(_) => p.to_string_lossy().into_owned(),
+        Ok(rel) => format!("{}/{}", logical_root.trim_end_matches('/'), crate::plat::slashes(rel)),
+        Err(_) => crate::plat::to_logical(&p.to_string_lossy()),
     }
 }
 
@@ -225,8 +297,73 @@ pub fn snapshot(m: &Mount, tag: &str, tmpdir: &Path) -> Result<Option<FsSnapshot
             }))
         }
         "ext4" | "ext3" | "ext2" | "xfs" if m.device.starts_with("/dev/") && super::db::have("lvcreate") => lvm_snapshot(m, tag, tmpdir),
+        "apfs" if cfg!(target_os = "macos") => apfs_snapshot(m, tag, tmpdir),
+        "ntfs" if cfg!(windows) => vss_snapshot(m),
         _ => Ok(None),
     }
+}
+
+/// A Time Machine local snapshot of the volume, mounted read-only below `tmpdir`.
+fn apfs_snapshot(m: &Mount, tag: &str, tmpdir: &Path) -> Result<Option<FsSnapshot>> {
+    // "Created local snapshot with date: 2026-12-05-173015"
+    let out = run(&["tmutil", "localsnapshot"])?;
+    let date = out
+        .split_whitespace()
+        .last()
+        .filter(|d| d.len() == 17 && d.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
+        .with_context(|| format!("unexpected tmutil answer: {}", out.trim()))?
+        .to_string();
+    let dir = tmpdir.join(format!("apfs-{tag}"));
+    fs::create_dir_all(&dir)?;
+    let d = dir.to_string_lossy().into_owned();
+    let delete = vec!["tmutil".into(), "deletelocalsnapshots".into(), date.clone()];
+    let name = format!("com.apple.TimeMachine.{date}.local");
+    if let Err(e) = run(&["mount_apfs", "-s", &name, &m.device, &d]) {
+        let _ = run(&delete.iter().map(String::as_str).collect::<Vec<_>>());
+        return Err(e);
+    }
+    Ok(Some(FsSnapshot {
+        root: dir,
+        mount_point: m.point.clone(),
+        kind: "APFS",
+        cleanup: vec![vec!["umount".into(), d], delete],
+    }))
+}
+
+/// A Volume Shadow Copy of the drive, read through its device path (needs an elevated agent).
+fn vss_snapshot(m: &Mount) -> Result<Option<FsSnapshot>> {
+    let ps = |cmd: String| {
+        vec![
+            "powershell".to_string(),
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            cmd,
+        ]
+    };
+    let create = format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $r = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{{Volume='{}'; Context='ClientAccessible'}}; \
+         if ($r.ReturnValue) {{ throw \"VSS error $($r.ReturnValue)\" }}; \
+         $s = Get-CimInstance Win32_ShadowCopy | Where-Object ID -eq $r.ShadowID; \"$($s.ID)|$($s.DeviceObject)\"",
+        m.device
+    );
+    let args = ps(create);
+    let out = run(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    // without both, the walk would read an empty root and back up nothing
+    let (id, dev) = out
+        .trim()
+        .split_once('|')
+        .filter(|(id, dev)| !id.is_empty() && dev.contains("HarddiskVolumeShadowCopy"))
+        .with_context(|| format!("unexpected VSS answer: {:?}", out.trim()))?;
+    Ok(Some(FsSnapshot {
+        root: PathBuf::from(format!("{dev}\\")),
+        mount_point: m.point.clone(),
+        kind: "VSS",
+        cleanup: vec![ps(format!(
+            "Get-CimInstance Win32_ShadowCopy | Where-Object ID -eq '{id}' | Remove-CimInstance"
+        ))],
+    }))
 }
 
 /// Root of the filesystem that is mounted at `point` ("/" unless it is a bind mount of a
@@ -387,6 +524,7 @@ tmpfs /srv/tmp tmpfs rw 0 0
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn xattrs_round_trip() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("f");
@@ -396,5 +534,42 @@ tmpfs /srv/tmp tmpfs rw 0 0
             return; // filesystem without user xattrs (e.g. some overlay setups)
         }
         assert_eq!(read_xattrs(&p), attrs);
+    }
+
+    #[test]
+    fn macos_data_volume_takes_the_root() {
+        let out = "/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+devfs on /dev (devfs, local, nobrowse)
+/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, protect)
+/dev/disk5s1 on /Volumes/My Disk (apfs, local, nodev, nosuid, journaled)";
+        let ms = macos_mounts(out);
+        let m = |p: &str| ms.iter().find(|m| m.point == p).map(|m| (m.device.as_str(), m.fstype.as_str()));
+        assert_eq!(m("/"), Some(("/dev/disk3s5", "apfs")));
+        assert_eq!(m("/Volumes/My Disk"), Some(("/dev/disk5s1", "apfs")));
+        assert_eq!(m("/dev"), Some(("devfs", "devfs")));
+        assert_eq!(ms.len(), 3);
+    }
+
+    /// Needs root (Windows: an elevated shell) and a directory on a filesystem with snapshot
+    /// support: RBACKUP_TEST_DIR, default /private/tmp (macOS data volume). CI runs it on macOS
+    /// (APFS) and FreeBSD (ZFS): cargo test -- --ignored snapshot_keeps
+    #[test]
+    #[ignore]
+    fn snapshot_keeps_the_old_content() {
+        let dir = PathBuf::from(std::env::var("RBACKUP_TEST_DIR").unwrap_or_else(|_| "/private/tmp".into()));
+        let f = dir.join(format!("rbackup-snap-test-{}", std::process::id()));
+        fs::write(&f, "before").unwrap();
+        let p = crate::plat::to_logical(f.to_str().unwrap());
+        let ms = mounts();
+        let m = mount_of(&ms, &p).unwrap_or_else(|| panic!("no mount for {p} in {ms:?}")).clone();
+        let tmp = tempfile::tempdir().unwrap();
+        let s = snapshot(&m, "test", tmp.path())
+            .unwrap()
+            .unwrap_or_else(|| panic!("no snapshot support for {m:?}"));
+        fs::write(&f, "after").unwrap();
+        let old = fs::read_to_string(crate::plat::join(&s.root, &p[m.point.len()..]));
+        drop(s);
+        let _ = fs::remove_file(&f);
+        assert_eq!(old.unwrap(), "before");
     }
 }
