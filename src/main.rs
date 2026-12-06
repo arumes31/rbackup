@@ -1,5 +1,6 @@
 mod agent;
 mod clock;
+mod plat;
 mod proto;
 mod repo;
 mod server;
@@ -10,7 +11,8 @@ use std::path::{Path, PathBuf};
 const USAGE: &str = "rbackup <command>
   server                         run the backup server (env RBACKUP_DATA, RBACKUP_LISTEN, RBACKUP_KEY)
   host-add <name>                create a host on the server and print its enrollment token
-  agent                          run the agent (reads /etc/rbackup/agent.json)
+  agent                          run the agent (reads /etc/rbackup/agent.json;
+                                 Windows: C:/ProgramData/rbackup/agent.json)
   enroll <server-url> <token>    enroll this machine with the server
   check                          start check of the agent (config + one authenticated poll)
   version
@@ -95,8 +97,7 @@ fn dr_restore(repo: &str, key: &str, host: &str, snap: &str, path: &str, target:
                         std::fs::create_dir_all(p)?;
                     }
                     let _ = std::fs::remove_file(&dst);
-                    #[cfg(unix)]
-                    std::os::unix::fs::symlink(e.target.as_deref().unwrap_or(""), &dst)?;
+                    plat::symlink(e.target.as_deref().unwrap_or(""), &dst)?;
                 }
                 'f' => {
                     if let Some(p) = dst.parent() {
@@ -104,11 +105,7 @@ fn dr_restore(repo: &str, key: &str, host: &str, snap: &str, path: &str, target:
                     }
                     let mut f = std::fs::File::create(&dst)?;
                     repo::restore_file(&r, e, &mut f)?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(e.mode))?;
-                    }
+                    plat::set_mode(&dst, e.mode)?;
                     n += 1;
                 }
                 _ => {}

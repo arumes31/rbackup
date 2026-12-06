@@ -5,6 +5,7 @@ mod backup;
 mod client;
 pub mod db;
 mod fsx;
+mod pitr;
 mod report;
 mod restore;
 mod update;
@@ -16,6 +17,7 @@ use report::*;
 pub use restore::*;
 pub use update::*;
 
+use crate::plat;
 use crate::proto::BackupJob;
 use crate::proto::{Command, DbInfo, Enroll, EnrollReply, Finish, Health, Progress, ProgressReply};
 use crate::repo::{ChunkIds, Entry, Snapshot};
@@ -24,25 +26,35 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use upload::Uploader;
 
+#[cfg(unix)]
 pub const CONFIG: &str = "/etc/rbackup/agent.json";
+// shortcut: assumes ProgramData on C:, read %ProgramData% if a host has it elsewhere
+#[cfg(windows)]
+pub const CONFIG: &str = "C:/ProgramData/rbackup/agent.json";
 /// Agent state (update probation, later caches). Excluded from backups.
+#[cfg(unix)]
 pub const STATE_DIR: &str = "/var/lib/rbackup";
+#[cfg(windows)]
+pub const STATE_DIR: &str = "C:/ProgramData/rbackup/state";
 
 /// Backups should not slow down the services on the host: lowest CPU and idle I/O priority,
 /// inherited by every thread and child process (systemd sets the same; OpenRC does not).
 fn lower_priority() {
     // SAFETY: plain syscalls on the calling process; failures only leave the default priority.
+    #[cfg(unix)]
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS as _, 0, 10);
-        // ioprio_set(IOPRIO_WHO_PROCESS, self, IOPRIO_CLASS_BE << 13 | 7): lowest best-effort.
-        // Not "idle": on a busy disk that could starve the walk while services are stopped.
+    }
+    // ioprio_set(IOPRIO_WHO_PROCESS, self, IOPRIO_CLASS_BE << 13 | 7): lowest best-effort.
+    // Not "idle": on a busy disk that could starve the walk while services are stopped.
+    #[cfg(target_os = "linux")]
+    unsafe {
         libc::syscall(libc::SYS_ioprio_set, 1, 0, (2 << 13) | 7);
     }
 }
@@ -116,7 +128,11 @@ fn describe(cmd: &Command) -> String {
     let mut cmd = cmd.clone();
     match &mut cmd {
         Command::RotateKey { job, .. } => return format!("RotateKey {{ job: {job}, key: <redacted> }}"),
-        Command::Backup(BackupJob { chunk_ids, .. }) | Command::Restore { chunk_ids, .. } | Command::DbRestore { chunk_ids, .. }
+        Command::Backup(BackupJob { chunk_ids, .. })
+        | Command::Restore { chunk_ids, .. }
+        | Command::DbRestore { chunk_ids, .. }
+        | Command::PitrUpload { chunk_ids, .. }
+        | Command::PitrRestore { chunk_ids, .. }
             if !chunk_ids.is_empty() =>
         {
             *chunk_ids = "<keyed>".into()
@@ -138,6 +154,7 @@ fn execute(c: &Client, cmd: &Command, rep: &mut Reporter) -> Result<serde_json::
             no_meta,
             strip_acls,
             chunk_ids,
+            resume,
         } => restore(
             c,
             *job,
@@ -149,6 +166,7 @@ fn execute(c: &Client, cmd: &Command, rep: &mut Reporter) -> Result<serde_json::
                 no_meta: *no_meta,
                 strip_acls: *strip_acls,
                 ids: ChunkIds::from_wire(chunk_ids)?,
+                resume: *resume,
             },
             rep,
         ),
@@ -160,6 +178,19 @@ fn execute(c: &Client, cmd: &Command, rep: &mut Reporter) -> Result<serde_json::
             table,
             chunk_ids,
         } => db_restore(c, *job, engine, container, database, table, ChunkIds::from_wire(chunk_ids)?, rep),
+        Command::PitrUpload {
+            job,
+            snapshot_id,
+            containers,
+            chunk_ids,
+        } => pitr::upload(c, *job, snapshot_id, containers, ChunkIds::from_wire(chunk_ids)?, rep),
+        Command::PitrRestore {
+            job,
+            engine,
+            target,
+            time,
+            chunk_ids,
+        } => pitr::restore(c, *job, engine, target, *time, ChunkIds::from_wire(chunk_ids)?, rep),
         Command::Detect { .. } => {
             let ctrs = db::containers();
             Ok(serde_json::json!({
@@ -205,6 +236,60 @@ mod tests {
         assert!(ex.for_include("/").matches("/mnt/usb1"));
         // an include of "/" overrides an exclude of "/"
         assert!(!Excludes::new(["/".to_string()]).for_include("/").matches("/etc"));
+    }
+
+    #[test]
+    fn resume_recognizes_finished_files() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("f");
+        fs::write(&p, b"hello").unwrap();
+        let mut e = meta_entry("/f", &fs::metadata(&p).unwrap(), 'f');
+        e.mtime = 1_700_000_000_123_456_789;
+        assert!(!already_restored(&p, &e), "mtime not set yet: an unfinished file");
+        set_meta(&p, &e, false, false, false);
+        assert!(already_restored(&p, &e));
+        e.size = 6;
+        assert!(!already_restored(&p, &e));
+        assert!(!already_restored(&d.path().join("missing"), &e));
+        #[cfg(unix)] // Windows: creating symlinks needs a privilege
+        {
+            plat::symlink("target", d.path().join("l")).unwrap();
+            let mut l = e.clone();
+            l.kind = 'l';
+            l.target = Some("target".into());
+            assert!(already_restored(&d.path().join("l"), &l));
+            l.target = Some("other".into());
+            assert!(!already_restored(&d.path().join("l"), &l));
+        }
+    }
+
+    #[test]
+    fn binlog_positions() {
+        let maria = "-- MariaDB dump
+--
+-- CHANGE MASTER TO MASTER_LOG_FILE='binlog.000002', MASTER_LOG_POS=325;
+";
+        assert_eq!(pitr::binlog_position(maria), Some(("binlog.000002".into(), 325)));
+        let mysql = "-- CHANGE REPLICATION SOURCE TO SOURCE_LOG_FILE='mysql-bin.000010', SOURCE_LOG_POS=157;";
+        assert_eq!(pitr::binlog_position(mysql), Some(("mysql-bin.000010".into(), 157)));
+        assert_eq!(
+            pitr::binlog_position(
+                "-- no position here
+CREATE TABLE t (x int);"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn load_progress_reports() {
+        let seen = std::sync::Mutex::new(vec![]);
+        let mut w = LoadProgress::new(Vec::new(), 10, |s| seen.lock().unwrap().push(s));
+        w.write_all(b"12345").unwrap();
+        w.write_all(b"67890").unwrap();
+        let v = seen.lock().unwrap();
+        assert_eq!(v.first().unwrap(), "loading: 0 of 0 MiB");
+        assert!(v.last().unwrap().contains("(100.0%)"), "{v:?}");
     }
 
     #[test]
@@ -281,11 +366,12 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // Windows: creating symlinks needs a privilege
     fn symlinks_below_the_target_are_not_followed() {
         let d = tempfile::tempdir().unwrap();
         let t = d.path().join("restore");
         fs::create_dir_all(t.join("etc")).unwrap();
-        std::os::unix::fs::symlink("/etc", t.join("link")).unwrap();
+        plat::symlink("/etc", t.join("link")).unwrap();
         let ts = t.to_str().unwrap();
         assert!(!through_symlink(ts, &t.join("etc")));
         assert!(through_symlink(ts, &t.join("link")));

@@ -1,12 +1,15 @@
 use super::*;
 
+#[cfg(unix)]
 pub(super) const UPDATE_STATE: &str = "/var/lib/rbackup/update.json";
+#[cfg(windows)]
+pub(super) const UPDATE_STATE: &str = "C:/ProgramData/rbackup/state/update.json";
 
 /// Download, verify and install the server's agent build. The running agent then exits and
 /// the service manager starts the new binary.
 pub(super) fn self_update(c: &Client, rep: &mut Reporter) -> Result<serde_json::Value> {
-    let arch = std::env::consts::ARCH;
-    let bin = c.get(&format!("/agent/binary?arch={arch}"))?;
+    let (arch, os) = (std::env::consts::ARCH, std::env::consts::OS);
+    let bin = c.get(&format!("/agent/binary?arch={arch}&os={os}"))?;
     if bin.len() < 1_000_000 {
         bail!("downloaded binary looks wrong ({} bytes)", bin.len());
     }
@@ -17,7 +20,7 @@ pub(super) fn self_update(c: &Client, rep: &mut Reporter) -> Result<serde_json::
         save_config(&cfg)?;
         rep.log("pinned the server signing key (first use)");
     }
-    let sig = String::from_utf8(c.get(&format!("/agent/binary.sig?arch={arch}"))?)?;
+    let sig = String::from_utf8(c.get(&format!("/agent/binary.sig?arch={arch}&os={os}"))?)?;
     verify_binary(&cfg.sign_key, &bin, sig.trim())?;
     rep.log(format!("downloaded {} bytes, signature ok", bin.len()));
 
@@ -25,7 +28,7 @@ pub(super) fn self_update(c: &Client, rep: &mut Reporter) -> Result<serde_json::
     let tmp = exe.with_extension("new");
     let res = (|| -> Result<String> {
         fs::write(&tmp, &bin)?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+        plat::set_mode(&tmp, 0o755)?;
         let out = run_bounded(&tmp, "version", Duration::from_secs(30))?;
         if !out.status.success() {
             bail!("new binary does not run");
@@ -51,10 +54,9 @@ pub(super) fn self_update(c: &Client, rep: &mut Reporter) -> Result<serde_json::
         }
     };
     // Keep the old binary until the new one has polled once after its restart.
-    fs::copy(&exe, exe.with_extension("old"))?;
     fs::create_dir_all(STATE_DIR)?;
     fs::write(UPDATE_STATE, "0")?;
-    fs::rename(&tmp, &exe)?;
+    plat::replace_exe(&tmp, &exe, &exe.with_extension("old"))?;
     Ok(serde_json::json!({"version": version}))
 }
 

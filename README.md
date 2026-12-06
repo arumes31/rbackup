@@ -61,6 +61,20 @@ cat $D/data/initial-admin-password
 SERVER_SSH=<server ssh alias> SERVER_URL=http://<private address>:8470 scripts/deploy-agent.sh <ssh-alias>
 ```
 
+Without ssh, install a package on the host instead (built by CI as the `packages` artifact, or
+locally with `scripts/packages.sh`): `.deb`, `.rpm` and `.apk` for amd64 and arm64 put the binary in
+`/usr/bin/rbackup` and the agent service in place, not yet enabled. The packages are not signed
+(hence `--nosignature` and `--allow-untrusted`); check them against the CI artifact:
+
+```sh
+sudo dpkg -i rbackup_*_amd64.deb            # or: rpm -i --nosignature rbackup-*.rpm / apk add --allow-untrusted rbackup_*.apk
+sudo rbackup enroll http://<server>:8470 <token>   # token: Add host in the UI, or rbackup host-add
+sudo systemctl enable --now rbackup-agent   # Alpine: rc-update add rbackup-agent && rc-service rbackup-agent start
+```
+
+The server image is published for linux/amd64 and linux/arm64 (e.g. a Raspberry Pi 4/5); both
+carry agent binaries for both architectures.
+
 Running `deploy-agent.sh` again on an enrolled host updates the agent binary. The UI also has
 **Update agent**, which makes the agent fetch the server's build for its own architecture and restart.
 Before running it yourself, see [Adapting to your environment](#adapting-to-your-environment).
@@ -125,6 +139,17 @@ backup containers that merely ship `pg_dumpall` are ignored.
 - A dump that fails or exits non-zero is *not* stored. Instead the raw files are kept, and the run ends with a warning and an e-mail alert.
 - For anything without a consistent online method, list the container or systemd unit under **Stop during backup**. It is stopped for the file walk and always restarted afterwards.
 
+### Point-in-time recovery
+
+Optional, per database container (**Job settings → Application-aware processing**), for
+PostgreSQL and MySQL/MariaDB in Docker:
+
+- The agent starts a helper container `rbackup-pitr-<container>` from the database's own image, in the database container's network, that streams the transaction log into `/var/lib/rbackup/pitr/<container>` on the host: `pg_receivewal` (no replication slot, so a stopped agent never fills the database's disk; a gap shows up when a restore needs the missing log) or `mariadb-binlog`/`mysqlbinlog --raw --stop-never`. It restarts with Docker and survives agent restarts; switching the option off removes it at the next backup.
+- Every *interval* minutes (default 15) a log upload sends the spool as a log manifest (repository `pitr/<host>/`, encrypted and deduplicated like everything else; copy backups include it) and deletes the complete files. Uploads older than the oldest restore point are pruned with it.
+- Backups add a base: `pg_basebackup` as `/_db/<container>/pitr-base.tar` for PostgreSQL; MySQL/MariaDB dumps record their binlog position (`--master-data=2` / `--source-data=2`). MySQL/MariaDB need binary logging (`--log-bin`).
+- **Databases & services → Restore to a point in time** picks the newest restore point before the chosen second plus the logs after it. PostgreSQL: a new data directory on the target host with `recovery.signal`, `restore_command` and `recovery_target_time` set; start PostgreSQL of the same major version on it and it opens at that time (the running database is not touched). MySQL/MariaDB: the dump is loaded into the target container and the binlogs are replayed until that time.
+- When the agent itself runs in a container, mount `/var/lib/rbackup/pitr` at the same path inside it as on the Docker host (the helper bind-mounts the host path).
+
 ## Agent lifecycle
 
 - **Health:** with every poll the agent reports load, memory, root disk, uptime, OS, kernel, architecture and its clock. The host page shows them; a clock more than 30 s off and agents whose version differs from the server are flagged in the job grid and the status bar.
@@ -135,6 +160,33 @@ backup containers that merely ship `pg_dumpall` are ignored.
 - A restarted agent's running jobs are marked failed at once instead of after 30 minutes without progress.
 - Jobs an old agent would misread (unknown commands, options it would ignore) are refused with a message to update the agent first.
 - **Uninstall:** `scripts/uninstall-agent.sh <ssh-alias>` removes the service, binary, config and state. The host's restore points stay on the server.
+
+### Windows, macOS, FreeBSD and Kubernetes
+
+The agent also runs on Windows, macOS and FreeBSD (CI builds and tests the macOS and FreeBSD
+agents and uploads them as artifacts; the image carries the Windows build). Install by hand:
+
+- **Windows** (elevated PowerShell): `deploy\install-agent.ps1 -Exe .\rbackup.exe -Server http://<server>:8470 -Token <token>`
+  copies the binary to `Program Files\rbackup`, enrolls (config in `C:\ProgramData\rbackup`) and
+  registers the scheduled task `rbackup-agent` (SYSTEM, at boot, started again when it exits).
+  Includes name a drive: `C:\Users` is stored as `/C:/Users`, the form restore points use; an
+  include without a drive is skipped with a warning. With filesystem snapshots on, each drive
+  is read from a Volume Shadow Copy. Restored into a directory, `/C:/Users/x` becomes
+  `<dir>/C/Users/x`, so Windows restore points also restore on Linux and the other way round.
+- **macOS:** copy the binary to `/usr/local/bin/rbackup`, `sudo rbackup enroll ...`, then load
+  `deploy/rbackup-agent.plist` as a launch daemon (steps in the file). Snapshots are APFS local
+  snapshots (`tmutil`) of the data volume, which shows at `/` through firmlinks; files of the
+  sealed system volume are not in them.
+- **FreeBSD:** binary to `/usr/local/bin/rbackup`, enroll, and `deploy/rbackup_agent.rc` as
+  `/usr/local/etc/rc.d/rbackup_agent`. ZFS datasets are snapshotted as on Linux.
+- **Kubernetes:** `deploy/kubernetes/rbackup-agent.yaml` runs the agent on every node (one host
+  per node, enrolled from a Secret of per-node tokens) and backs up volumes where the kubelet
+  mounts them; setup steps are in the file.
+
+Not on these systems: extended attributes and ACLs, I/O priority (Linux only); owners and Unix
+modes on Windows (only the read-only flag); point-in-time recovery and Docker database dumps
+(Linux hosts). **Update agent** needs the matching build on the server: the image carries
+Windows x86_64; add others as `/usr/local/share/rbackup/rbackup-<macos|freebsd>-<arch>`.
 
 ## Health checks
 
@@ -165,7 +217,7 @@ The UI is laid out like a backup console. Views update live: the server pushes a
 - **Restore wizards:** file restore goes through restore point → target → options → summary. Database restore goes through dump → target → typed confirmation → summary.
 - **Enroll command:** uses `RBACKUP_AGENT_URL`, or `http://$RBACKUP_LISTEN` when that is not a wildcard address. Agents can then enroll even when the UI is opened through a reverse proxy with SSO in front.
 - **Host pages:**
-  - restore points, with protect, compare (diff) and delete;
+  - restore points on a timeline (full backups filled, increments as rings, protected ones outlined; each dot opens its restore point) and in a grid with protect, compare (diff) and delete;
   - jobs;
   - configuration: schedule, time zone, retention, full-backup day, includes/excludes, stop-during-backup, pause;
   - detected databases.
@@ -177,7 +229,8 @@ The UI is laid out like a backup console. Views update live: the server pushes a
   - restore selected paths to the original location or an alternate directory, on the same host or another one, with an overwrite policy; optionally without owner/permissions/extended attributes, or as a dry run that only lists what would happen. Progress shows bytes, percentage and time left;
   - load a DB dump into a container or native service, after a typed confirmation; a per-database dump restores one database (which must exist) or a single table of it. The agent first checks that the server has every chunk of the dump, so a damaged dump is refused before anything is dropped or loaded.
   - single files download with HTTP range support, so interrupted downloads resume (`curl -C -`); folder archives are generated on the fly and are not resumable.
-- **Sessions:** live log and progress, stop. Backups show bytes read and uploaded with their rates, and how many files were unchanged, resumed, new, changed or deleted.
+  - **Export to copy target** writes the folder, or the whole restore point, as `.tar.zst` or `.zip` to a copy target (directory or S3, multipart for large archives) as a server job: `exports/<host>-<restore point>-<folder>.<format>`. Exports are not encrypted; copy backups leave the `exports/` folder alone.
+- **Sessions:** live log and progress, stop. A file restore interrupted by an agent restart continues on its own (up to three times); a failed or stopped one has **Resume**. Both skip files the interrupted run restored completely (same size and modification time; files get those only after their last byte). Database loads show the bytes sent, the percentage and the time left. Backups show bytes read and uploaded with their rates, and how many files were unchanged, resumed, new, changed or deleted.
 - **Health:** maintenance runs, test restores, alerts, "verify now" (refused while a maintenance run is active), a forecast of when the backup disk is full (from the daily free-space samples of the last 30 days; also in the status bar below 60 days), packed chunks and damaged chunks waiting to be re-uploaded.
 - **Settings:** defaults, SMTP with a test mail, users (admin / viewer), repository key export (re-asks for the password), audit log.
 
@@ -186,6 +239,17 @@ Viewers can browse everything but cannot download, restore or change anything. S
 each failure (about one guess per second), and a password change ends the user's other sessions.
 
 Agents run on systemd and OpenRC (e.g. Alpine) hosts, x86_64 and aarch64.
+
+## Copy backups
+
+**Settings → Copy backups** mirrors the encrypted repository to a second place after each daily maintenance run (and on
+**Run now**): a directory (USB disk, NFS mount, ...) or an S3 bucket (AWS, MinIO, Backblaze B2, Wasabi; signature V4,
+path-style for self-hosted stores). Each copy is named and can be disabled. **Test** writes, reads back and removes a
+small file with the settings in the dialog.
+
+- Only changed files are sent (by size and modification time); files gone from the repository (pruned restore points, rewritten packs) are removed from the copy afterwards. Snapshots are copied after the data they reference, so a copy interrupted half-way is still consistent.
+- The copy holds only encrypted data. With the repository key it is a complete repository: a directory copy opens directly with `rbackup dr-list <copy> <keyfile>`; an S3 copy after downloading it (e.g. `aws s3 sync` or `mc mirror`).
+- GC is skipped for the day while a copy runs; a failed copy raises an alert. The S3 secret key is stored in the server's database and never sent back to the browser.
 
 ## Disaster recovery
 

@@ -6,7 +6,7 @@ import { pageHealth, pageSettings, pageAlerts, pageAlert } from "./admin.js";
 import { pageCalendar } from "./calendar.js";
 
 const HOST_TABS = { snapshots: "Restore points", charts: "Charts", jobs: "Sessions", restores: "Restores", config: "Job settings", dbs: "Databases & services" };
-const SETTINGS = { general: "General", mail: "E-mail alerts", users: "Users", key: "Repository key", audit: "Audit log" };
+const SETTINGS = { general: "General", mail: "E-mail alerts", copies: "Copy backups", users: "Users", key: "Repository key", audit: "Audit log" };
 
 // Breadcrumbs for the current route.
 function routeCrumbs(seg, query) {

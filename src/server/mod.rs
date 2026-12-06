@@ -1,8 +1,11 @@
 //! rbackup server: agent API, web UI API, scheduler and maintenance.
 
+mod copy;
 pub mod db;
 mod migrate;
+mod pitr;
 mod policy;
+mod s3;
 mod sched;
 mod web;
 
@@ -27,6 +30,8 @@ pub struct App {
     pub data: PathBuf,
     /// Set while GC runs; no backup is dispatched and no chunk accepted meanwhile.
     pub gc_running: AtomicBool,
+    /// Held by a running copy backup; GC waits for it (the copy reads packs and chunks).
+    pub copy_lock: Mutex<()>,
     pub snap_cache: Mutex<Vec<(String, Arc<Snapshot>)>>,
     /// Signs the agent binaries handed out for self-update (agents pin the public key).
     pub sign: ed25519_dalek::SigningKey,
@@ -107,18 +112,7 @@ impl App {
 }
 
 /// (free, total) bytes of the filesystem holding `p`; zeros when it cannot be read.
-pub fn disk_space(p: &std::path::Path) -> (u64, u64) {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
-        return (0, 0);
-    };
-    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: valid NUL-terminated path and a zeroed out-struct.
-    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
-        return (0, 0);
-    }
-    (s.f_bavail as u64 * s.f_frsize as u64, s.f_blocks as u64 * s.f_frsize as u64)
-}
+pub use crate::plat::disk_space;
 
 pub async fn run_server() -> Result<()> {
     let data = PathBuf::from(std::env::var("RBACKUP_DATA").unwrap_or_else(|_| "/data".into()));
@@ -133,9 +127,10 @@ pub async fn run_server() -> Result<()> {
     let conn = db::open(&data.join("db/rbackup.db"))?;
     web::ensure_admin(&conn, &data)?;
     reindex(&conn, &repo)?;
+    pitr::reindex(&conn, &repo)?;
     // Jobs that were running when the server stopped will never report back.
     conn.execute(
-        "UPDATE jobs SET status='failed', error='server restarted while job was running', finished=?1 WHERE status='running' AND kind IN ('maintenance','verify')",
+        "UPDATE jobs SET status='failed', error='server restarted while job was running', finished=?1 WHERE status='running' AND kind IN ('maintenance','verify','copy','export')",
         [db::now()],
     )?;
     let app = Arc::new(App {
@@ -143,6 +138,7 @@ pub async fn run_server() -> Result<()> {
         repo,
         data,
         gc_running: AtomicBool::new(false),
+        copy_lock: Mutex::new(()),
         snap_cache: Mutex::new(vec![]),
         sign,
         events: tokio::sync::watch::channel(String::new()).0,
@@ -386,6 +382,13 @@ async fn agent_poll(State(app): St, headers: HeaderMap, Query(q): Query<PollQ>) 
             )?;
             // This poll authenticated, so a rotation in flight is over (promoted or lost).
             c.execute("UPDATE hosts SET agent_key_hash_new=NULL WHERE name=?1", [&host])?;
+            // Restores the restart interrupts continue on their own (up to 3 times each).
+            let interrupted: Vec<(i64, String, String)> = c
+                .prepare(
+                    "SELECT id, params, user FROM jobs WHERE host=?1 AND status='running' AND kind='restore' AND coalesce(started, 0) < ?2",
+                )?
+                .query_map(params![host, began], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<_, _>>()?;
             // A restarted agent has forgotten whatever it was doing: do not wait 30 minutes for it.
             let n = c.execute(
                 "UPDATE jobs SET status='failed', error='agent restarted while the job was running', finished=?1, last_update=?1 WHERE host=?2 AND status='running' AND coalesce(started, 0) < ?3",
@@ -393,6 +396,11 @@ async fn agent_poll(State(app): St, headers: HeaderMap, Query(q): Query<PollQ>) 
             )?;
             if n > 0 {
                 eprintln!("{host}: agent restarted, {n} running jobs marked failed");
+            }
+            for (id, p, user) in interrupted {
+                if let Some(new) = resume_restore(&c, &host, id, &p, &user, 3)? {
+                    db::append_log(&c, id, &[format!("resumed as job {new}")])?;
+                }
             }
         }
     }
@@ -405,6 +413,21 @@ async fn agent_poll(State(app): St, headers: HeaderMap, Query(q): Query<PollQ>) 
             .execute("UPDATE hosts SET last_seen=?1 WHERE name=?2", params![db::now(), host])?;
     }
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Queue a restore that continues job `id` (skipping what it finished); None after
+/// `max_resumes` resumes of the same restore, for dry runs and for agents that cannot resume.
+pub fn resume_restore(c: &Connection, host: &str, id: i64, params_json: &str, user: &str, max_resumes: i64) -> Result<Option<i64>> {
+    let mut p: serde_json::Value = serde_json::from_str(params_json)?;
+    let resumes = p["resumes"].as_i64().unwrap_or(0);
+    let agent: String = c.query_row("SELECT coalesce(agent_version,'') FROM hosts WHERE name=?1", [host], |r| r.get(0))?;
+    if resumes >= max_resumes || p["dry_run"].as_bool() == Some(true) || crate::proto::version(&agent) < (0, 6, 0) {
+        return Ok(None);
+    }
+    p["resume"] = serde_json::json!(true);
+    p["resumes"] = serde_json::json!(resumes + 1);
+    p["resume_of"] = serde_json::json!(id);
+    Ok(Some(db::create_job(c, host, "restore", &p, user, None, None)?))
 }
 
 /// Bandwidth limit of a host right now: its first matching window, else its base limit.
@@ -460,7 +483,9 @@ fn dispatch(app: &App, host: &str, poll_began: i64) -> R<Option<Command>> {
         }
     }
     // While chunk ids are migrated, jobs that read or write chunks wait in the queue.
-    if app.repo.format() == crate::repo::Format::Migrating && matches!(kind.as_str(), "backup" | "restore" | "dbrestore") {
+    if app.repo.format() == crate::repo::Format::Migrating
+        && matches!(kind.as_str(), "backup" | "restore" | "dbrestore" | "pitr" | "pitrrestore")
+    {
         return Ok(None);
     }
     let chunk_ids = app.repo.chunk_ids().to_wire();
@@ -477,18 +502,30 @@ fn dispatch(app: &App, host: &str, poll_began: i64) -> R<Option<Command>> {
                 return Ok(None);
             }
             #[allow(clippy::type_complexity)]
-            let (includes, excludes, stop, one_fs, fs_snapshot, per_db, ignore): (
+            let (includes, excludes, stop, one_fs, fs_snapshot, per_db, ignore, pitr): (
                 String,
                 String,
                 String,
                 bool,
                 bool,
                 bool,
+                String,
                 String,
             ) = c.query_row(
-                "SELECT includes, excludes, stop_services, one_fs, fs_snapshot, per_db_dumps, ignore FROM hosts WHERE name=?1",
+                "SELECT includes, excludes, stop_services, one_fs, fs_snapshot, per_db_dumps, ignore, pitr FROM hosts WHERE name=?1",
                 [host],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
             )?;
             let bwlimit = host_bwlimit(&c, host)?;
             let mut ex = json_list(&db::setting(&c, "default_excludes"));
@@ -522,8 +559,33 @@ fn dispatch(app: &App, host: &str, poll_began: i64) -> R<Option<Command>> {
                 per_db_dumps: per_db,
                 chunk_ids,
                 ignore: json_list(&ignore),
+                pitr: json_list(&pitr),
             })
         }
+        "pitr" => {
+            if app.gc_running.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            let containers: String = c.query_row("SELECT pitr FROM hosts WHERE name=?1", [host], |r| r.get(0))?;
+            let snapshot_id = crate::clock::utc("%Y%m%dT%H%M%SZ");
+            c.execute(
+                "UPDATE jobs SET params=json_set(params, '$.snapshot_id', ?1) WHERE id=?2",
+                params![snapshot_id, id],
+            )?;
+            Command::PitrUpload {
+                job: id,
+                snapshot_id,
+                containers: json_list(&containers),
+                chunk_ids,
+            }
+        }
+        "pitrrestore" => Command::PitrRestore {
+            job: id,
+            engine: p["engine"].as_str().unwrap_or("").into(),
+            target: p["target"].as_str().unwrap_or("").into(),
+            time: p["time"].as_i64().unwrap_or(0),
+            chunk_ids,
+        },
         "restore" => Command::Restore {
             job: id,
             target: p["target"].as_str().unwrap_or("").into(),
@@ -533,6 +595,7 @@ fn dispatch(app: &App, host: &str, poll_began: i64) -> R<Option<Command>> {
             no_meta: p["no_meta"].as_bool().unwrap_or(false),
             strip_acls: p["strip_acls"].as_bool().unwrap_or(false),
             chunk_ids,
+            resume: p["resume"].as_bool().unwrap_or(false),
         },
         "dbrestore" => Command::DbRestore {
             job: id,
@@ -735,7 +798,7 @@ async fn agent_progress(
 async fn agent_snapshot(State(app): St, headers: HeaderMap, Path(id): Path<i64>, body: Body) -> R<StatusCode> {
     let host = agent_host(&app, &headers)?;
     let (kind, p) = running_job(&app, &host, id)?;
-    if kind != "backup" {
+    if kind != "backup" && kind != "pitr" {
         return Err(err(StatusCode::BAD_REQUEST, "not a backup job"));
     }
     let body = agent_body(body).await?;
@@ -778,6 +841,16 @@ async fn agent_snapshot(State(app): St, headers: HeaderMap, Path(id): Path<i64>,
         }
         // Make all uploaded chunks durable before the snapshot that references them.
         app2.repo.sync()?;
+        if kind == "pitr" {
+            if s.entries.iter().any(|e| !e.path.starts_with("/_pitr/")) {
+                return Err(err(StatusCode::BAD_REQUEST, "a log upload holds only /_pitr/ entries"));
+            }
+            s.kind = "pitr".into();
+            pitr::commit(&app2, &s)?;
+            let c = app2.db();
+            db::append_log(&c, id, &[format!("logs stored ({} files)", s.entries.len())])?;
+            return Ok(());
+        }
         app2.repo.save_snapshot(&s)?;
         let c = app2.db();
         let healed: Vec<String> = c
@@ -846,6 +919,31 @@ async fn agent_entries(State(app): St, headers: HeaderMap, Path(id): Path<i64>) 
     let (kind, p) = running_job(&app, &host, id)?;
     let src_host = p["src_host"].as_str().unwrap_or("").to_string();
     let snap = p["snapshot"].as_str().unwrap_or("").to_string();
+    if kind == "pitrrestore" {
+        let app2 = app.clone();
+        return Ok(tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let find = |s: &Snapshot, path: &str| {
+                s.entries
+                    .iter()
+                    .find(|e| e.path == path)
+                    .cloned()
+                    .context("file gone from the repository")
+            };
+            let base = app2.snapshot(&src_host, p["base"][0].as_str().unwrap_or(""))?;
+            let mut sel = vec![find(&base, p["base"][1].as_str().unwrap_or(""))?];
+            let mut logs: std::collections::HashMap<String, Snapshot> = std::collections::HashMap::new();
+            for l in p["logs"].as_array().into_iter().flatten() {
+                let (log, path) = (l[0].as_str().unwrap_or(""), l[1].as_str().unwrap_or(""));
+                if !logs.contains_key(log) {
+                    logs.insert(log.to_string(), app2.repo.load_log(&src_host, log)?);
+                }
+                sel.push(find(&logs[log], path)?);
+            }
+            Ok(zstd::encode_all(&serde_json::to_vec(&sel)?[..], 3)?)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!(e))??);
+    }
     let paths: Vec<String> = match kind.as_str() {
         "restore" => serde_json::from_value(p["paths"].clone()).unwrap_or_default(),
         "dbrestore" => vec![p["path"].as_str().unwrap_or("").to_string()],
@@ -943,18 +1041,25 @@ async fn agent_finish(State(app): St, headers: HeaderMap, Path(id): Path<i64>, a
 struct ArchQ {
     #[serde(default)]
     arch: String,
+    /// empty from agents before 0.6.0: linux
+    #[serde(default)]
+    os: String,
 }
 
 /// Agent binary for deployment/self-update. Other architectures are shipped next to the
 /// server binary as /usr/local/share/rbackup/rbackup-<arch>.
 async fn agent_binary(Query(q): Query<ArchQ>) -> R<Vec<u8>> {
-    Ok(tokio::fs::read(agent_binary_path(&q.arch)?).await.map_err(anyhow::Error::from)?)
+    Ok(tokio::fs::read(agent_binary_path(&q.arch, &q.os)?)
+        .await
+        .map_err(anyhow::Error::from)?)
 }
 
 /// Ed25519 signature (hex) of the agent binary; agents verify it before replacing themselves.
 async fn agent_binary_sig(State(app): St, Query(q): Query<ArchQ>) -> R<String> {
     use ed25519_dalek::Signer;
-    let bin = tokio::fs::read(agent_binary_path(&q.arch)?).await.map_err(anyhow::Error::from)?;
+    let bin = tokio::fs::read(agent_binary_path(&q.arch, &q.os)?)
+        .await
+        .map_err(anyhow::Error::from)?;
     Ok(hex::encode(app.sign.sign(&bin).to_bytes()))
 }
 
@@ -964,8 +1069,19 @@ async fn agent_sign_key(State(app): St, headers: HeaderMap) -> R<String> {
     Ok(hex::encode(app.sign.verifying_key().as_bytes()))
 }
 
-fn agent_binary_path(arch: &str) -> R<PathBuf> {
+fn agent_binary_path(arch: &str, os: &str) -> R<PathBuf> {
     let arch = if arch.is_empty() { std::env::consts::ARCH } else { arch };
+    if !matches!(os, "" | "linux") {
+        if !matches!(os, "windows" | "macos" | "freebsd") || !matches!(arch, "x86_64" | "aarch64") {
+            return Err(err(StatusCode::BAD_REQUEST, "unsupported platform"));
+        }
+        let exe = if os == "windows" { ".exe" } else { "" };
+        let p = PathBuf::from(format!("/usr/local/share/rbackup/rbackup-{os}-{arch}{exe}"));
+        if !p.exists() {
+            return Err(err(StatusCode::NOT_FOUND, format!("no agent build for {os}/{arch} on this server")));
+        }
+        return Ok(p);
+    }
     let path = match arch {
         "x86_64" | "aarch64" => {
             let p = PathBuf::from(format!("/usr/local/share/rbackup/rbackup-{arch}"));

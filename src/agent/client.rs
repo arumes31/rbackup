@@ -17,15 +17,10 @@ pub(super) fn load_config() -> Result<Config> {
 
 /// Write the config through a temp file and rename: a crash never leaves a half-written key.
 pub(super) fn save_config(cfg: &Config) -> Result<()> {
-    fs::create_dir_all("/etc/rbackup")?;
+    fs::create_dir_all(Path::new(CONFIG).parent().unwrap_or(Path::new(".")))?;
     let tmp = format!("{CONFIG}.tmp");
     {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut f = plat::create_mode(fs::OpenOptions::new().write(true).create(true).truncate(true), 0o600).open(&tmp)?;
         f.write_all(&serde_json::to_vec_pretty(cfg)?)?;
         f.sync_all()?;
     }
@@ -157,7 +152,7 @@ impl Client {
 }
 
 pub fn enroll(server: &str, token: &str) -> Result<()> {
-    let hostname = fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
+    let hostname = plat::hostname();
     let c = Client::new(server, "");
     let r: EnrollReply = c.post_json(
         "/api/agent/enroll",
@@ -178,7 +173,7 @@ pub fn enroll(server: &str, token: &str) -> Result<()> {
 /// Facts about this host for the UI (all cheap: /proc and one statvfs).
 pub(super) fn health() -> Health {
     let read = |p: &str| fs::read_to_string(p).unwrap_or_default();
-    let (disk_free, disk_total) = crate::server::disk_space(Path::new("/"));
+    let (disk_free, disk_total) = plat::disk_space(Path::new("/"));
     let mut h = Health {
         t: crate::clock::now(),
         disk_free,

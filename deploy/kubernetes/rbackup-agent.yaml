@@ -1,0 +1,65 @@
+# rbackup agent on every Kubernetes node: backs up persistent volumes as the kubelet mounts them
+# (/var/lib/kubelet/pods/<pod>/volumes/...); each node is one rbackup host named after the node.
+#
+# 1. Per node, create the host and keep its enrollment token:
+#      for n in $(kubectl get nodes -o name | cut -d/ -f2); do
+#        echo "$n=$(docker exec rbackup rbackup host-add "$n")"; done > tokens.env
+#    kubectl create namespace rbackup
+#    kubectl -n rbackup create secret generic rbackup-enroll --from-env-file=tokens.env
+# 2. Set RBACKUP_SERVER below, then: kubectl apply -f rbackup-agent.yaml
+# 3. In the UI, per node: include /var/lib/kubelet/pods (and the directory of a local-path
+#    provisioner, if any, mounted below as well); exclude *~empty-dir (scratch space).
+#    Secrets and tokens are tmpfs mounts, which the agent skips; so are network volumes (NFS,
+#    CephFS): back those up where they are stored.
+# Restores to the original location write into the live volume: stop the workload first.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: rbackup-agent
+  namespace: rbackup
+spec:
+  selector:
+    matchLabels: {app: rbackup-agent}
+  template:
+    metadata:
+      labels: {app: rbackup-agent}
+    spec:
+      tolerations:
+        - operator: Exists
+      priorityClassName: system-node-critical
+      initContainers:
+        # enrolls once; the agent config stays on the node (/etc/rbackup)
+        - name: enroll
+          image: ghcr.io/arumes31/rbackup:latest
+          securityContext: {runAsUser: 0}
+          command:
+            - sh
+            - -c
+            - '[ -s /etc/rbackup/agent.json ] || rbackup enroll "$RBACKUP_SERVER" "$(cat "/tokens/$NODE_NAME")"'
+          env: &env
+            - name: RBACKUP_SERVER
+              value: http://rbackup.example:8470
+            - name: NODE_NAME
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+          volumeMounts:
+            - {name: config, mountPath: /etc/rbackup}
+            - {name: tokens, mountPath: /tokens, readOnly: true}
+      containers:
+        - name: agent
+          image: ghcr.io/arumes31/rbackup:latest
+          args: [agent]
+          env: *env
+          securityContext: {runAsUser: 0}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/rbackup}
+            - {name: state, mountPath: /var/lib/rbackup}
+            # same path as on the node, so restore points show node paths; volumes the kubelet
+            # mounts after the agent started appear through the propagation
+            - {name: pods, mountPath: /var/lib/kubelet/pods, mountPropagation: HostToContainer}
+      volumes:
+        - {name: config, hostPath: {path: /etc/rbackup, type: DirectoryOrCreate}}
+        - {name: state, hostPath: {path: /var/lib/rbackup, type: DirectoryOrCreate}}
+        - {name: pods, hostPath: {path: /var/lib/kubelet/pods, type: Directory}}
+        - {name: tokens, secret: {secretName: rbackup-enroll}}
