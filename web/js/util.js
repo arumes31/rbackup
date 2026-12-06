@@ -65,7 +65,7 @@ export function maintenancePhases(text) {
   const problems = lines.filter((m) => m.startsWith("PROBLEM: ")).map((m) => m.slice(9));
   const phases = [
     ["Retention", /^pruned /, /^prune /], ["Garbage collection", /^gc[: ]/, /^gc: /], ["Packing", /chunks stored in \d+ packs|small chunk files/, /^repack: /],
-    ["Chunk verification", /^verify:/, /^(chunk |removing damaged)/], ["Test restores", /^test restore /, /^test restore /],
+    ["Chunk verification", /^verify:/, /^(chunk |removing damaged)/], ["Database", /^database: /, /^database upkeep: /], ["Test restores", /^test restore /, /^test restore /],
   ];
   const out = phases.map(([name, re, bad]) => {
     const own = lines.filter((m) => re.test(m));

@@ -15,6 +15,8 @@ services:
       RBACKUP_LISTEN: ${RBACKUP_LISTEN:?set RBACKUP_LISTEN in .env}
       RBACKUP_KEY: /keys/repo.key
       TZ: ${TZ:-UTC}
+      # restore points younger than this cannot be deleted (0 = off)
+      RBACKUP_RETENTION_LOCK_DAYS: ${RBACKUP_RETENTION_LOCK_DAYS:-7}
     volumes:
       - ${RBACKUP_DATA_DIR:?set RBACKUP_DATA_DIR in .env}:/data
       - ${RBACKUP_KEYS_DIR:?set RBACKUP_KEYS_DIR in .env}:/keys

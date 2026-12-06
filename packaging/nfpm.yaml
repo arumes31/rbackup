@@ -1,0 +1,41 @@
+# .deb / .rpm / .apk of the rbackup binary (agent and server) with the agent service.
+# Built by scripts/packages.sh, which stages the files under dist/stage/ for one ARCH at a time.
+name: rbackup
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: admin
+priority: optional
+maintainer: rbackup maintainers
+description: |
+  Deduplicating, encrypted backups with a web UI.
+  One binary: the backup server and the host agent (enroll, then enable rbackup-agent).
+vendor: rbackup
+homepage: https://github.com/arumes31/rbackup
+license: MIT
+contents:
+  - src: ./dist/stage/rbackup
+    dst: /usr/bin/rbackup
+    file_info:
+      mode: 0755
+  - src: ./dist/stage/rbackup-agent.service
+    dst: /usr/lib/systemd/system/rbackup-agent.service
+    packager: deb
+    file_info:
+      mode: 0644
+  - src: ./dist/stage/rbackup-agent.service
+    dst: /usr/lib/systemd/system/rbackup-agent.service
+    packager: rpm
+    file_info:
+      mode: 0644
+  - src: ./dist/stage/rbackup-agent.openrc
+    dst: /etc/init.d/rbackup-agent
+    packager: apk
+    file_info:
+      mode: 0755
+  - src: ./LICENSE
+    dst: /usr/share/licenses/rbackup/LICENSE
+    file_info:
+      mode: 0644
+scripts:
+  postinstall: ./packaging/postinstall.sh

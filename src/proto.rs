@@ -6,26 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
-    Backup {
-        job: i64,
-        snapshot_id: String,
-        full: bool,
-        includes: Vec<String>,
-        excludes: Vec<String>,
-        stop_services: Vec<String>,
-        /// upload limit in kbit/s, 0 = unlimited
-        #[serde(default)]
-        bwlimit_kbit: u64,
-        /// do not descend into other mounted filesystems below an include
-        #[serde(default)]
-        one_fs: bool,
-        /// read from a btrfs/ZFS/LVM snapshot of each filesystem where possible
-        #[serde(default)]
-        fs_snapshot: bool,
-        /// also dump each Postgres database on its own (pg_dump -Fc) for selective restores
-        #[serde(default)]
-        per_db_dumps: bool,
-    },
+    Backup(BackupJob),
     /// Restore entries (fetched from /api/agent/job/<job>/entries) below `target`
     /// ("" = original location). overwrite: skip | overwrite | rename
     Restore {
@@ -45,6 +26,12 @@ pub enum Command {
         /// the backup recorded ACLs: remove ACLs a restored file inherits that it did not have
         #[serde(default)]
         strip_acls: bool,
+        /// chunk id key (`ChunkIds::to_wire`), "" = plain ids
+        #[serde(default)]
+        chunk_ids: String,
+        /// continue an interrupted restore: files already restored identically are skipped
+        #[serde(default)]
+        resume: bool,
     },
     /// Load a database dump (entries endpoint returns exactly one file) into a container
     /// ("" = native service on the host).
@@ -57,12 +44,35 @@ pub enum Command {
         database: String,
         #[serde(default)]
         table: String,
+        #[serde(default)]
+        chunk_ids: String,
     },
     Detect {
         job: i64,
     },
     Update {
         job: i64,
+    },
+    /// Upload the transaction logs spooled for these database containers as log manifest
+    /// `snapshot_id` (point-in-time recovery).
+    PitrUpload {
+        job: i64,
+        snapshot_id: String,
+        containers: Vec<String>,
+        #[serde(default)]
+        chunk_ids: String,
+    },
+    /// Point-in-time restore: the entries endpoint returns the base (pg_basebackup tar or MySQL
+    /// dump) first, then the log files. postgres: a data directory at `target` set up to
+    /// recover until `time`; mysql: load into container `target`, replay binlogs until `time`.
+    PitrRestore {
+        job: i64,
+        engine: String,
+        target: String,
+        /// unix seconds
+        time: i64,
+        #[serde(default)]
+        chunk_ids: String,
     },
     /// Replace the agent key. The server accepts the old key until the agent uses the new one.
     RotateKey {
@@ -74,14 +84,49 @@ pub enum Command {
 impl Command {
     pub fn job(&self) -> i64 {
         match self {
-            Command::Backup { job, .. }
+            Command::Backup(BackupJob { job, .. })
             | Command::Restore { job, .. }
             | Command::DbRestore { job, .. }
+            | Command::PitrUpload { job, .. }
+            | Command::PitrRestore { job, .. }
             | Command::Detect { job }
             | Command::Update { job }
             | Command::RotateKey { job, .. } => *job,
         }
     }
+}
+
+/// A backup run. Serialized like a struct variant of `Command` (same wire format as before).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct BackupJob {
+    pub job: i64,
+    pub snapshot_id: String,
+    pub full: bool,
+    pub includes: Vec<String>,
+    pub excludes: Vec<String>,
+    pub stop_services: Vec<String>,
+    /// upload limit in kbit/s, 0 = unlimited
+    #[serde(default)]
+    pub bwlimit_kbit: u64,
+    /// do not descend into other mounted filesystems below an include
+    #[serde(default)]
+    pub one_fs: bool,
+    /// read from a btrfs/ZFS/LVM snapshot of each filesystem where possible
+    #[serde(default)]
+    pub fs_snapshot: bool,
+    /// also dump each Postgres database on its own (pg_dump -Fc) for selective restores
+    #[serde(default)]
+    pub per_db_dumps: bool,
+    /// chunk id key (`ChunkIds::to_wire`), "" = plain ids (repository format 1)
+    #[serde(default)]
+    pub chunk_ids: String,
+    /// file name patterns (or absolute path patterns) never backed up: `*` and `?` wildcards
+    #[serde(default)]
+    pub ignore: Vec<String>,
+    /// database containers with point-in-time recovery: their log streamers are started (others
+    /// removed) and their dumps carry what log replay needs (base backup, binlog position)
+    #[serde(default)]
+    pub pitr: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -138,6 +183,9 @@ pub struct Progress {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct ProgressReply {
     pub cancel: bool,
+    /// current bandwidth limit of the job (bandwidth windows change it during a run)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bwlimit_kbit: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

@@ -1,7 +1,7 @@
 //! SQLite: configuration, jobs, run history, users. Snapshot rows are a cache of the repo
 //! and are rebuilt from it at startup (`reindex`).
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub const SCHEMA: &str = r#"
@@ -31,6 +31,11 @@ CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY, ts INTEGER, key TEXT, 
 CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, user TEXT NOT NULL, expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, ts INTEGER, user TEXT, action TEXT, detail TEXT);
 CREATE TABLE IF NOT EXISTS bad_chunks(hash TEXT PRIMARY KEY, ts INTEGER, reason TEXT);
+CREATE TABLE IF NOT EXISTS copy_targets(name TEXT PRIMARY KEY, config TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+  last_job INTEGER, last_status TEXT, last_ts INTEGER);
+CREATE TABLE IF NOT EXISTS copy_state(target TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL, PRIMARY KEY(target, path)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS pitr_logs(host TEXT NOT NULL, id TEXT NOT NULL, started INTEGER, finished INTEGER,
+  ctrs TEXT NOT NULL DEFAULT '[]', size INTEGER, PRIMARY KEY(host, id));
 CREATE TABLE IF NOT EXISTS stats(day TEXT PRIMARY KEY, ts INTEGER, repo INTEGER, free INTEGER);
 "#;
 
@@ -40,6 +45,10 @@ pub const DEFAULT_EXCLUDES: &str = r#"["/proc","/sys","/dev","/run","/tmp","/var
 
 /// (table, column, declaration) added by later versions.
 const COLUMNS: &[(&str, &str, &str)] = &[
+    // point-in-time recovery: database containers whose transaction log is streamed (JSON list)
+    ("hosts", "pitr", "TEXT NOT NULL DEFAULT '[]'"),
+    // minutes between log uploads
+    ("hosts", "pitr_interval", "INTEGER NOT NULL DEFAULT 15"),
     // agent-reported health: load, uptime, disk, memory, OS, kernel, clock skew (JSON)
     ("hosts", "health", "TEXT"),
     // pending agent key during a rotation; both keys work until the agent uses the new one
@@ -59,6 +68,16 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("alerts", "ack_by", "TEXT"),
     ("alerts", "ack_ts", "INTEGER"),
     ("alerts", "ack_note", "TEXT"),
+    // GFS retention (JSON {daily, weekly, monthly, yearly}), '' = off
+    ("hosts", "gfs", "TEXT NOT NULL DEFAULT ''"),
+    // bandwidth windows, JSON list of "<days> HH:MM-HH:MM <kbit>"
+    ("hosts", "bw_schedule", "TEXT NOT NULL DEFAULT '[]'"),
+    // file name patterns never backed up (policy::DEFAULT_IGNORE; existing jobs get them too)
+    (
+        "hosts",
+        "ignore",
+        r##"TEXT NOT NULL DEFAULT '["*.tmp","*.temp","*.swp","*.swo","*~",".#*","~$*","*.part","*.crdownload",".~lock.*#"]'"##,
+    ),
 ];
 
 /// Chunks found damaged and removed: agents re-read the files that used them.
@@ -84,6 +103,15 @@ fn add_column(c: &Connection, table: &str, col: &str, decl: &str) -> Result<()> 
 pub fn open(path: &std::path::Path) -> Result<Connection> {
     let c = Connection::open(path)?;
     c.busy_timeout(std::time::Duration::from_secs(10))?;
+    // WAL lets the UI read while a backup commits; it silently stays "delete" on filesystems
+    // without shared memory (some network mounts), so check what SQLite actually chose.
+    let mode: String = c.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+    if mode.eq_ignore_ascii_case("wal") {
+        // In WAL mode NORMAL only risks the last commits on power loss, never corruption.
+        c.execute_batch("PRAGMA synchronous=NORMAL;")?;
+    } else {
+        eprintln!("warning: SQLite journal mode is {mode:?}, not WAL (filesystem without shared memory?)");
+    }
     c.execute_batch(SCHEMA)?;
     // Columns added after the first release (CREATE TABLE IF NOT EXISTS keeps old tables as they are).
     for (table, col, decl) in COLUMNS {
@@ -109,6 +137,29 @@ pub fn open(path: &std::path::Path) -> Result<Connection> {
         c.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?1, ?2)", params![k, v])?;
     }
     Ok(c)
+}
+
+/// Daily upkeep: fold the WAL back into the database, refresh the planner statistics and,
+/// when `vacuum` is set, rebuild the file to return the space of deleted rows.
+/// Returns (bytes before, bytes after).
+pub fn optimize(c: &Connection, vacuum: bool) -> Result<(i64, i64)> {
+    let size = |c: &Connection| -> Result<i64> {
+        Ok(c.query_row(
+            "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()",
+            [],
+            |r| r.get(0),
+        )?)
+    };
+    let before = size(c)?;
+    c.execute_batch("ANALYZE; PRAGMA optimize;")?;
+    if vacuum {
+        c.execute_batch("VACUUM;")?;
+    }
+    let busy: i64 = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    if busy != 0 {
+        bail!("WAL checkpoint incomplete: a reader kept the database busy (retried at the next upkeep)");
+    }
+    Ok((before, size(c)?))
 }
 
 pub fn setting(c: &Connection, k: &str) -> String {
@@ -203,5 +254,20 @@ mod tests {
                 .unwrap()
         };
         assert_eq!((get("a"), get("b")), (1000, 5));
+    }
+
+    #[test]
+    fn wal_and_optimize() {
+        let d = tempfile::tempdir().unwrap();
+        let c = super::open(&d.path().join("t.db")).unwrap();
+        let mode: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, "wal");
+        for i in 0..2000 {
+            super::audit(&c, "u", "a", &"x".repeat(200 + i % 7));
+        }
+        c.execute("DELETE FROM audit", []).unwrap();
+        let (before, after) = super::optimize(&c, true).unwrap();
+        assert!(after < before, "{before} -> {after}");
+        super::optimize(&c, false).unwrap();
     }
 }

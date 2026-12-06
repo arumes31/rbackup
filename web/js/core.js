@@ -83,7 +83,7 @@ export function statusIcon(s) {
   return svg;
 }
 export const LABEL = { success: "Success", warning: "Warning", failed: "Failed", missed: "Missed", running: "Running", queued: "Pending", cancelled: "Stopped", paused: "Disabled" };
-export const KIND = { backup: "Backup", restore: "File restore", dbrestore: "Database restore", maintenance: "Maintenance", detect: "Detection", update: "Agent update" };
+export const KIND = { backup: "Backup", restore: "File restore", dbrestore: "Database restore", maintenance: "Maintenance", copy: "Copy backup", export: "Export", pitr: "Log upload", pitrrestore: "Point-in-time restore", detect: "Detection", update: "Agent update" };
 export const kind = (k) => KIND[k] || k;
 export const st = (s, text) => el("span", { class: "st" }, statusIcon(s), text !== undefined ? text : LABEL[s] || s || "–");
 

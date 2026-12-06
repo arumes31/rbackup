@@ -62,7 +62,7 @@ export function renderNav() {
   } else {
     head = "Settings";
     kids = [node(0, "gear", "Settings", "#/settings/general"), node(1, "gear", "General", "#/settings/general"), node(1, "mail", "E-mail alerts", "#/settings/mail"),
-      node(1, "user", "Users", "#/settings/users"), node(1, "key", "Repository key", "#/settings/key"), node(1, "list", "Audit log", "#/settings/audit")];
+      node(1, "download", "Copy backups", "#/settings/copies"), node(1, "user", "Users", "#/settings/users"), node(1, "key", "Repository key", "#/settings/key"), node(1, "list", "Audit log", "#/settings/audit")];
   }
   $("#treehead").textContent = head;
   const focused = document.activeElement && document.activeElement.closest && document.activeElement.closest("#tree") ? document.activeElement.getAttribute("href") : null;

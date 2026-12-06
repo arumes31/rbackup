@@ -1,6 +1,6 @@
-import { SEL, render, el, icon, statusIcon, kind, st, api, toast, act, fmtBytes, fmtTime, ago, now, dur, isAdmin, snapId, enc, active, jst, secs, nextRun, outdated, healthText, skewed, autoRefresh, field, card, lines, unlines, stopRefresh, dashboard, S } from "./core.js";
+import { SEL, render, el, icon, statusIcon, kind, st, api, toast, act, fmtBytes, fmtTime, ago, now, dur, isAdmin, snapId, enc, active, jst, secs, nextRun, outdated, healthText, skewed, autoRefresh, field, card, lines, unlines, stopRefresh, dashboard, hostNames, S } from "./core.js";
 import { ribbon, renderNav, dialog, grid, stopJob, hostRibbon, splitView, bulk, setPaused } from "./ui.js";
-import { lineChart, timeFmt } from "./charts.js";
+import { lineChart, timeFmt, timeline } from "./charts.js";
 import { dayOf } from "./util.js";
 
 // Hosts ticked on the home grid for bulk actions.
@@ -151,6 +151,8 @@ export async function pageJob(id) {
   if (g !== S.GEN) return;
   ribbon([["Session", [
     { icon: "stop", label: "Stop", off: !isAdmin() || !active(j), on: () => stopJob(j.id) },
+    { icon: "retry", label: "Resume", off: !isAdmin() || j.kind !== "restore" || !["failed", "cancelled"].includes(j.status),
+      on: async () => { const r = await act(() => api("POST", `/api/jobs/${j.id}/resume`), "Restore resumed: completed files are skipped"); if (r) location.hash = "#/job/" + r.job; } },
     { icon: "host", label: "Show job", off: j.host === "-", href: j.host !== "-" ? "#/host/" + enc(j.host) : null },
     { icon: "history", label: "History", href: "#/history" },
   ]]]);
@@ -187,7 +189,7 @@ export async function pageHost(name, tab) {
   else if (tab === "jobs") body = await hostJobs(name);
   else if (tab === "restores") body = await hostRestores(name);
   else if (tab === "config") body = hostConfig(name, h);
-  else body = hostDbs(name, h);
+  else body = await hostDbs(name, h);
   if (!render(g, el("div", { class: "page" }, el("h1", {}, statusIcon(s.state), name, el("span", { class: "muted" }, "· Linux agent backup")), info, tabs, body))) return;
   // Refresh only while something runs: re-rendering swaps inputs out from under the pointer.
   if (tab !== "config" && s.active) autoRefresh(() => pageHost(name, tab), 5000, g); else stopRefresh();
@@ -239,7 +241,7 @@ export async function hostJobs(name) {
 
 export async function hostSnapshots(name) {
   const snaps = await api("GET", `/api/hosts/${enc(name)}/snapshots`);
-  return grid(snaps, [
+  return el("div", {}, snaps.length > 1 ? timeline(snaps, (sn) => `#/snap/${enc(name)}/${enc(sn.id)}?/`) : null, grid(snaps, [
     ["Restore point", (sn) => el("a", { class: "nm", href: `#/snap/${enc(name)}/${enc(sn.id)}?/` }, icon(sn.kind === "full" ? "full" : "restore"), snapId(sn.id))],
     ["Type", (sn) => (sn.kind === "full" ? "Full" : "Increment")],
     ["Duration", (sn) => dur(sn.started, sn.finished), null, (sn) => sn.finished - sn.started],
@@ -254,7 +256,7 @@ export async function hostSnapshots(name) {
         snaps[i + 1] ? el("button", { class: "icon", title: "Compare with the previous restore point", "aria-label": "Compare", onclick: () => (location.hash = `#/diff/${enc(name)}/${enc(snaps[i + 1].id)}/${enc(sn.id)}`) }, icon("compare")) : null,
         isAdmin() ? el("button", { class: "icon", title: "Delete this restore point", "aria-label": "Delete", onclick: () => confirmDelete(name, sn.id) }, icon("trash")) : null);
     }],
-  ], { id: "snaps", key: (sn) => sn.id, open: (sn) => (location.hash = `#/snap/${enc(name)}/${enc(sn.id)}?/`), onSelect: () => {}, empty: "No restore points yet." });
+  ], { id: "snaps", key: (sn) => sn.id, open: (sn) => (location.hash = `#/snap/${enc(name)}/${enc(sn.id)}?/`), onSelect: () => {}, empty: "No restore points yet." }));
 }
 
 export function confirmDelete(name, id) {
@@ -281,35 +283,87 @@ export function hostConfig(name, h) {
   const onefs = el("input", { type: "checkbox", checked: !!h.one_fs });
   const snap = el("input", { type: "checkbox", checked: !!h.fs_snapshot });
   const perdb = el("input", { type: "checkbox", checked: !!h.per_db_dumps });
+  const g = h.gfs || {};
+  const gfs = Object.fromEntries(["daily", "weekly", "monthly", "yearly"].map((k) => [k, el("input", { type: "number", min: 0, value: g[k] || 0, "aria-label": `GFS ${k}` })]));
+  const bws = el("textarea", { placeholder: "mon-fri 08:00-18:00 20000 / * 22:00-06:00 0" }, lines(h.bw_schedule || []));
+  const ign = el("textarea", {}, lines(h.ignore || []));
+  // point-in-time recovery: detected PostgreSQL/MySQL containers, plus configured ones not running now
+  const pitrOn = new Set(h.pitr || []);
+  const pitrCands = [...new Set([...((h.detect || {}).dbs || []).filter((d) => d.container && ["postgres", "mysql"].includes(d.engine)).map((d) => d.container), ...pitrOn])];
+  const pitrBoxes = pitrCands.map((c) => [c, el("input", { type: "checkbox", checked: pitrOn.has(c) })]);
+  const pitrIv = el("input", { type: "number", min: 5, max: 1440, value: h.pitr_interval || 15 });
   const save = el("button", { disabled: !isAdmin(), onclick: () => act(() => api("PUT", "/api/hosts/" + enc(name), {
     schedule: sched.value, tz: tz.value, retention: Number(ret.value), full_day: Number(fd.value), paused: paused.checked,
     includes: unlines(inc.value), excludes: unlines(exc.value), stop_services: unlines(stop.value),
     bwlimit_kbit: Math.round(Number(bw.value || 0) * 1000), one_fs: onefs.checked, fs_snapshot: snap.checked, per_db_dumps: perdb.checked,
+    gfs: Object.fromEntries(Object.entries(gfs).map(([k, i]) => [k, Number(i.value || 0)])), bw_schedule: unlines(bws.value), ignore: unlines(ign.value),
+    pitr: pitrBoxes.filter(([, b]) => b.checked).map(([c]) => c), pitr_interval: Number(pitrIv.value || 15),
   }), "Saved") }, "Save");
   return el("div", {},
     el("div", { class: "panel" }, el("h2", { style: "margin-top:0" }, "Schedule"),
-      el("div", { class: "form2" }, field("Run the job daily at (HH:MM)", sched), field("Time zone", tz), field("Full backup day", fd), field("Restore points to keep", ret)),
-      el("label", { class: "row" }, paused, " Disabled (no scheduled runs)")),
+      el("div", { class: "form2" }, field("Run the job daily at (HH:MM)", sched), field("Time zone", tz), field("Full backup day", fd), field("Newest restore points to keep", ret)),
+      el("label", { class: "row" }, paused, " Disabled (no scheduled runs)"),
+      el("h3", {}, "GFS retention (optional)"),
+      el("p", { class: "muted" }, "Also keep the newest restore point of each of the last N days, ISO weeks, months and years that have one (in the job's time zone). 0 = off."),
+      el("div", { class: "form2" }, field("Daily", gfs.daily), field("Weekly", gfs.weekly), field("Monthly", gfs.monthly), field("Yearly", gfs.yearly))),
     el("div", { class: "panel" }, el("h2", { style: "margin-top:0" }, "Objects"),
-      el("div", { class: "form2" }, field("Include paths (one per line)", inc), field("Extra exclude paths (one per line, *suffix allowed)", exc)),
+      el("div", { class: "form2" }, field("Include paths (one per line; volume:<name> or volume:* for Docker volumes)", inc), field("Extra exclude paths (one per line, *suffix and volume:<name> allowed)", exc)),
+      field("Ignored files (one pattern per line: a name such as *.tmp, or an absolute path such as /home/*/.cache; * and ? wildcards)", ign),
+      el("div", { class: "row" }, el("button", { class: "ghost", disabled: !isAdmin(), onclick: () => { ign.value = lines(h.default_ignore || []); } }, "Reset to the default temp-file patterns")),
       el("p", { class: "muted" }, "Always excluded: " + (h.default_excludes || []).join(", ") + ", plus pseudo/network filesystems, swap files and raw data directories of successfully dumped databases.")),
     el("div", { class: "panel" }, el("h2", { style: "margin-top:0" }, "Application-aware processing"),
       field("Stop during backup (fallback for data without a consistent online dump: container or systemd unit names, one per line)", stop),
-      el("label", { class: "row" }, perdb, " Also dump each PostgreSQL database on its own (pg_dump custom format) so one database or one table can be restored")),
+      el("label", { class: "row" }, perdb, " Also dump each PostgreSQL database on its own (pg_dump custom format) so one database or one table can be restored"),
+      el("h3", {}, "Point-in-time recovery (optional)"),
+      el("p", { class: "muted" }, "For the ticked database containers the agent streams the transaction log (PostgreSQL WAL, MySQL/MariaDB binlog) with a helper container and uploads it at the interval below; restores can then go to any second between the first restore point and the last upload. MySQL/MariaDB need binary logging (--log-bin)."),
+      pitrBoxes.length ? el("div", {}, pitrBoxes.map(([c, b]) => el("label", { class: "row" }, b, " " + c))) : el("p", { class: "muted" }, "No PostgreSQL or MySQL/MariaDB containers detected (Detect DBs in the ribbon)."),
+      el("div", { class: "form2" }, field("Log upload interval (minutes)", pitrIv))),
     el("div", { class: "panel" }, el("h2", { style: "margin-top:0" }, "Storage and network"),
-      el("div", { class: "form2" }, field("Bandwidth limit in Mbit/s for uploads and restores (0 = unlimited)", bw)),
+      el("div", { class: "form2" }, field("Bandwidth limit in Mbit/s for uploads and restores (0 = unlimited)", bw),
+        field(`Bandwidth windows: "<days> HH:MM-HH:MM <kbit/s>", first match wins, 0 = unlimited (now: ${h.bwlimit_now ? h.bwlimit_now + " kbit/s" : "unlimited"})`, bws)),
       el("label", { class: "row" }, onefs, " Stay on one filesystem: do not back up other filesystems mounted below the include paths"),
       el("label", { class: "row" }, snap, " Read from filesystem snapshots (btrfs, ZFS, LVM with free space in the volume group) for a consistent point in time"),
       el("p", { class: "muted" }, "Snapshots are taken just before the file walk and removed afterwards. Filesystems without snapshot support are read live. Nested btrfs subvolumes are not part of a snapshot.")),
     el("div", { class: "row" }, save));
 }
 
-export function hostDbs(name, h) {
+export async function hostDbs(name, h) {
   const d = h.detect || {};
   const dbs = d.dbs || [];
-  return el("div", {},
+  const ranges = (h.pitr || []).length ? await api("GET", `/api/hosts/${enc(name)}/pitr`) : [];
+  const a = isAdmin();
+  const pitr = (h.pitr || []).length ? el("div", {}, el("h2", {}, icon("clock"), "Point-in-time recovery"),
+    el("div", { class: "row" }, el("button", { class: "ghost", disabled: !a, onclick: async () => { const r = await act(() => api("POST", `/api/hosts/${enc(name)}/pitr/upload`)); if (r) location.hash = "#/job/" + r.job; } }, "Upload logs now")),
+    grid(h.pitr.map((c) => ({ c, r: ranges.find((x) => x.container === c), engine: (dbs.find((x) => x.container === c) || {}).engine })), [
+      ["Container", (x) => el("span", { class: "nm" }, icon("db"), x.c)],
+      ["Restorable from", (x) => (x.r ? fmtTime(x.r.from) : "–")], ["until (last log upload)", (x) => (x.r ? fmtTime(x.r.until) : "no logs yet")],
+      ["Logs stored", (x) => (x.r ? fmtBytes(x.r.bytes) : "–"), "num"],
+      ["", (x) => el("button", { class: "ghost", disabled: !a || !x.r, onclick: () => act(() => pitrDialog(name, x)) }, "Restore to a point in time…")],
+    ])) : null;
+  return el("div", {}, pitr,
     el("p", { class: "muted" }, "Databases are detected automatically before each backup and dumped consistently (pg_dumpall, mysqldump/mariadb-dump, mongodump, Redis BGSAVE, SQLite online backup). Use Detect DBs in the ribbon to refresh."),
     grid(dbs, [["Engine", (x) => el("span", { class: "nm" }, icon("db"), x.engine)], ["Container", (x) => x.container || "native"], ["Method", (x) => x.method],
       ["Raw data dir (excluded after dump)", (x) => el("span", { class: "mono" }, x.data_dir || "–")]], { empty: "No databases detected (yet)." }),
     d.containers ? el("div", {}, el("h2", {}, "Running containers"), el("p", { class: "mono" }, d.containers.join(", "))) : null);
+}
+
+// datetime-local value in local time for unix seconds
+const localInput = (t) => { const d = new Date(t * 1000); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 19); };
+
+async function pitrDialog(name, x) {
+  const names = await hostNames();
+  const when = el("input", { type: "datetime-local", step: 1, value: localInput(x.r.until), min: localInput(x.r.from), max: localInput(x.r.until) });
+  const th = el("select", {}, names.map((n) => el("option", { value: n, selected: n === name }, n)));
+  const pg = x.engine === "postgres";
+  const target = el("input", { value: pg ? `/var/lib/rbackup-restore/${x.c}` : x.c, placeholder: pg ? "/var/lib/rbackup-restore/db" : "container name" });
+  const confirm = el("input", { placeholder: `${name}/${x.c}` });
+  dialog(`Point-in-time restore of ${x.c}`, [
+    el("p", { class: "muted" }, pg
+      ? "PostgreSQL: the newest base backup before the chosen time and the logs after it are written to a new directory on the target host, set up to recover until that time. Start PostgreSQL (same major version) with it as data directory; the running database is not touched."
+      : "MySQL/MariaDB: the newest dump before the chosen time is loaded into the target container and the binlogs are replayed until that time. This overwrites the databases in the dump."),
+    field("Restore to (your local time)", when), field("Target host", th), field(pg ? "Target directory (new or empty)" : "Target container", target),
+    pg ? null : field("Type <target host>/<target container> to confirm", confirm)], "Restore", async () => {
+    const r = await api("POST", "/api/pitr-restore", { host: name, container: x.c, time: Math.floor(new Date(when.value).getTime() / 1000), target_host: th.value, target: target.value.trim(), confirm: confirm.value.trim() });
+    location.hash = "#/job/" + r.job;
+  });
 }
