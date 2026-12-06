@@ -32,7 +32,7 @@ test("breadcrumbs, back button and keyboard tree navigation", async ({ page }) =
   await expect(page.locator("#crumbs")).toContainText("testhost");
   await page.locator("#crumbs").getByRole("link", { name: "Restore points" }).click();
   await expect(page).toHaveURL(/#\/backups/);
-  await page.getByRole("button", { name: "Back" }).click();
+  await page.getByRole("button", { name: "Back", exact: true }).click();
   await expect(page).toHaveURL(/#\/host\/testhost/);
   // tree: arrow keys move between items
   await page.goto("/#/");
