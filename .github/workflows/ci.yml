@@ -165,9 +165,32 @@ jobs:
         if: always()
         run: docker image rm -f "$IMAGE" || true
 
+  arm64-image:
+    name: ARM64 image entrypoint and vulnerability scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      IMAGE: rbackup:arm64-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v4
+      - name: Build ARM64 image and exercise its entrypoint
+        run: |
+          docker buildx build --platform linux/arm64 --load -t "$IMAGE" .
+          docker run --rm --platform linux/arm64 "$IMAGE" version
+      - name: Trivy (fixable HIGH/CRITICAL fail the build)
+        run: |
+          docker save "$IMAGE" | docker run --rm -i \
+            --entrypoint sh aquasec/trivy:0.76.2 \
+            -c 'cat > /tmp/image.tar && trivy image --input /tmp/image.tar --scanners vuln \
+              --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress'
+
   publish:
     name: publish image to GHCR
-    needs: [integration, supply-chain, web-ui]
+    needs: [integration, arm64-image, supply-chain, web-ui]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 60
