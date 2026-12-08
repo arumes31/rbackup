@@ -363,6 +363,20 @@ pub(super) fn queue(app: &App, u: &User, host: &str, kind: &str, p: Value) -> R<
         return Err(err(StatusCode::BAD_REQUEST, "host has no enrolled agent"));
     };
     agent_supports(host, agent_version.as_deref().unwrap_or(""), kind, &p, app.repo.chunk_ids().keyed())?;
+    // checked under the same lock prune holds while it removes a restore point's row
+    if matches!(kind, "restore" | "dbrestore" | "pitrrestore") {
+        let snap = p["snapshot"].as_str().or(p["base"][0].as_str()).unwrap_or("");
+        let src = p["src_host"].as_str().unwrap_or(host);
+        let exists: Option<i64> = c
+            .query_row("SELECT 1 FROM snapshots WHERE host=?1 AND id=?2", params![src, snap], |r| r.get(0))
+            .optional()?;
+        if exists.is_none() {
+            return Err(err(
+                StatusCode::NOT_FOUND,
+                "that restore point no longer exists (pruned meanwhile?)",
+            ));
+        }
+    }
     let id = db::create_job(&c, host, kind, &p, &u.name, None, None)?;
     db::audit(&c, &u.name, kind, &format!("{host} job {id} {p}"));
     Ok(Json(json!({"job": id})))

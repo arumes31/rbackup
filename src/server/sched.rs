@@ -5,7 +5,7 @@ use crate::clock;
 use anyhow::{Result, bail};
 use rand::seq::SliceRandom;
 use rusqlite::{OptionalExtension, params};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -208,17 +208,6 @@ pub fn prune_host(app: &Arc<App>, host: &str) -> Result<Vec<String>> {
             .collect::<Result<Vec<(String, i64, i64)>, _>>()?;
         (r.max(1), super::policy::Gfs::parse(&gfs), tz, s)
     };
-    // Restore points a queued or running restore reads stay until it has finished.
-    let in_use: HashSet<String> = app
-        .db()
-        .prepare(
-            "SELECT coalesce(json_extract(params, '$.snapshot'), json_extract(params, '$.base[0]')) FROM jobs
-             WHERE status IN ('queued','running') AND kind IN ('restore','dbrestore','pitrrestore')
-             AND json_extract(params, '$.src_host')=?1",
-        )?
-        .query_map([host], |r| r.get::<_, Option<String>>(0))?
-        .filter_map(|r| r.ok().flatten())
-        .collect();
     // GFS keeps the newest restore point of each recent day/week/month/year on top.
     let by_time: Vec<(String, i64)> = snaps.iter().map(|(id, _, f)| (id.clone(), *f)).collect();
     let gfs_keep = gfs.map(|g| g.keep(&by_time, &tz)).unwrap_or_default();
@@ -227,16 +216,30 @@ pub fn prune_host(app: &Arc<App>, host: &str) -> Result<Vec<String>> {
     let now = db::now();
     let mut deleted = vec![];
     for id in to_prune(&snaps, retention) {
-        if gfs_keep.contains(id.as_str()) || in_use.contains(id) {
+        if gfs_keep.contains(id.as_str()) {
             continue;
         }
         if locked_until(finished[id.as_str()], now).is_some() {
             continue; // kept until the retention lock expires; pruned by a later run
         }
+        {
+            // A restore of it, queued or running, keeps it. Checked and the row removed under the
+            // database lock, where restores are queued only for restore points that have a row.
+            let c = app.db();
+            let used: i64 = c.query_row(
+                "SELECT count(*) FROM jobs WHERE status IN ('queued','running') AND kind IN ('restore','dbrestore','pitrrestore')
+                 AND json_extract(params, '$.src_host')=?1
+                 AND coalesce(json_extract(params, '$.snapshot'), json_extract(params, '$.base[0]'))=?2",
+                params![host, id],
+                |r| r.get(0),
+            )?;
+            if used > 0 {
+                continue;
+            }
+            c.execute("DELETE FROM snapshots WHERE host=?1 AND id=?2", params![host, id])?;
+        }
         app.repo.delete_snapshot(host, id)?;
         app.forget_snapshot(host, id);
-        app.db()
-            .execute("DELETE FROM snapshots WHERE host=?1 AND id=?2", params![host, id])?;
         deleted.push(id.clone());
     }
     let logs = super::pitr::prune(app, host)?;
@@ -359,7 +362,9 @@ fn wait_exclusive<T>(app: &App, f: impl FnOnce() -> T) -> Option<T> {
 fn remove_damaged(app: &App, job: i64, damaged: &[String]) {
     let mut removed = vec![];
     let mut lines = vec![];
-    for h in damaged {
+    // checked again: when removal was deferred, a later run may have removed it and a backup
+    // uploaded a good copy since, which must stay
+    for h in damaged.iter().filter(|h| matches!(app.repo.check_chunk(h), Ok(Some(_)))) {
         match app.repo.remove_chunk(h) {
             Ok(()) => removed.push(h.clone()),
             Err(e) => lines.push(format!("PROBLEM: removing damaged chunk {h}: {e:#}")),

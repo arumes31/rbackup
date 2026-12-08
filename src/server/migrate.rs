@@ -245,6 +245,10 @@ fn run(app: &Arc<App>, job: i64) -> Result<()> {
             rewritten += 1;
         }
     }
+    // recorded before any stop below: the converted manifests are not visited again
+    unmapped.sort();
+    unmapped.dedup();
+    db::record_bad_chunks(&app.db(), &unmapped, "missing during the chunk id migration");
     // Every other manifest is converted; switching the format now would strand these with plain
     // ids (and GC would take their chunks), so the migration stops here and can be resumed.
     if !unreadable.is_empty() {
@@ -256,9 +260,6 @@ fn run(app: &Arc<App>, job: i64) -> Result<()> {
             unreadable.len()
         );
     }
-    unmapped.sort();
-    unmapped.dedup();
-    db::record_bad_chunks(&app.db(), &unmapped, "missing during the chunk id migration");
     log(format!(
         "phase 2/3 done: {rewritten} restore points rewritten, {} referenced chunks were already missing",
         unmapped.len()
