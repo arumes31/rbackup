@@ -295,7 +295,8 @@ fn reindex(c: &Connection, repo: &Repo) -> Result<()> {
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
     for (h, id) in rows {
-        if !repo.list_snapshots(&h).is_ok_and(|ids| ids.contains(&id)) {
+        // only when the folder could be listed: an I/O error must not drop rows (and their flags)
+        if repo.list_snapshots(&h).is_ok_and(|ids| !ids.contains(&id)) {
             c.execute("DELETE FROM snapshots WHERE host=?1 AND id=?2", params![h, id])?;
         }
     }

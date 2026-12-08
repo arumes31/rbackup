@@ -69,6 +69,17 @@ pub fn start(app: &Arc<App>, user: &str) -> Result<i64> {
     Ok(job)
 }
 
+/// A read that failed may succeed a moment later (I/O hiccup): three tries, a second apart.
+fn retry<T>(f: impl Fn() -> Result<T>) -> Result<T> {
+    for _ in 0..2 {
+        if let Ok(v) = f() {
+            return Ok(v);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    f()
+}
+
 fn run(app: &Arc<App>, job: i64) -> Result<()> {
     let log = |s: String| {
         let _ = db::append_log(&app.db(), job, &[s]);
@@ -199,10 +210,10 @@ fn run(app: &Arc<App>, job: i64) -> Result<()> {
     let mut unreadable = vec![];
     for host in app.repo.log_hosts()? {
         for id in app.repo.list_logs(&host)? {
-            let mut s = match app.repo.load_log(&host, &id) {
+            let mut s = match retry(|| app.repo.load_log(&host, &id)) {
                 Ok(s) => s,
                 Err(e) => {
-                    unreadable.push(format!("log {host}/{id}: {e:#}"));
+                    unreadable.push(format!("pitr/{host}/{id}.snap: {e:#}"));
                     continue;
                 }
             };
@@ -214,10 +225,10 @@ fn run(app: &Arc<App>, job: i64) -> Result<()> {
     }
     for host in app.repo.hosts()? {
         for id in app.repo.list_snapshots(&host)? {
-            let mut s = match app.repo.load_snapshot(&host, &id) {
+            let mut s = match retry(|| app.repo.load_snapshot(&host, &id)) {
                 Ok(s) => s,
                 Err(e) => {
-                    unreadable.push(format!("restore point {host}/{id}: {e:#}"));
+                    unreadable.push(format!("snapshots/{host}/{id}.snap: {e:#}"));
                     continue;
                 }
             };
@@ -230,8 +241,16 @@ fn run(app: &Arc<App>, job: i64) -> Result<()> {
             rewritten += 1;
         }
     }
-    for u in &unreadable {
-        log(format!("PROBLEM: skipped unreadable {u}"));
+    // Every other manifest is converted; switching the format now would strand these with plain
+    // ids (and GC would take their chunks), so the migration stops here and can be resumed.
+    if !unreadable.is_empty() {
+        for u in &unreadable {
+            log(format!("PROBLEM: unreadable manifest {u}"));
+        }
+        bail!(
+            "{} manifests could not be read (listed in the log): move them out of the repository if they are damaged, then restart the server to finish the migration",
+            unreadable.len()
+        );
     }
     unmapped.sort();
     unmapped.dedup();

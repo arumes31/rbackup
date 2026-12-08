@@ -60,12 +60,26 @@ pub fn target_path(target: &str, p: &str) -> Result<PathBuf> {
 pub fn through_symlink(target: &str, dst: &Path) -> bool {
     let link = |a: &Path| a.symlink_metadata().ok().filter(|m| m.file_type().is_symlink());
     if target.is_empty() {
-        return dst.ancestors().filter_map(link).any(|m| plat::unix_meta(&m).1 != 0);
+        return foreign_link(dst, 0);
     }
     let t = Path::new(target);
     dst.ancestors()
         .take_while(|a| *a != t && a.starts_with(t))
         .any(|a| link(a).is_some())
+}
+
+/// A symlink not owned by root on the way to `p`, also one reached through a root-owned link
+/// (/srv/app -> /home/alice/current -> /etc): every hop is followed and checked.
+fn foreign_link(p: &Path, depth: u8) -> bool {
+    if depth > 40 {
+        return true; // a loop, or deeper than the kernel follows: refuse
+    }
+    p.ancestors().any(|a| match a.symlink_metadata() {
+        Ok(m) if m.file_type().is_symlink() => {
+            plat::unix_meta(&m).1 != 0 || fs::read_link(a).map_or(true, |t| foreign_link(&a.parent().unwrap_or(a).join(t), depth + 1))
+        }
+        _ => false,
+    })
 }
 
 /// Owner, mode, extended attributes and mtime (in that order: chown clears capabilities).

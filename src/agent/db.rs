@@ -96,7 +96,11 @@ const MONGO_SH: &str = r#"p="$1"; shift; [ -n "$RB_MONGO_CFG" ] || exec "$p" "$@
 fn mongo_tool(a: &mut Vec<String>, c: &Ctr, tool: &[&str]) {
     let login = env_first(c, &["MONGO_INITDB_ROOT_USERNAME"]).zip(env_first(c, &["MONGO_INITDB_ROOT_PASSWORD"]));
     if let Some((_, p)) = &login {
-        a.extend(["-e".into(), format!("RB_MONGO_CFG=password: '{}'", p.replace('\'', "''"))]);
+        // a JSON string is valid YAML and keeps every character, line breaks included
+        a.extend([
+            "-e".into(),
+            format!("RB_MONGO_CFG=password: {}", serde_json::Value::from(p.as_str())),
+        ]);
     }
     a.extend([c.name.clone(), "sh".into(), "-c".into(), MONGO_SH.into(), "sh".into()]);
     a.extend(tool.iter().map(|t| t.to_string()));
@@ -781,11 +785,15 @@ crond"
         let mut v = vec![];
         let m = ctr(
             "mongo:7",
-            &[("MONGO_INITDB_ROOT_USERNAME", "root"), ("MONGO_INITDB_ROOT_PASSWORD", "it's")],
+            &[
+                ("MONGO_INITDB_ROOT_USERNAME", "root"),
+                ("MONGO_INITDB_ROOT_PASSWORD", "it's\n\"x\""),
+            ],
             &[],
         );
         mongo_tool(&mut v, &m, &["mongodump"]);
-        assert!(v.contains(&"RB_MONGO_CFG=password: 'it''s'".to_string()));
-        assert!(!v.iter().any(|x| x == "--password" || x == "it's"));
+        // JSON quoting: valid YAML that keeps line breaks and quotes exactly
+        assert!(v.contains(&r#"RB_MONGO_CFG=password: "it's\n\"x\"""#.to_string()), "{v:?}");
+        assert!(!v.iter().any(|x| x == "--password" || x.contains("it's\n")));
     }
 }

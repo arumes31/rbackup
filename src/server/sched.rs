@@ -351,6 +351,25 @@ fn wait_exclusive<T>(app: &App, f: impl FnOnce() -> T) -> Option<T> {
     None
 }
 
+/// Removes chunks verification found damaged and lists them as damaged, so the next backups
+/// upload them again. Caller holds the repository exclusively.
+fn remove_damaged(app: &App, job: i64, damaged: &[String]) {
+    let mut removed = vec![];
+    let mut lines = vec![];
+    for h in damaged {
+        match app.repo.remove_chunk(h) {
+            Ok(()) => removed.push(h.clone()),
+            Err(e) => lines.push(format!("PROBLEM: removing damaged chunk {h}: {e:#}")),
+        }
+    }
+    db::record_bad_chunks(&app.db(), &removed, "failed verification");
+    lines.push(format!(
+        "{} damaged chunks removed; the next backups upload them again where the file still exists",
+        removed.len()
+    ));
+    let _ = db::append_log(&app.db(), job, &lines);
+}
+
 /// Drops damaged-chunk records of chunks no restore point references any more: they never come
 /// back (nothing uploads them), and while listed every backup downloads its whole parent.
 fn forget_lost_chunks(app: &App) -> Result<usize> {
@@ -448,28 +467,21 @@ fn run_maintenance(app: &Arc<App>, job: i64, full_verify: bool, test_restore: bo
     }
     let bad = damaged.len();
     if !damaged.is_empty() {
-        // removed only with the repository to ourselves: a backup may just have been told it exists
-        let removed = wait_exclusive(app, || {
-            let mut removed = vec![];
-            for h in &damaged {
-                match app.repo.remove_chunk(h) {
-                    Ok(()) => removed.push(h.clone()),
-                    Err(e) => problems.push(format!("removing damaged chunk {h}: {e:#}")),
+        // removed only with the repository to ourselves (a backup may just have been told a chunk
+        // exists); when busy, a background thread retries, so the scheduler is not held up
+        let a = app.clone();
+        let d = damaged.clone();
+        if exclusive(app, || remove_damaged(&a, job, &d)).is_none() {
+            log(format!("{bad} damaged chunks are removed as soon as no job uses the repository"));
+            let a = app.clone();
+            std::thread::spawn(move || {
+                if wait_exclusive(&a, || remove_damaged(&a, job, &damaged)).is_none() {
+                    let msg = format!(
+                        "PROBLEM: {bad} damaged chunks not removed: jobs kept running for an hour; the next verification finds them again"
+                    );
+                    let _ = db::append_log(&a.db(), job, &[msg]);
                 }
-            }
-            removed
-        });
-        match removed {
-            Some(removed) => {
-                log(format!(
-                    "{} damaged chunks removed; the next backups upload them again where the file still exists",
-                    removed.len()
-                ));
-                db::record_bad_chunks(&app.db(), &removed, "failed verification");
-            }
-            None => problems.push(format!(
-                "{bad} damaged chunks not removed: jobs kept running for an hour; the next verification finds them again"
-            )),
+            });
         }
     }
     log(format!("verify: checked {n} of {} chunks ({pct}%), {bad} bad", chunks.len()));
