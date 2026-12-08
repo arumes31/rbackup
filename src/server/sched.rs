@@ -177,11 +177,12 @@ fn tick_once(app: &Arc<App>) -> Result<Alerts> {
         (!done && active == 0 && after && local.hour() < 23, day_key)
     };
     if maintenance_due {
-        db::set_setting(&app.db(), "maintenance_day", &day_key)?;
         let local = clock::now_in(&clock::tz("", &db::setting(&app.db(), "tz")));
         let full_verify = local.day() == 1;
         let test_restore = local.weekday() == jiff::civil::Weekday::Sunday;
+        // the day counts as done only once a run starts: one refused (another run, a migration) retries
         if let Some(job) = start_maintenance(app, full_verify, test_restore, "scheduler")? {
+            db::set_setting(&app.db(), "maintenance_day", &day_key)?;
             alerts.extend(maintenance(app, job, full_verify, test_restore));
             // copies run after GC, so they do not send data that is about to be collected
             super::copy::start_all(app);
