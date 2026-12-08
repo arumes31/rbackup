@@ -232,6 +232,16 @@ pub struct Repo {
     rewriting: Mutex<()>,
 }
 
+/// A folder's entries; None only when it does not exist. Any other error is an error: read as
+/// "empty", an unreadable folder would make GC delete every chunk only its manifests use.
+fn read_dir_or_none(p: &Path) -> Result<Option<fs::ReadDir>> {
+    match fs::read_dir(p) {
+        Ok(rd) => Ok(Some(rd)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow::Error::from(e).context(format!("listing {}", p.display()))),
+    }
+}
+
 /// Largest chunk the agent cuts (fastcdc maximum).
 pub const MAX_CHUNK_BYTES: usize = 4 << 20;
 
@@ -778,7 +788,7 @@ impl Repo {
 
     fn area_hosts(&self, area: Area) -> Result<Vec<String>> {
         let mut v = vec![];
-        if let Ok(rd) = fs::read_dir(self.root.join(area.dir())) {
+        if let Some(rd) = read_dir_or_none(&self.root.join(area.dir()))? {
             for e in rd {
                 let e = e?;
                 if e.file_type()?.is_dir() {
@@ -793,7 +803,7 @@ impl Repo {
     fn list_manifests(&self, area: Area, host: &str) -> Result<Vec<String>> {
         let dir = self.root.join(area.dir()).join(host);
         let mut v = vec![];
-        if let Ok(rd) = fs::read_dir(dir) {
+        if let Some(rd) = read_dir_or_none(&dir)? {
             for e in rd {
                 let n = e?.file_name().to_string_lossy().into_owned();
                 if let Some(id) = n.strip_suffix(".snap") {
@@ -1071,6 +1081,23 @@ mod tests {
         assert_eq!(r.check_recent(std::time::Duration::from_secs(3600)).unwrap(), (1, vec![h.clone()]));
         assert!(!r.has_chunk(&h));
         assert!(r.check_chunk(&put(&r, b"intact")).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_host_folder_is_an_error_not_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        let (d, r) = repo();
+        let dir = d.path().join("repo/snapshots/web1");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(r.list_snapshots("never-backed-up").unwrap().is_empty(), "missing: empty");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = fs::read_dir(&dir).is_err(); // root reads it anyway
+        if unreadable {
+            assert!(r.list_snapshots("web1").is_err(), "GC must not take its chunks as unreferenced");
+            assert!(r.gc().is_err());
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]

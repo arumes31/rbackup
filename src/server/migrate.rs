@@ -90,6 +90,10 @@ fn run(app: &Arc<App>, job: i64) -> Result<()> {
     // No backup is dispatched and no chunk accepted from here on; restores wait for Migrating.
     app.gc_running.store(true, Ordering::SeqCst);
     app.repo.set_format(Format::Migrating)?;
+    // a chunk removal that took the repository just before (it clears gc_running when done)
+    // finishes first; later ones see Migrating and keep out
+    drop(app.copy_lock.lock().unwrap_or_else(|p| p.into_inner()));
+    app.gc_running.store(true, Ordering::SeqCst);
     let mut waited = false;
     loop {
         let busy: i64 = app.db().query_row(
@@ -205,8 +209,8 @@ fn run(app: &Arc<App>, job: i64) -> Result<()> {
         Ok(())
     };
     // transaction logs (point-in-time recovery) first: they are not listed anywhere else
-    // An unreadable manifest is reported and skipped: aborting would leave the repository in
-    // "migrating" for good, which holds back every backup.
+    // An unreadable manifest is retried, then listed; the format is only switched once all are
+    // converted (see below).
     let mut unreadable = vec![];
     for host in app.repo.log_hosts()? {
         for id in app.repo.list_logs(&host)? {

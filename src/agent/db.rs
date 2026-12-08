@@ -92,15 +92,27 @@ pub fn shown<S: AsRef<str>>(args: &[S]) -> String {
 /// container from RB_MONGO_CFG, removed afterwards. $1 is the tool.
 const MONGO_SH: &str = r#"p="$1"; shift; [ -n "$RB_MONGO_CFG" ] || exec "$p" "$@"; f=$(mktemp) && printf '%s\n' "$RB_MONGO_CFG" > "$f" && "$p" --config "$f" "$@"; s=$?; rm -f "$f"; exit $s"#;
 
+/// A YAML double-quoted scalar that reads back exactly: quotes, backslashes and every control
+/// character (line breaks, DEL, C1) escaped.
+fn yaml_quoted(s: &str) -> String {
+    let mut q = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => q.push_str("\\\""),
+            '\\' => q.push_str("\\\\"),
+            c if c.is_control() => q.push_str(&format!("\\u{:04x}", c as u32)),
+            c => q.push(c),
+        }
+    }
+    q.push('"');
+    q
+}
+
 /// `docker exec` arguments for a Mongo tool, logging in as the root user when one is set.
 fn mongo_tool(a: &mut Vec<String>, c: &Ctr, tool: &[&str]) {
     let login = env_first(c, &["MONGO_INITDB_ROOT_USERNAME"]).zip(env_first(c, &["MONGO_INITDB_ROOT_PASSWORD"]));
     if let Some((_, p)) = &login {
-        // a JSON string is valid YAML and keeps every character, line breaks included
-        a.extend([
-            "-e".into(),
-            format!("RB_MONGO_CFG=password: {}", serde_json::Value::from(p.as_str())),
-        ]);
+        a.extend(["-e".into(), format!("RB_MONGO_CFG=password: {}", yaml_quoted(p))]);
     }
     a.extend([c.name.clone(), "sh".into(), "-c".into(), MONGO_SH.into(), "sh".into()]);
     a.extend(tool.iter().map(|t| t.to_string()));
@@ -792,8 +804,9 @@ crond"
             &[],
         );
         mongo_tool(&mut v, &m, &["mongodump"]);
-        // JSON quoting: valid YAML that keeps line breaks and quotes exactly
-        assert!(v.contains(&r#"RB_MONGO_CFG=password: "it's\n\"x\"""#.to_string()), "{v:?}");
+        // a YAML double-quoted scalar that keeps line breaks and quotes exactly
+        assert!(v.contains(&r#"RB_MONGO_CFG=password: "it's\u000a\"x\"""#.to_string()), "{v:?}");
+        assert_eq!(yaml_quoted("a\\b\u{7f}c\u{85}"), r#""a\\b\u007fc\u0085""#);
         assert!(!v.iter().any(|x| x == "--password" || x.contains("it's\n")));
     }
 }

@@ -320,6 +320,9 @@ const CHUNK_JOBS: &str = "'backup','pitr','restore','dbrestore','pitrrestore'";
 /// None when busy now.
 pub fn exclusive<T>(app: &App, f: impl FnOnce() -> T) -> Option<T> {
     let _copy = app.copy_lock.try_lock().ok()?;
+    if app.repo.format() == crate::repo::Format::Migrating {
+        return None; // the migration owns the repository (and gc_running) until it ends
+    }
     {
         // checked and set under the database lock, which dispatch holds while it starts a job
         let c = app.db();
