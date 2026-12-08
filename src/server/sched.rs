@@ -182,7 +182,10 @@ fn tick_once(app: &Arc<App>) -> Result<Alerts> {
         let test_restore = local.weekday() == jiff::civil::Weekday::Sunday;
         // the day counts as done only once a run starts: one refused (another run, a migration) retries
         if let Some(job) = start_maintenance(app, full_verify, test_restore, "scheduler")? {
-            db::set_setting(&app.db(), "maintenance_day", &day_key)?;
+            // not `?`: returning here would leave the reserved job running and block every later run
+            if let Err(e) = db::set_setting(&app.db(), "maintenance_day", &day_key) {
+                eprintln!("maintenance: cannot record the day: {e:#}");
+            }
             alerts.extend(maintenance(app, job, full_verify, test_restore));
             // copies run after GC, so they do not send data that is about to be collected
             super::copy::start_all(app);
@@ -476,6 +479,19 @@ fn run_maintenance(app: &Arc<App>, job: i64, full_verify: bool, test_restore: bo
             Err(e) => problems.push(format!("chunk {h} could not be read: {e:#} (kept; checked again next time)")),
         }
     }
+    // listed at once, so a removal deferred past a restart is not forgotten: listed chunks still
+    // stored and still damaged are removed by this or a later run (pending from earlier ones too)
+    db::record_bad_chunks(&app.db(), &damaged, "failed verification");
+    let listed: Vec<String> = app
+        .db()
+        .prepare("SELECT hash FROM bad_chunks")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for h in listed {
+        if !damaged.contains(&h) && app.repo.has_chunk(&h) && matches!(app.repo.check_chunk(&h), Ok(Some(_))) {
+            damaged.push(h);
+        }
+    }
     let bad = damaged.len();
     if !damaged.is_empty() {
         // removed only with the repository to ourselves (a backup may just have been told a chunk
@@ -486,9 +502,18 @@ fn run_maintenance(app: &Arc<App>, job: i64, full_verify: bool, test_restore: bo
             log(format!("{bad} damaged chunks are removed as soon as no job uses the repository"));
             let a = app.clone();
             std::thread::spawn(move || {
+                // after this maintenance run: its test restores read chunks too
+                let running = |a: &App| {
+                    a.db()
+                        .query_row("SELECT status='running' FROM jobs WHERE id=?1", [job], |r| r.get(0))
+                        .unwrap_or(false)
+                };
+                while running(&a) {
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                }
                 if wait_exclusive(&a, || remove_damaged(&a, job, &damaged)).is_none() {
                     let msg = format!(
-                        "PROBLEM: {bad} damaged chunks not removed: jobs kept running for an hour; the next verification finds them again"
+                        "PROBLEM: {bad} damaged chunks not removed: jobs kept running for an hour; the next maintenance run removes them"
                     );
                     let _ = db::append_log(&a.db(), job, &[msg]);
                 }

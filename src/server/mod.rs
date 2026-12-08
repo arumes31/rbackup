@@ -898,7 +898,8 @@ async fn agent_snapshot(State(app): St, headers: HeaderMap, Path(id): Path<i64>,
             .query_map([], |r| r.get(0))?
             .collect::<Result<Vec<String>, _>>()?
             .into_iter()
-            .filter(|h| app2.repo.has_chunk(h))
+            // stored and intact: a damaged chunk still waiting for removal is not healed
+            .filter(|h| matches!(app2.repo.check_chunk(h), Ok(None)) && app2.repo.has_chunk(h))
             .collect();
         for h in &healed {
             c.execute("DELETE FROM bad_chunks WHERE hash=?1", [h])?;
