@@ -194,9 +194,18 @@ fn run(app: &Arc<App>, job: i64) -> Result<()> {
         Ok(())
     };
     // transaction logs (point-in-time recovery) first: they are not listed anywhere else
+    // An unreadable manifest is reported and skipped: aborting would leave the repository in
+    // "migrating" for good, which holds back every backup.
+    let mut unreadable = vec![];
     for host in app.repo.log_hosts()? {
         for id in app.repo.list_logs(&host)? {
-            let mut s = app.repo.load_log(&host, &id)?;
+            let mut s = match app.repo.load_log(&host, &id) {
+                Ok(s) => s,
+                Err(e) => {
+                    unreadable.push(format!("log {host}/{id}: {e:#}"));
+                    continue;
+                }
+            };
             if !s.keyed {
                 map_ids(&mut s, &mut unmapped)?;
                 app.repo.save_log(&s)?;
@@ -205,7 +214,13 @@ fn run(app: &Arc<App>, job: i64) -> Result<()> {
     }
     for host in app.repo.hosts()? {
         for id in app.repo.list_snapshots(&host)? {
-            let mut s = app.repo.load_snapshot(&host, &id)?;
+            let mut s = match app.repo.load_snapshot(&host, &id) {
+                Ok(s) => s,
+                Err(e) => {
+                    unreadable.push(format!("restore point {host}/{id}: {e:#}"));
+                    continue;
+                }
+            };
             if s.keyed {
                 continue;
             }
@@ -214,6 +229,9 @@ fn run(app: &Arc<App>, job: i64) -> Result<()> {
             app.forget_snapshot(&host, &id);
             rewritten += 1;
         }
+    }
+    for u in &unreadable {
+        log(format!("PROBLEM: skipped unreadable {u}"));
     }
     unmapped.sort();
     unmapped.dedup();
@@ -232,7 +250,11 @@ fn run(app: &Arc<App>, job: i64) -> Result<()> {
         )?;
     }
     app.repo.set_format(Format::Keyed)?;
-    let (n, bytes) = app.repo.gc()?;
+    // packs are rewritten: no copy may be listing them meanwhile
+    let (n, bytes) = {
+        let _copy = app.copy_lock.lock().unwrap_or_else(|p| p.into_inner());
+        app.repo.gc()?
+    };
     app.db().execute_batch("DROP TABLE IF EXISTS chunk_map;")?;
     log(format!(
         "phase 3/3 done: {n} old chunks removed ({} MiB); the repository uses keyed chunk ids",
@@ -255,6 +277,8 @@ mod tests {
             data: dir.to_path_buf(),
             gc_running: AtomicBool::new(false),
             copy_lock: Mutex::new(()),
+            readers: Default::default(),
+            sig_cache: Default::default(),
             snap_cache: Mutex::new(vec![]),
             sign: ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]),
             events: tokio::sync::watch::channel(String::new()).0,

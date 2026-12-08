@@ -376,8 +376,10 @@ CREATE TABLE t (x int);"
         assert!(!through_symlink(ts, &t.join("etc")));
         assert!(through_symlink(ts, &t.join("link")));
         assert!(through_symlink(ts, &t.join("link/cron.d")));
-        // original-location restores (no target) are not checked
-        assert!(!through_symlink("", &t.join("link/cron.d")));
+        // original location: a link not owned by root is refused (as root, the test hands it to uid 1000)
+        let _ = plat::lchown(&t.join("link"), 1000, 1000);
+        assert!(through_symlink("", &t.join("link/cron.d")));
+        assert!(!through_symlink("", &t.join("etc")));
     }
 
     #[test]
