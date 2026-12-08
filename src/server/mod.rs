@@ -189,14 +189,15 @@ pub async fn run_server() -> Result<()> {
                 Err(e) => eprintln!("cannot resume the chunk id migration: {e:#}"),
             }
         }
-        // started last: scheduled maintenance would otherwise race the migration for the repository
-        tokio::spawn(sched::run(a.clone()));
     });
     let a = app.clone();
     tokio::task::spawn_blocking(move || {
         let size = a.repo.size();
         let _ = db::set_setting(&a.db(), "repo_size", &size.to_string());
     });
+    // maintenance refuses to start while the repository is migrating, so it cannot keep the
+    // migration above from resuming
+    tokio::spawn(sched::run(app.clone()));
     let router = Router::new()
         // Unauthenticated: a small body limit, not the 512 MiB chunk-upload one.
         .route(

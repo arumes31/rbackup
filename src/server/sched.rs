@@ -223,8 +223,9 @@ pub fn prune_host(app: &Arc<App>, host: &str) -> Result<Vec<String>> {
             continue; // kept until the retention lock expires; pruned by a later run
         }
         {
-            // A restore of it, queued or running, keeps it. Checked and the row removed under the
-            // database lock, where restores are queued only for restore points that have a row.
+            // A restore of it, queued or running, keeps it. Checked, the manifest deleted and then
+            // the row, all under the database lock, where restores are queued only for restore
+            // points that have a row (a failed delete keeps the row, so a later run retries).
             let c = app.db();
             let used: i64 = c.query_row(
                 "SELECT count(*) FROM jobs WHERE status IN ('queued','running') AND kind IN ('restore','dbrestore','pitrrestore')
@@ -236,9 +237,9 @@ pub fn prune_host(app: &Arc<App>, host: &str) -> Result<Vec<String>> {
             if used > 0 {
                 continue;
             }
+            app.repo.delete_snapshot(host, id)?;
             c.execute("DELETE FROM snapshots WHERE host=?1 AND id=?2", params![host, id])?;
         }
-        app.repo.delete_snapshot(host, id)?;
         app.forget_snapshot(host, id);
         deleted.push(id.clone());
     }
@@ -299,7 +300,8 @@ pub fn start_maintenance(app: &App, full_verify: bool, test_restore: bool, user:
     let running: i64 = c.query_row("SELECT count(*) FROM jobs WHERE kind='maintenance' AND status='running'", [], |r| {
         r.get(0)
     })?;
-    if running > 0 {
+    // a migration (also one about to resume at startup) owns the repository until it ends
+    if running > 0 || app.repo.format() == crate::repo::Format::Migrating {
         return Ok(None);
     }
     let job = db::create_job(
