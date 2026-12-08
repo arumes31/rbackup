@@ -22,7 +22,7 @@ RUN cargo zigbuild --locked --release --target x86_64-unknown-linux-musl --targe
 
 FROM alpine:3.22
 # set by BuildKit: amd64 or arm64
-ARG TARGETARCH=amd64
+ARG TARGETARCH
 LABEL org.opencontainers.image.title="rbackup" \
       org.opencontainers.image.source="https://github.com/arumes31/rbackup" \
       org.opencontainers.image.description="Deduplicating backup server with web UI and host agents" \
@@ -36,6 +36,17 @@ COPY --from=build /out/arm64/rbackup /usr/local/share/rbackup/rbackup-aarch64
 # Windows agent (self-update, and to copy to a Windows host)
 COPY --from=build /out/rbackup.exe /usr/local/share/rbackup/rbackup-windows-x86_64.exe
 USER 10001
+# Check the actual target filesystem, not the build argument or image metadata.
+# QEMU can run foreign binaries on CI, so a smoke command alone is not enough.
+RUN set -eu; \
+    case "$(apk --print-arch)" in \
+      x86_64) expected="62 0" ;; \
+      aarch64) expected="183 0" ;; \
+      *) echo "Unsupported image architecture" >&2; exit 1 ;; \
+    esac; \
+    machine="$(od -An -t u1 -j 18 -N 2 /usr/local/bin/rbackup | awk '{$1=$1; print}')"; \
+    if [ "$machine" != "$expected" ]; then echo "rbackup entrypoint does not match the image architecture" >&2; exit 1; fi; \
+    /usr/local/bin/rbackup version >/dev/null
 ENV RBACKUP_DATA=/data
 EXPOSE 8470
 HEALTHCHECK --interval=60s --timeout=5s CMD wget -qO- "http://${RBACKUP_LISTEN:-127.0.0.1:8470}/healthz" >/dev/null || exit 1

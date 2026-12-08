@@ -165,26 +165,112 @@ jobs:
         if: always()
         run: docker image rm -f "$IMAGE" || true
 
+  release-candidate:
+    name: AMD64/ARM64 release candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v4
+      - name: Install OCI image tooling
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo
+      - name: Build once and select platform manifests by digest
+        id: build
+        run: |
+          mkdir -p "$RUNNER_TEMP/rbackup-release"
+          cd "$RUNNER_TEMP/rbackup-release"
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --output type=oci,dest=layout,tar=false --metadata-file build.json "$GITHUB_WORKSPACE"
+          digest=$(python3 "$GITHUB_WORKSPACE/scripts/release-layout.py" layout build.json)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Start and scan both exact candidate images
+        run: |
+          cd "$RUNNER_TEMP/rbackup-release"
+          for arch in amd64 arm64; do
+            tag="rbackup:candidate-$arch"
+            skopeo copy "oci:$arch:candidate" "docker-daemon:$tag"
+            container=$(docker create --network none --platform "linux/$arch" "$tag" version)
+            trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+            docker cp "$container:/usr/local/bin/rbackup" "$arch/rbackup"
+            machine=$(od -An -t u1 -j18 -N2 "$arch/rbackup" | awk '{$1=$1; print}')
+            case "$arch:$machine" in
+              'amd64:62 0'|'arm64:183 0') ;;
+              *) echo "Unexpected ELF machine for $arch: $machine" >&2; exit 1 ;;
+            esac
+            rm "$arch/rbackup"
+            docker start --attach "$container"
+            test "$(docker inspect --format '{{.State.ExitCode}}' "$container")" = 0
+            docker rm "$container"
+            trap - EXIT
+            docker run --rm -v "$PWD:/release:ro" aquasec/trivy:0.76.2 \
+              image --input "/release/$arch:candidate" --scanners vuln --severity HIGH,CRITICAL \
+              --ignore-unfixed --exit-code 1 --no-progress
+          done
+      - name: Require digest-preserving promotion
+        env:
+          CANDIDATE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          cd "$RUNNER_TEMP/rbackup-release"
+          skopeo copy --all --preserve-digests oci:layout:candidate oci:roundtrip:verified
+          raw=$(skopeo inspect --raw oci:roundtrip:verified | sha256sum)
+          test "sha256:${raw%% *}" = "$CANDIDATE_DIGEST"
+      - name: Pack the verified OCI layout
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: tar -C "$RUNNER_TEMP/rbackup-release" -cf "$RUNNER_TEMP/rbackup-oci.tar" layout
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: rbackup-oci
+          path: ${{ runner.temp }}/rbackup-oci.tar
+          compression-level: 0
+          if-no-files-found: error
+
   publish:
-    name: publish image to GHCR
-    needs: [integration, supply-chain, web-ui]
+    name: publish verified image index to GHCR
+    needs: [integration, release-candidate, supply-chain, web-ui, macos, freebsd, windows]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
-      # the final image stage runs per platform: arm64 under QEMU
-      - uses: docker/setup-qemu-action@v4
-      - uses: docker/setup-buildx-action@v4
-      - name: Build and push (linux/amd64, linux/arm64)
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: rbackup-oci
+          path: ${{ runner.temp }}/rbackup-release
+      - name: Install OCI image tooling
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo
+      - name: Copy without rebuilding and verify release tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_DIGEST: ${{ needs.release-candidate.outputs.digest }}
         run: |
-          # Throwaway config: the job token is not left in ~/.docker.
-          DOCKER_CONFIG="$(mktemp -d)"
-          export DOCKER_CONFIG
-          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
-          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker buildx build --platform linux/amd64,linux/arm64 --push \
-            -t ghcr.io/arumes31/rbackup:latest -t "ghcr.io/arumes31/rbackup:sha-${GITHUB_SHA::7}" .
+          cd "$RUNNER_TEMP/rbackup-release"
+          tar -xf rbackup-oci.tar
+          image=ghcr.io/arumes31/rbackup
+          revision_tag="sha-${GITHUB_SHA:0:7}"
+          auth="$PWD/registry-auth.json"
+          trap 'rm -f "$auth"' EXIT
+          manifest_digest() {
+            local result
+            result=$(skopeo inspect --raw "$1" | sha256sum)
+            printf 'sha256:%s\n' "${result%% *}"
+          }
+          current_main() {
+            test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          }
+          test "$(manifest_digest oci:layout:candidate)" = "$CANDIDATE_DIGEST"
+          current_main
+          printf '%s' "$GH_TOKEN" | skopeo login --authfile "$auth" --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          export REGISTRY_AUTH_FILE="$auth"
+          skopeo copy --all --preserve-digests oci:layout:candidate "docker://$image:$revision_tag"
+          test "$(manifest_digest "docker://$image:$revision_tag")" = "$CANDIDATE_DIGEST"
+          current_main
+          skopeo copy --all --preserve-digests "docker://$image@$CANDIDATE_DIGEST" "docker://$image:latest"
+          test "$(manifest_digest "docker://$image:latest")" = "$CANDIDATE_DIGEST"
