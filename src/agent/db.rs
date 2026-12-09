@@ -44,15 +44,81 @@ struct InspectMount {
 }
 
 pub fn run(args: &[&str]) -> Result<String> {
-    let out = Command::new(args[0])
-        .args(&args[1..])
+    let out = command(args)
         .stdin(Stdio::null())
         .output()
         .with_context(|| format!("run {}", args[0]))?;
     if !out.status.success() {
-        bail!("{} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+        bail!("{} failed: {}", shown(args), String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Variables that carry secrets in `docker -e NAME=value`.
+const SECRET_ENV: [&str; 4] = ["PGPASSWORD", "MYSQL_PWD", "REDISCLI_AUTH", "RB_MONGO_CFG"];
+
+fn secret(prev: &str, a: &str) -> Option<(&'static str, String)> {
+    let (k, v) = a.split_once('=')?;
+    let k = SECRET_ENV.into_iter().find(|s| *s == k)?;
+    (prev == "-e").then(|| (k, v.to_string()))
+}
+
+/// A Command for `args`, a secret `-e NAME=value` passed as `-e NAME` with the value in the
+/// environment (docker takes it from there): never on a command line `ps` shows.
+pub fn command<S: AsRef<str>>(args: &[S]) -> Command {
+    let mut c = Command::new(args[0].as_ref());
+    for (i, a) in args.iter().enumerate().skip(1) {
+        match secret(args[i - 1].as_ref(), a.as_ref()) {
+            Some((k, v)) => c.env(k, v).arg(k),
+            None => c.arg(a.as_ref()),
+        };
+    }
+    c
+}
+
+/// `args` for messages, secret values replaced.
+pub fn shown<S: AsRef<str>>(args: &[S]) -> String {
+    let a: Vec<&str> = args.iter().map(|a| a.as_ref()).collect();
+    (0..a.len())
+        .map(|i| match i.checked_sub(1).and_then(|p| secret(a[p], a[i])) {
+            Some((k, _)) => format!("{k}=***"),
+            None => a[i].to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Mongo tools read a password from a --config file (not visible in `ps`): written in the
+/// container from RB_MONGO_CFG, removed afterwards. $1 is the tool.
+const MONGO_SH: &str = r#"p="$1"; shift; [ -n "$RB_MONGO_CFG" ] || exec "$p" "$@"; f=$(mktemp) && printf '%s\n' "$RB_MONGO_CFG" > "$f" && "$p" --config "$f" "$@"; s=$?; rm -f "$f"; exit $s"#;
+
+/// A YAML double-quoted scalar that reads back exactly: quotes, backslashes and every control
+/// character (line breaks, DEL, C1) escaped.
+fn yaml_quoted(s: &str) -> String {
+    let mut q = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => q.push_str("\\\""),
+            '\\' => q.push_str("\\\\"),
+            c if c.is_control() => q.push_str(&format!("\\u{:04x}", c as u32)),
+            c => q.push(c),
+        }
+    }
+    q.push('"');
+    q
+}
+
+/// `docker exec` arguments for a Mongo tool, logging in as the root user when one is set.
+fn mongo_tool(a: &mut Vec<String>, c: &Ctr, tool: &[&str]) {
+    let login = env_first(c, &["MONGO_INITDB_ROOT_USERNAME"]).zip(env_first(c, &["MONGO_INITDB_ROOT_PASSWORD"]));
+    if let Some((_, p)) = &login {
+        a.extend(["-e".into(), format!("RB_MONGO_CFG=password: {}", yaml_quoted(p))]);
+    }
+    a.extend([c.name.clone(), "sh".into(), "-c".into(), MONGO_SH.into(), "sh".into()]);
+    a.extend(tool.iter().map(|t| t.to_string()));
+    if let Some((u, _)) = login {
+        a.extend(["--username".into(), u, "--authenticationDatabase".into(), "admin".into()]);
+    }
 }
 
 pub fn have(bin: &str) -> bool {
@@ -402,15 +468,7 @@ pub fn dump_cmd(db: &DbInfo, ctrs: &[Ctr], tcp: bool, pitr: bool) -> Result<Vec<
             a.extend(scope);
             a.extend([s(consistency), s("--routines"), s("--events"), s("--triggers"), s("--hex-blob")]);
         }
-        "mongo" => {
-            a.extend([c.name.clone(), s("mongodump"), s("--archive")]);
-            if let (Some(u), Some(p)) = (
-                env_first(c, &["MONGO_INITDB_ROOT_USERNAME"]),
-                env_first(c, &["MONGO_INITDB_ROOT_PASSWORD"]),
-            ) {
-                a.extend([s("--username"), u, s("--password"), p, s("--authenticationDatabase"), s("admin")]);
-            }
-        }
+        "mongo" => mongo_tool(&mut a, c, &["mongodump", "--archive"]),
         e => bail!("no dump for {e}"),
     }
     Ok(a)
@@ -527,15 +585,7 @@ pub fn load_cmd(engine: &str, container: &str, ctrs: &[Ctr], database: &str, tab
             }
             a.extend([c.name.clone(), s("sh"), s("-c"), s(MYSQL_CLI_SH), s("sh"), format!("-u{user}")]);
         }
-        "mongo" => {
-            a.extend([c.name.clone(), s("mongorestore"), s("--archive"), s("--drop")]);
-            if let (Some(u), Some(p)) = (
-                env_first(c, &["MONGO_INITDB_ROOT_USERNAME"]),
-                env_first(c, &["MONGO_INITDB_ROOT_PASSWORD"]),
-            ) {
-                a.extend([s("--username"), u, s("--password"), p, s("--authenticationDatabase"), s("admin")]);
-            }
-        }
+        "mongo" => mongo_tool(&mut a, c, &["mongorestore", "--archive", "--drop"]),
         e => bail!("cannot load {e}"),
     }
     Ok(a)
@@ -722,5 +772,41 @@ crond"
             &a[2..],
             ["pg", "pg_dumpall", "-U", "app", "-h", "127.0.0.1", "--clean", "--if-exists"]
         );
+    }
+
+    #[test]
+    fn secrets_stay_off_command_lines_and_messages() {
+        let a = [
+            "docker",
+            "exec",
+            "-e",
+            "MYSQL_PWD=s3cret",
+            "-e",
+            "TZ=UTC",
+            "db",
+            "x",
+            "PGPASSWORD=literal",
+        ];
+        let c = command(&a);
+        let args: Vec<String> = c.get_args().map(|x| x.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["exec", "-e", "MYSQL_PWD", "-e", "TZ=UTC", "db", "x", "PGPASSWORD=literal"]);
+        assert!(c.get_envs().any(|(k, v)| k == "MYSQL_PWD" && v.is_some_and(|v| v == "s3cret")));
+        let m = shown(&a);
+        assert!(!m.contains("s3cret") && m.contains("MYSQL_PWD=***") && m.contains("TZ=UTC"));
+        // the Mongo password reaches the container only as a config-file line
+        let mut v = vec![];
+        let m = ctr(
+            "mongo:7",
+            &[
+                ("MONGO_INITDB_ROOT_USERNAME", "root"),
+                ("MONGO_INITDB_ROOT_PASSWORD", "it's\n\"x\""),
+            ],
+            &[],
+        );
+        mongo_tool(&mut v, &m, &["mongodump"]);
+        // a YAML double-quoted scalar that keeps line breaks and quotes exactly
+        assert!(v.contains(&r#"RB_MONGO_CFG=password: "it's\u000a\"x\"""#.to_string()), "{v:?}");
+        assert_eq!(yaml_quoted("a\\b\u{7f}c\u{85}"), r#""a\\b\u007fc\u0085""#);
+        assert!(!v.iter().any(|x| x == "--password" || x.contains("it's\n")));
     }
 }

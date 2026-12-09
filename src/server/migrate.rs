@@ -69,6 +69,17 @@ pub fn start(app: &Arc<App>, user: &str) -> Result<i64> {
     Ok(job)
 }
 
+/// A read that failed may succeed a moment later (I/O hiccup): three tries, a second apart.
+fn retry<T>(f: impl Fn() -> Result<T>) -> Result<T> {
+    for _ in 0..2 {
+        if let Ok(v) = f() {
+            return Ok(v);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    f()
+}
+
 fn run(app: &Arc<App>, job: i64) -> Result<()> {
     let log = |s: String| {
         let _ = db::append_log(&app.db(), job, &[s]);
@@ -79,6 +90,10 @@ fn run(app: &Arc<App>, job: i64) -> Result<()> {
     // No backup is dispatched and no chunk accepted from here on; restores wait for Migrating.
     app.gc_running.store(true, Ordering::SeqCst);
     app.repo.set_format(Format::Migrating)?;
+    // a chunk removal that took the repository just before (it clears gc_running when done)
+    // finishes first; later ones see Migrating and keep out
+    drop(app.copy_lock.lock().unwrap_or_else(|p| p.into_inner()));
+    app.gc_running.store(true, Ordering::SeqCst);
     let mut waited = false;
     loop {
         let busy: i64 = app.db().query_row(
@@ -194,9 +209,18 @@ fn run(app: &Arc<App>, job: i64) -> Result<()> {
         Ok(())
     };
     // transaction logs (point-in-time recovery) first: they are not listed anywhere else
+    // An unreadable manifest is retried, then listed; the format is only switched once all are
+    // converted (see below).
+    let mut unreadable = vec![];
     for host in app.repo.log_hosts()? {
         for id in app.repo.list_logs(&host)? {
-            let mut s = app.repo.load_log(&host, &id)?;
+            let mut s = match retry(|| app.repo.load_log(&host, &id)) {
+                Ok(s) => s,
+                Err(e) => {
+                    unreadable.push(format!("pitr/{host}/{id}.snap: {e:#}"));
+                    continue;
+                }
+            };
             if !s.keyed {
                 map_ids(&mut s, &mut unmapped)?;
                 app.repo.save_log(&s)?;
@@ -205,7 +229,13 @@ fn run(app: &Arc<App>, job: i64) -> Result<()> {
     }
     for host in app.repo.hosts()? {
         for id in app.repo.list_snapshots(&host)? {
-            let mut s = app.repo.load_snapshot(&host, &id)?;
+            let mut s = match retry(|| app.repo.load_snapshot(&host, &id)) {
+                Ok(s) => s,
+                Err(e) => {
+                    unreadable.push(format!("snapshots/{host}/{id}.snap: {e:#}"));
+                    continue;
+                }
+            };
             if s.keyed {
                 continue;
             }
@@ -215,9 +245,21 @@ fn run(app: &Arc<App>, job: i64) -> Result<()> {
             rewritten += 1;
         }
     }
+    // recorded before any stop below: the converted manifests are not visited again
     unmapped.sort();
     unmapped.dedup();
     db::record_bad_chunks(&app.db(), &unmapped, "missing during the chunk id migration");
+    // Every other manifest is converted; switching the format now would strand these with plain
+    // ids (and GC would take their chunks), so the migration stops here and can be resumed.
+    if !unreadable.is_empty() {
+        for u in &unreadable {
+            log(format!("PROBLEM: unreadable manifest {u}"));
+        }
+        bail!(
+            "{} manifests could not be read (listed in the log): move them out of the repository if they are damaged, then restart the server to finish the migration",
+            unreadable.len()
+        );
+    }
     log(format!(
         "phase 2/3 done: {rewritten} restore points rewritten, {} referenced chunks were already missing",
         unmapped.len()
@@ -232,7 +274,11 @@ fn run(app: &Arc<App>, job: i64) -> Result<()> {
         )?;
     }
     app.repo.set_format(Format::Keyed)?;
-    let (n, bytes) = app.repo.gc()?;
+    // packs are rewritten: no copy may be listing them meanwhile
+    let (n, bytes) = {
+        let _copy = app.copy_lock.lock().unwrap_or_else(|p| p.into_inner());
+        app.repo.gc()?
+    };
     app.db().execute_batch("DROP TABLE IF EXISTS chunk_map;")?;
     log(format!(
         "phase 3/3 done: {n} old chunks removed ({} MiB); the repository uses keyed chunk ids",
@@ -255,6 +301,8 @@ mod tests {
             data: dir.to_path_buf(),
             gc_running: AtomicBool::new(false),
             copy_lock: Mutex::new(()),
+            readers: Default::default(),
+            sig_cache: Default::default(),
             snap_cache: Mutex::new(vec![]),
             sign: ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]),
             events: tokio::sync::watch::channel(String::new()).0,

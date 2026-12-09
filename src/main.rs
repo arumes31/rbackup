@@ -90,6 +90,10 @@ fn dr_restore(repo: &str, key: &str, host: &str, snap: &str, path: &str, target:
     for e in &sel {
         let dst = agent::target_path(target, &e.path)?;
         let res: Result<()> = (|| {
+            // a link restored earlier (from a manifest a compromised host wrote) must not redirect writes
+            if agent::through_symlink(target, if e.kind == 'd' { &dst } else { dst.parent().unwrap_or(&dst) }) {
+                bail!("refusing to restore through a symlink below the target");
+            }
             match e.kind {
                 'd' => std::fs::create_dir_all(&dst)?,
                 'l' => {

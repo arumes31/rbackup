@@ -248,6 +248,12 @@ pub fn logical(walk_root: &Path, logical_root: &str, p: &Path) -> String {
     }
 }
 
+/// The tag of a snapshot this agent made: "<job>-<n>" (see `snapshot`).
+fn our_tag(t: &str) -> bool {
+    t.split_once('-')
+        .is_some_and(|(j, n)| [j, n].iter().all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())))
+}
+
 /// A read-only snapshot of one filesystem; removed on drop.
 pub struct FsSnapshot {
     /// where the mount point's content appears
@@ -381,7 +387,11 @@ pub fn cleanup_stale(ms: &[Mount]) -> Vec<String> {
     for m in ms.iter().filter(|m| m.fstype == "btrfs") {
         let Ok(rd) = fs::read_dir(&m.point) else { continue };
         for e in rd.flatten() {
-            if e.file_name().to_string_lossy().starts_with(".rbackup-snap-") {
+            if e.file_name()
+                .to_str()
+                .and_then(|n| n.strip_prefix(".rbackup-snap-"))
+                .is_some_and(our_tag)
+            {
                 let p = e.path().to_string_lossy().into_owned();
                 if run(&["btrfs", "subvolume", "delete", &p]).is_ok() {
                     log.push(format!("removed leftover snapshot {p}"));
@@ -392,18 +402,20 @@ pub fn cleanup_stale(ms: &[Mount]) -> Vec<String> {
     if super::db::have("zfs")
         && let Ok(out) = run(&["zfs", "list", "-H", "-t", "snapshot", "-o", "name"])
     {
-        for name in out.lines().filter(|n| n.contains("@rbackup-")) {
+        for name in out.lines().filter(|n| n.split_once("@rbackup-").is_some_and(|(_, t)| our_tag(t))) {
             if run(&["zfs", "destroy", name]).is_ok() {
                 log.push(format!("removed leftover snapshot {name}"));
             }
         }
     }
     if super::db::have("lvs")
-        && let Ok(out) = run(&["lvs", "--noheadings", "-o", "vg_name,lv_name"])
+        && let Ok(out) = run(&["lvs", "--noheadings", "-o", "vg_name,lv_name,lv_attr"])
     {
         for l in out.lines() {
-            if let [vg, lv] = l.split_whitespace().collect::<Vec<_>>()[..]
-                && lv.starts_with("rbackup-")
+            // only snapshots ('s' attribute) with the name we give them: never a real volume
+            if let [vg, lv, attr] = l.split_whitespace().collect::<Vec<_>>()[..]
+                && attr.starts_with('s')
+                && lv.strip_prefix("rbackup-").is_some_and(our_tag)
             {
                 let dev = format!("/dev/{vg}/{lv}");
                 if let Some(mp) = ms.iter().find(|m| m.device == dev || m.device.ends_with(&format!("{vg}-{lv}"))) {
@@ -478,6 +490,12 @@ fn lvm_snapshot(m: &Mount, tag: &str, tmpdir: &Path) -> Result<Option<FsSnapshot
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_our_snapshot_names_are_cleaned_up() {
+        assert!(our_tag("184-0") && our_tag("7-12"));
+        assert!(!our_tag("repo") && !our_tag("184") && !our_tag("184-") && !our_tag("-0") && !our_tag("a-1"));
+    }
 
     const MOUNTS: &str = "/dev/sda1 / ext4 rw 0 0
 proc /proc proc rw 0 0

@@ -376,8 +376,16 @@ CREATE TABLE t (x int);"
         assert!(!through_symlink(ts, &t.join("etc")));
         assert!(through_symlink(ts, &t.join("link")));
         assert!(through_symlink(ts, &t.join("link/cron.d")));
-        // original-location restores (no target) are not checked
-        assert!(!through_symlink("", &t.join("link/cron.d")));
+        // original location: a link not owned by root is refused (as root, the test hands it to uid 1000)
+        let _ = plat::lchown(&t.join("link"), 1000, 1000);
+        let root_link = plat::unix_meta(&t.join("link").symlink_metadata().unwrap()).1 == 0;
+        if !root_link {
+            assert!(through_symlink("", &t.join("link/cron.d")));
+            // reached through another (as root: root-owned) link, the user's hop still counts
+            plat::symlink(t.join("link"), t.join("via")).unwrap();
+            assert!(through_symlink("", &t.join("via/cron.d")));
+        } // else: running as root without CAP_CHOWN, no foreign link to test with
+        assert!(!through_symlink("", &t.join("etc")));
     }
 
     #[test]

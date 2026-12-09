@@ -263,7 +263,16 @@ pub(super) async fn snap_download(
     } else {
         format!("{host}-{id}-{name}.tar.zst")
     };
+    // counted as a reader first, then GC checked (GC does the reverse): never both at once
+    let reading = super::super::Reader::new(&app);
+    if app.gc_running.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance is running; try again in a few minutes",
+        ));
+    }
     tokio::task::spawn_blocking(move || {
+        let _reading = reading;
         let mut w = tokio_util::io::SyncIoBridge::new(wr);
         let r = if let Some((a, b)) = range {
             crate::repo::restore_range(&repo, &sel[0], a, b, &mut w)

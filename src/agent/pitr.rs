@@ -385,25 +385,23 @@ fn restore_mysql(
     let ctrs = db::containers();
     let ctr = ctrs.iter().find(|x| x.name == target).context("target container is not running")?;
     let load = db::load_cmd("mysql", target, &ctrs, "", "")?;
-    let mut child = std::process::Command::new(&load[0])
-        .args(&load[1..])
+    let mut child = db::command(&load)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
+    let errs = super::restore::drain_stderr(&mut child);
     let mut w = Head(child.stdin.take().context("no stdin")?, vec![]);
     rep.log(format!("loading {} into {target}", base.path));
     let fed = fetch_file(c, base, &mut w, None, &mut 0, Some(&*rep.live), ids);
     let Head(stdin, head) = w;
     drop(stdin);
-    let out = child.wait_with_output()?;
-    fed?;
-    if !out.status.success() {
-        bail!(
-            "load exited with {}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).lines().take(5).collect::<Vec<_>>().join(" | ")
-        );
+    let status = child.wait()?;
+    let err = errs.join().unwrap_or_default();
+    if fed.is_err() || !status.success() {
+        let msg = err.lines().take(5).collect::<Vec<_>>().join(" | ");
+        fed.with_context(|| format!("loader said: {msg}"))?;
+        bail!("load exited with {status}: {msg}");
     }
     let (first, pos) = binlog_position(&String::from_utf8_lossy(&head))
         .context("the dump records no binlog position (made before point-in-time recovery was on for this database?)")?;
