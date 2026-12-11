@@ -243,7 +243,10 @@ sleep 2; T=$(date +%s); sleep 2
 docker exec $P-pg psql -U app -d app -qc "INSERT INTO pit VALUES (2); DROP TABLE pit;"
 docker exec $P-mdb mariadb -uroot -pmdbpw -e "INSERT INTO shop.pit VALUES (2); DROP DATABASE shop;"
 sleep 1
-U=$(capi POST /api/hosts/testhost/pitr/upload | docker exec -i $P-cli jq .job)
+# enabling PITR queues a scheduled upload at once: wait until it is done (409 meanwhile)
+U=""
+for i in $(seq 90); do r=$(capi POST /api/hosts/testhost/pitr/upload 2>/dev/null) && U=$(echo "$r" | docker exec -i $P-cli jq .job) && break; sleep 2; done
+[ -n "$U" ] || { echo "FAIL: log upload could not be queued"; exit 1; }
 [ "$(wait_done $U)" = success ] || { job_field $U '.error, .log' | tail -20; echo "FAIL: log upload"; exit 1; }
 capi GET /api/hosts/testhost/pitr | docker exec -i $P-cli jq -e 'length == 2' >/dev/null || { echo "FAIL: log ranges"; exit 1; }
 # PostgreSQL: a data directory that recovers until T, started in a fresh container
@@ -342,6 +345,16 @@ U=$(api POST /api/hosts/testhost/update-agent | jq .job)
 [ "$(wait_job $U)" = failed ] || { echo "FAIL: broken update was installed"; exit 1; }
 api GET /api/jobs/$U | jq -r .error | grep -q "start check" || { api GET /api/jobs/$U | jq -r .error; echo "FAIL: wrong update error"; exit 1; }
 echo "broken update refused"
+# An agent reads chunks only for its own running restore job, and asks about them only in a job.
+Z=0000000000000000000000000000000000000000000000000000000000000000
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $OLDKEY" "$S/api/agent/chunk/$Z")
+[ "$code" = 403 ] || { echo "FAIL: chunk served without a restore job ($code)"; exit 1; }
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $OLDKEY" -H 'Content-Type: application/json' -d "[\"$Z\"]" "$S/api/agent/missing")
+[ "$code" = 403 ] || { echo "FAIL: chunk lookup without a job ($code)"; exit 1; }
+curl -fsSI "$S/" | grep -qi '^x-frame-options: deny' || { echo "FAIL: security headers missing"; exit 1; }
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$S/api/logout")
+[ "$code" = 403 ] || { echo "FAIL: logout without x-rbackup header ($code)"; exit 1; }
+echo "agent scoping and headers ok"
 R=$(api POST /api/hosts/testhost/rotate-key | jq .job)
 [ "$(wait_job $R)" = success ] || { api GET /api/jobs/$R | jq -r '.error, .log'; echo "FAIL: key rotation"; exit 1; }
 code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $OLDKEY" "$S/api/agent/poll?probation=true")

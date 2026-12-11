@@ -2,8 +2,11 @@ use super::*;
 
 pub(super) fn fetch_entries(c: &Client, job: i64) -> Result<Vec<Entry>> {
     let z = c.get(&format!("/api/agent/job/{job}/entries"))?;
-    Ok(serde_json::from_slice(&zstd::decode_all(&z[..])?)?)
+    Ok(serde_json::from_slice(&crate::repo::decode_limited(&z, MANIFEST_LIMIT)?)?)
 }
+
+/// Decompressed size cap for a manifest from the server (it accepts up to 2 GiB).
+pub(super) const MANIFEST_LIMIT: usize = 2 << 30;
 
 /// Download a file's chunks into `out`; `done` counts restored bytes for the progress.
 pub(super) fn fetch_file(
@@ -21,7 +24,7 @@ pub(super) fn fetch_file(
         if let Some(l) = limit {
             l.take(z.len());
         }
-        let data = zstd::decode_all(&z[..])?;
+        let data = crate::repo::decode_limited(&z, crate::repo::MAX_CHUNK_BYTES)?;
         if ids.of(&data) != *h {
             bail!("chunk {h} corrupt in transit");
         }
@@ -43,8 +46,18 @@ pub(super) fn fetch_file(
 
 /// Join a snapshot path below a restore target without letting it escape.
 pub fn target_path(target: &str, p: &str) -> Result<PathBuf> {
-    if p.split('/').any(|c| c == "..") {
+    // on Windows `\` separates too
+    let safe = if cfg!(windows) {
+        crate::repo::safe_path_any_sep(p)
+    } else {
+        crate::repo::safe_path(p)
+    };
+    if !safe {
         bail!("refusing path with ..: {p}");
+    }
+    // a component with a drive or root (`C:x`, `\\x`) would replace the target when joined
+    if cfg!(windows) && !target.is_empty() && plat::relative(p).split('/').any(|c| c.contains(['\\', ':'])) {
+        bail!("refusing path that is not a plain Windows file name: {p}");
     }
     Ok(if target.is_empty() {
         plat::native(p)
@@ -55,13 +68,31 @@ pub fn target_path(target: &str, p: &str) -> Result<PathBuf> {
 
 /// A symlink between the restore target and `dst` (inclusive) would redirect the write outside
 /// the target, e.g. a link restored earlier from the same snapshot, or one already on disk.
+/// Restoring to the original location (no target), only links owned by root are followed
+/// (/bin -> usr/bin): a user's link (~/docs -> /etc) would turn root's writes against the host.
 pub fn through_symlink(target: &str, dst: &Path) -> bool {
+    let link = |a: &Path| a.symlink_metadata().ok().filter(|m| m.file_type().is_symlink());
+    if target.is_empty() {
+        return foreign_link(dst, 0);
+    }
     let t = Path::new(target);
-    !target.is_empty()
-        && dst
-            .ancestors()
-            .take_while(|a| *a != t && a.starts_with(t))
-            .any(|a| a.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()))
+    dst.ancestors()
+        .take_while(|a| *a != t && a.starts_with(t))
+        .any(|a| link(a).is_some())
+}
+
+/// A symlink not owned by root on the way to `p`, also one reached through a root-owned link
+/// (/srv/app -> /home/alice/current -> /etc): every hop is followed and checked.
+fn foreign_link(p: &Path, depth: u8) -> bool {
+    if depth > 40 {
+        return true; // a loop, or deeper than the kernel follows: refuse
+    }
+    p.ancestors().any(|a| match a.symlink_metadata() {
+        Ok(m) if m.file_type().is_symlink() => {
+            plat::unix_meta(&m).1 != 0 || fs::read_link(a).map_or(true, |t| foreign_link(&a.parent().unwrap_or(a).join(t), depth + 1))
+        }
+        _ => false,
+    })
 }
 
 /// Owner, mode, extended attributes and mtime (in that order: chown clears capabilities).
@@ -89,6 +120,20 @@ pub(super) fn set_meta(path: &Path, e: &Entry, symlink: bool, keep_owner: bool, 
     }
     let _ = plat::set_mtime(path, e.mtime);
     failed
+}
+
+/// Reads a child's stderr on a thread (first MiB kept): read only after stdin was fed, a loader
+/// with more than a pipe's worth of messages would block, and the restore with it.
+pub(super) fn drain_stderr(child: &mut std::process::Child) -> std::thread::JoinHandle<String> {
+    let err = child.stderr.take();
+    std::thread::spawn(move || {
+        let mut s = vec![];
+        if let Some(mut e) = err {
+            let _ = (&mut e).take(1 << 20).read_to_end(&mut s);
+            let _ = std::io::copy(&mut e, &mut std::io::sink());
+        }
+        String::from_utf8_lossy(&s).into_owned()
+    })
 }
 
 pub(super) fn pct(done: u64, total: u64) -> String {
@@ -163,7 +208,10 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
         let res: Result<bool> = (|| match e.kind {
             // a file or link at dst itself is replaced by the rename below, never followed
             _ if through_symlink(o.target, if e.kind == 'd' { &dst } else { dst.parent().unwrap_or(&dst) }) => {
-                bail!("refusing to restore through a symlink below the target: {}", dst.display())
+                bail!(
+                    "refusing to restore through a symlink (below the target, or not owned by root): {}",
+                    dst.display()
+                )
             }
             'd' => {
                 fs::create_dir_all(&dst)?;
@@ -183,12 +231,9 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
                     fs::create_dir_all(parent)?;
                 }
                 if o.resume {
-                    let done_at = if o.overwrite == "rename" {
-                        PathBuf::from(format!("{}.rbackup-restored", dst.display()))
-                    } else {
-                        dst.clone()
-                    };
-                    if already_restored(&done_at, e) {
+                    // rename mode wrote new files under their own name, existing ones next to it
+                    let renamed = PathBuf::from(format!("{}.rbackup-restored", dst.display()));
+                    if already_restored(&dst, e) || (o.overwrite == "rename" && already_restored(&renamed, e)) {
                         resumed += 1;
                         return Ok(false);
                     }
@@ -204,7 +249,12 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
                 if e.kind == 'l' {
                     plat::symlink(e.target.as_deref().unwrap_or(""), &tmp)?;
                 } else {
-                    let f = fs::File::create(&tmp)?;
+                    // The default permissions (umask, default ACLs) are kept for restores without
+                    // metadata, but the content stays owner-only until complete: a restored
+                    // /etc/shadow must not be readable meanwhile. The file is still empty here.
+                    let f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+                    let default_perm = f.metadata()?.permissions();
+                    plat::set_mode(&tmp, 0o600)?;
                     let written = if e.sparse {
                         let mut w = fsx::SparseWriter::new(f);
                         fetch_file(c, e, &mut w, limit.as_deref(), &mut done, Some(&*live), o.ids).and_then(|_| Ok(w.finish()?))
@@ -218,6 +268,9 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
                             let _ = fs::remove_file(&tmp);
                             return Err(err);
                         }
+                    }
+                    if o.no_meta {
+                        fs::set_permissions(&tmp, default_perm)?;
                     }
                 }
                 xattr_failed += set_meta(&tmp, e, e.kind == 'l', !o.no_meta, o.strip_acls);
@@ -417,12 +470,12 @@ pub(super) fn db_restore(
             format!(", table {table} only")
         }
     ));
-    let mut child = std::process::Command::new(&args[0])
-        .args(&args[1..])
+    let mut child = db::command(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
+    let errs = drain_stderr(&mut child);
     let stdin = child.stdin.take().context("no stdin")?;
     let mut w = LoadProgress::new(stdin, e.size, rep.status_setter());
     let fed = fetch_file(c, e, &mut w, None, &mut 0, Some(rep.live.as_ref()), ids);
@@ -430,14 +483,14 @@ pub(super) fn db_restore(
     if fed.is_ok() {
         rep.tick("all data sent; waiting for the database to finish loading".into(), 0, e.size)?;
     }
-    let out = child.wait_with_output()?;
-    fed?;
-    let err = String::from_utf8_lossy(&out.stderr);
-    for l in err.lines().take(50) {
+    let status = child.wait()?;
+    // the loader's own message first: a load that stops on an error otherwise shows "Broken pipe"
+    for l in errs.join().unwrap_or_default().lines().take(50) {
         rep.log(l.to_string());
     }
-    if !out.status.success() {
-        bail!("load exited with {}", out.status);
+    fed?;
+    if !status.success() {
+        bail!("load exited with {status}");
     }
     Ok(serde_json::json!({"loaded": e.path}))
 }

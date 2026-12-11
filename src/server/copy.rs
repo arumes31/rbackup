@@ -143,7 +143,9 @@ impl Backend {
                 fs::create_dir_all(dir)?;
                 let tmp = dir.join(format!(".tmp-{}", rand::random::<u64>()));
                 let r = (|| {
-                    let mut f = std::io::BufWriter::new(fs::File::create(&tmp)?);
+                    // an export is unencrypted backup data: owner-only
+                    let f = crate::plat::create_mode(fs::OpenOptions::new().write(true).create_new(true), 0o600).open(&tmp)?;
+                    let mut f = std::io::BufWriter::new(f);
                     write(&mut f)?;
                     f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
                     fs::rename(&tmp, &dst)?;
@@ -312,8 +314,11 @@ fn run(app: &Arc<App>, job: i64, name: &str) -> Result<serde_json::Value> {
         if !current {
             let body = match fs::read(root.join(rel)) {
                 Ok(b) => b,
-                // removed by a concurrent prune (snapshot) since the listing
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                // a manifest pruned since the listing; vanished chunk data would leave the copy
+                // short, so that fails the run (the next one lists the rewritten pack)
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !rel.starts_with("packs/") && !rel.starts_with("chunks/") => {
+                    continue;
+                }
                 Err(e) => return Err(e).with_context(|| rel.clone()),
             };
             target.put(rel, &body)?;
@@ -385,11 +390,13 @@ mod tests {
             data: dir.to_path_buf(),
             gc_running: AtomicBool::new(false),
             copy_lock: Mutex::new(()),
+            readers: Default::default(),
+            sig_cache: Default::default(),
             snap_cache: Mutex::new(vec![]),
             sign: ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]),
             events: tokio::sync::watch::channel(String::new()).0,
             shutdown: tokio::sync::watch::channel(false).0,
-            login_gate: tokio::sync::Mutex::new(()),
+            gates: Default::default(),
         })
     }
 

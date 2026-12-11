@@ -32,6 +32,13 @@ fn jitter(host: &str) -> i64 {
     (blake3::hash(host.as_bytes()).as_bytes()[0] as i64 * 900) / 256
 }
 
+/// Today's start of a host's backup: its schedule plus the jitter, but never past the day's
+/// last minute: a start after midnight belongs to tomorrow, where it moves again (never runs).
+fn start_time(local: &jiff::ZonedDateTime, hm: (i8, i8), host: &str) -> Option<i64> {
+    let start = clock::at(local, hm)? + jitter(host);
+    Some(clock::at(local, (23, 59)).map_or(start, |last| start.min(last)))
+}
+
 type Alerts = Vec<(String, String, String)>;
 
 fn tick_once(app: &Arc<App>) -> Result<Alerts> {
@@ -54,10 +61,9 @@ fn tick_once(app: &Arc<App>) -> Result<Alerts> {
             let Some(t) = clock::parse_hm(schedule) else {
                 continue;
             };
-            let Some(start) = clock::at(&local, t) else {
+            let Some(start) = start_time(&local, t, name) else {
                 continue;
             };
-            let start = start + jitter(name);
             let day = local.date().to_string();
             if now < start {
                 continue;
@@ -112,7 +118,7 @@ fn tick_once(app: &Arc<App>) -> Result<Alerts> {
         // 3. Stale: running agent jobs without any sign of life for 30 minutes.
         let stale: Vec<(i64, String, String)> = c
             .prepare(
-                "SELECT id, host, kind FROM jobs WHERE status='running' AND kind NOT IN ('maintenance','verify') AND last_update < ?1",
+                "SELECT id, host, kind FROM jobs WHERE status='running' AND kind NOT IN ('maintenance','verify','copy','export') AND last_update < ?1",
             )?
             .query_map([now - 1800], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
@@ -171,11 +177,15 @@ fn tick_once(app: &Arc<App>) -> Result<Alerts> {
         (!done && active == 0 && after && local.hour() < 23, day_key)
     };
     if maintenance_due {
-        db::set_setting(&app.db(), "maintenance_day", &day_key)?;
         let local = clock::now_in(&clock::tz("", &db::setting(&app.db(), "tz")));
         let full_verify = local.day() == 1;
         let test_restore = local.weekday() == jiff::civil::Weekday::Sunday;
+        // the day counts as done only once a run starts: one refused (another run, a migration) retries
         if let Some(job) = start_maintenance(app, full_verify, test_restore, "scheduler")? {
+            // not `?`: returning here would leave the reserved job running and block every later run
+            if let Err(e) = db::set_setting(&app.db(), "maintenance_day", &day_key) {
+                eprintln!("maintenance: cannot record the day: {e:#}");
+            }
             alerts.extend(maintenance(app, job, full_verify, test_restore));
             // copies run after GC, so they do not send data that is about to be collected
             super::copy::start_all(app);
@@ -216,10 +226,25 @@ pub fn prune_host(app: &Arc<App>, host: &str) -> Result<Vec<String>> {
         if locked_until(finished[id.as_str()], now).is_some() {
             continue; // kept until the retention lock expires; pruned by a later run
         }
-        app.repo.delete_snapshot(host, id)?;
+        {
+            // A restore of it, queued or running, keeps it. Checked, the manifest deleted and then
+            // the row, all under the database lock, where restores are queued only for restore
+            // points that have a row (a failed delete keeps the row, so a later run retries).
+            let c = app.db();
+            let used: i64 = c.query_row(
+                "SELECT count(*) FROM jobs WHERE status IN ('queued','running') AND kind IN ('restore','dbrestore','pitrrestore')
+                 AND json_extract(params, '$.src_host')=?1
+                 AND coalesce(json_extract(params, '$.snapshot'), json_extract(params, '$.base[0]'))=?2",
+                params![host, id],
+                |r| r.get(0),
+            )?;
+            if used > 0 {
+                continue;
+            }
+            app.repo.delete_snapshot(host, id)?;
+            c.execute("DELETE FROM snapshots WHERE host=?1 AND id=?2", params![host, id])?;
+        }
         app.forget_snapshot(host, id);
-        app.db()
-            .execute("DELETE FROM snapshots WHERE host=?1 AND id=?2", params![host, id])?;
         deleted.push(id.clone());
     }
     let logs = super::pitr::prune(app, host)?;
@@ -279,7 +304,8 @@ pub fn start_maintenance(app: &App, full_verify: bool, test_restore: bool, user:
     let running: i64 = c.query_row("SELECT count(*) FROM jobs WHERE kind='maintenance' AND status='running'", [], |r| {
         r.get(0)
     })?;
-    if running > 0 {
+    // a migration (also one about to resume at startup) owns the repository until it ends
+    if running > 0 || app.repo.format() == crate::repo::Format::Migrating {
         return Ok(None);
     }
     let job = db::create_job(
@@ -293,6 +319,86 @@ pub fn start_maintenance(app: &App, full_verify: bool, test_restore: bool, user:
     )?;
     c.execute("UPDATE jobs SET status='running', started=?1 WHERE id=?2", params![db::now(), job])?;
     Ok(Some(job))
+}
+
+/// Jobs that read or write chunks; new ones wait in the queue while `gc_running` is set.
+const CHUNK_JOBS: &str = "'backup','pitr','restore','dbrestore','pitrrestore'";
+
+/// Runs `f` with the repository to itself: no job that reads or writes chunks running, no copy
+/// or export (they hold `copy_lock`), no web download (`readers`); new ones wait meanwhile.
+/// None when busy now.
+pub fn exclusive<T>(app: &App, f: impl FnOnce() -> T) -> Option<T> {
+    let _copy = app.copy_lock.try_lock().ok()?;
+    if app.repo.format() == crate::repo::Format::Migrating {
+        return None; // the migration owns the repository (and gc_running) until it ends
+    }
+    {
+        // checked and set under the database lock, which dispatch holds while it starts a job
+        let c = app.db();
+        let sql = format!("SELECT count(*) FROM jobs WHERE kind IN ({CHUNK_JOBS}) AND status='running'");
+        if c.query_row(&sql, [], |r| r.get::<_, i64>(0)).ok()? > 0 {
+            return None;
+        }
+        app.gc_running.store(true, Ordering::SeqCst);
+    }
+    // downloads count themselves before they check gc_running: one side always sees the other
+    if app.readers.load(Ordering::SeqCst) > 0 {
+        app.gc_running.store(false, Ordering::SeqCst);
+        return None;
+    }
+    let r = f();
+    app.gc_running.store(false, Ordering::SeqCst);
+    Some(r)
+}
+
+/// `exclusive`, retried every 30 s for up to an hour.
+fn wait_exclusive<T>(app: &App, f: impl FnOnce() -> T) -> Option<T> {
+    let mut f = Some(f);
+    for _ in 0..120 {
+        if let Some(r) = exclusive(app, || (f.take().expect("runs once"))()) {
+            return Some(r);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+    None
+}
+
+/// Removes chunks verification found damaged and lists them as damaged, so the next backups
+/// upload them again. Caller holds the repository exclusively.
+fn remove_damaged(app: &App, job: i64, damaged: &[String]) {
+    let mut removed = vec![];
+    let mut lines = vec![];
+    // checked again: when removal was deferred, a later run may have removed it and a backup
+    // uploaded a good copy since, which must stay
+    for h in damaged.iter().filter(|h| matches!(app.repo.check_chunk(h), Ok(Some(_)))) {
+        match app.repo.remove_chunk(h) {
+            Ok(()) => removed.push(h.clone()),
+            Err(e) => lines.push(format!("PROBLEM: removing damaged chunk {h}: {e:#}")),
+        }
+    }
+    db::record_bad_chunks(&app.db(), &removed, "failed verification");
+    lines.push(format!(
+        "{} damaged chunks removed; the next backups upload them again where the file still exists",
+        removed.len()
+    ));
+    let _ = db::append_log(&app.db(), job, &lines);
+}
+
+/// Drops damaged-chunk records of chunks no restore point references any more: they never come
+/// back (nothing uploads them), and while listed every backup downloads its whole parent.
+fn forget_lost_chunks(app: &App) -> Result<usize> {
+    let used = app.repo.referenced_chunks()?;
+    let c = app.db();
+    let listed: Vec<String> = c
+        .prepare("SELECT hash FROM bad_chunks")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut n = 0;
+    let is_used = |h: &str| crate::repo::key_of(h).is_none_or(|k| used.contains(&k));
+    for h in listed.iter().filter(|h| !is_used(h)) {
+        n += c.execute("DELETE FROM bad_chunks WHERE hash=?1", [h])?;
+    }
+    Ok(n)
 }
 
 /// GC, chunk verification and (optionally) test restores for a job from `start_maintenance`.
@@ -332,40 +438,24 @@ fn run_maintenance(app: &Arc<App>, job: i64, full_verify: bool, test_restore: bo
         }
     }
 
-    // GC under the repo lock: only when no backup runs, and none starts meanwhile.
-    let locked = {
-        let c = app.db();
-        let running: i64 = c.query_row(
-            "SELECT count(*) FROM jobs WHERE kind IN ('backup','pitr') AND status='running'",
-            [],
-            |r| r.get(0),
-        )?;
-        if running == 0 {
-            app.gc_running.store(true, Ordering::SeqCst);
+    match exclusive(app, || (app.repo.gc(), app.repo.repack_loose(), forget_lost_chunks(app))) {
+        None => log("gc skipped: a backup, restore, copy or download is running".into()),
+        Some((r, packed, forgotten)) => {
+            match r {
+                Ok((n, b)) => log(format!("gc: removed {n} unreferenced chunks ({} MiB)", b >> 20)),
+                Err(e) => problems.push(format!("gc: {e:#}")),
+            }
+            match packed {
+                Ok(0) => {}
+                Ok(n) => log(format!("moved {n} small chunk files into packs")),
+                Err(e) => problems.push(format!("repack: {e:#}")),
+            }
+            match forgotten {
+                Ok(0) => {}
+                Ok(n) => log(format!("{n} damaged chunks no restore point uses any more: no longer listed")),
+                Err(e) => problems.push(format!("damaged chunk list: {e:#}")),
+            }
         }
-        running == 0
-    };
-    // A running copy backup reads packs and chunks: GC waits for the next run then.
-    let copy_guard = if locked { app.copy_lock.try_lock().ok() } else { None };
-    if locked && copy_guard.is_none() {
-        app.gc_running.store(false, Ordering::SeqCst);
-        log("gc skipped: a copy backup is running".into());
-    } else if locked {
-        let r = app.repo.gc();
-        let packed = app.repo.repack_loose();
-        app.gc_running.store(false, Ordering::SeqCst);
-        match r {
-            Ok((n, b)) => log(format!("gc: removed {n} unreferenced chunks ({} MiB)", b >> 20)),
-            Err(e) => problems.push(format!("gc: {e:#}")),
-        }
-        match packed {
-            Ok(0) => {}
-            Ok(n) => log(format!("moved {n} small chunk files into packs")),
-            Err(e) => problems.push(format!("repack: {e:#}")),
-        }
-        drop(copy_guard);
-    } else {
-        log("gc skipped: a backup is running".into());
     }
 
     // Chunk verification: decrypt + re-hash a random sample (all on full_verify).
@@ -377,21 +467,59 @@ fn run_maintenance(app: &Arc<App>, job: i64, full_verify: bool, test_restore: bo
     };
     chunks.shuffle(&mut rand::thread_rng());
     let n = (chunks.len() * pct).div_ceil(100);
-    let mut bad = 0;
-    let mut removed = vec![];
+    let mut damaged = vec![];
     for h in chunks.iter().take(n) {
-        if let Err(e) = app.repo.get_chunk(h) {
-            bad += 1;
-            problems.push(format!(
-                "chunk {h}: {e:#} (removed; the next backups upload it again where the file still exists)"
-            ));
-            match app.repo.remove_chunk(h) {
-                Ok(()) => removed.push(h.clone()),
-                Err(e) => problems.push(format!("removing damaged chunk {h}: {e:#}")),
+        match app.repo.check_chunk(h) {
+            Ok(None) => {}
+            Ok(Some(why)) => {
+                problems.push(format!("chunk {h}: {why}"));
+                damaged.push(h.clone());
             }
+            // a read error (I/O, too many open files) proves nothing about the data: kept
+            Err(e) => problems.push(format!("chunk {h} could not be read: {e:#} (kept; checked again next time)")),
         }
     }
-    db::record_bad_chunks(&app.db(), &removed, "failed verification");
+    // listed at once, so a removal deferred past a restart is not forgotten: listed chunks still
+    // stored and still damaged are removed by this or a later run (pending from earlier ones too)
+    db::record_bad_chunks(&app.db(), &damaged, "failed verification");
+    let listed: Vec<String> = app
+        .db()
+        .prepare("SELECT hash FROM bad_chunks")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for h in listed {
+        if !damaged.contains(&h) && app.repo.has_chunk(&h) && matches!(app.repo.check_chunk(&h), Ok(Some(_))) {
+            damaged.push(h);
+        }
+    }
+    let bad = damaged.len();
+    if !damaged.is_empty() {
+        // removed only with the repository to ourselves (a backup may just have been told a chunk
+        // exists); when busy, a background thread retries, so the scheduler is not held up
+        let a = app.clone();
+        let d = damaged.clone();
+        if exclusive(app, || remove_damaged(&a, job, &d)).is_none() {
+            log(format!("{bad} damaged chunks are removed as soon as no job uses the repository"));
+            let a = app.clone();
+            std::thread::spawn(move || {
+                // after this maintenance run: its test restores read chunks too
+                let running = |a: &App| {
+                    a.db()
+                        .query_row("SELECT status='running' FROM jobs WHERE id=?1", [job], |r| r.get(0))
+                        .unwrap_or(false)
+                };
+                while running(&a) {
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                }
+                if wait_exclusive(&a, || remove_damaged(&a, job, &damaged)).is_none() {
+                    let msg = format!(
+                        "PROBLEM: {bad} damaged chunks not removed: jobs kept running for an hour; the next maintenance run removes them"
+                    );
+                    let _ = db::append_log(&a.db(), job, &[msg]);
+                }
+            });
+        }
+    }
     log(format!("verify: checked {n} of {} chunks ({pct}%), {bad} bad", chunks.len()));
     let (packs, packed) = app.repo.pack_stats();
     log(format!("{packed} chunks stored in {packs} packs"));
@@ -595,6 +723,18 @@ pub fn send_mail(app: &App, subject: &str, body: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_schedule_still_starts_the_same_day() {
+        let tz = jiff::tz::TimeZone::get("Europe/Berlin").unwrap();
+        let day = tz.to_zoned_datetime(jiff::civil::date(2026, 12, 6).at(23, 55, 0, 0)).unwrap();
+        let host = (0..200).map(|i| format!("h{i}")).find(|h| jitter(h) >= 600).unwrap();
+        let start = start_time(&day, (23, 50), &host).unwrap();
+        assert_eq!(start, clock::at(&day, (23, 59)).unwrap(), "capped at the day's last minute");
+        assert!(day.timestamp().as_second() >= start - 240, "due within the same day");
+        let early = start_time(&day, (5, 0), &host).unwrap();
+        assert_eq!(early, clock::at(&day, (5, 0)).unwrap() + jitter(&host));
+    }
 
     #[test]
     fn jitter_in_range() {

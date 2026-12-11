@@ -252,7 +252,10 @@ pub(super) fn fetch_parent(c: &Client, keyed: bool) -> Result<Option<Snapshot>> 
     if z.is_empty() {
         return Ok(None);
     }
-    Ok(serde_json::from_slice(&zstd::decode_all(&z[..])?)?)
+    Ok(serde_json::from_slice(&crate::repo::decode_limited(
+        &z,
+        super::restore::MANIFEST_LIMIT,
+    )?)?)
 }
 
 /// Entries of an interrupted backup whose chunks the server still has: files with unchanged
@@ -429,8 +432,16 @@ pub(super) fn backup(c: &Client, b: &BackupJob, rep: &mut Reporter) -> Result<se
         ));
     }
 
-    let tmpdir = PathBuf::from(format!("/var/tmp/rbackup-{job}"));
-    fs::create_dir_all(&tmpdir)?;
+    // unpredictable and created fresh: another local user cannot prepare it in advance
+    let tmpdir = PathBuf::from(format!("/var/tmp/rbackup-{job}-{:016x}", rand::random::<u64>()));
+    fs::create_dir_all("/var/tmp")?;
+    {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut b = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(&tmpdir)?;
+    }
     // Staged database copies: private to the agent, and not a directory another user prepared.
     #[cfg(unix)]
     {
@@ -661,51 +672,14 @@ pub(super) fn file_entry(path: String, size: u64, chunks: Vec<String>, hash: Str
 }
 
 pub(super) fn dump_one(up: &mut Uploader, d: &DbInfo, ctrs: &[db::Ctr], tcp: bool, tmpdir: &Path, now: i64, pitr: bool) -> Result<Entry> {
-    let args = db::dump_cmd(d, ctrs, tcp, pitr)?;
-    let errf = tmpdir.join(format!("dump-err-{}", rand::random::<u32>()));
-    let mut child = std::process::Command::new(&args[0])
-        .args(&args[1..])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(fs::File::create(&errf)?)
-        .spawn()?;
-    let out = child.stdout.take().context("no stdout")?;
-    let streamed = up.stream(out);
-    let status = child.wait()?;
-    let err = fs::read_to_string(&errf).unwrap_or_default();
-    let _ = fs::remove_file(&errf);
-    let (chunks, hash, size) = streamed?;
-    // A dump that fails half way must not be stored as if it were complete.
-    if !status.success() {
-        bail!("exit {status}: {}", err.lines().rev().take(3).collect::<Vec<_>>().join(" | "));
-    }
+    // a dump that fails half way is refused by stream_cmd, never stored as if complete
+    let (chunks, hash, size) = stream_cmd(up, &db::dump_cmd(d, ctrs, tcp, pitr)?, tmpdir)?;
     if size == 0 {
         bail!("empty dump");
     }
-    let who = if d.container.is_empty() {
-        "host".to_string()
-    } else {
-        d.container.clone()
-    };
+    let who = if d.container.is_empty() { "host" } else { d.container.as_str() };
     let ext = if d.engine == "mongo" { "archive" } else { "sql" };
-    Ok(Entry {
-        path: format!("/_db/{who}/{}.{ext}", d.engine),
-        kind: 'f',
-        mode: 0o600,
-        uid: 0,
-        gid: 0,
-        mtime: now,
-        ctime: now,
-        ino: 0,
-        size,
-        target: None,
-        chunks,
-        hash: Some(hash),
-        sqlite: false,
-        xattrs: vec![],
-        sparse: false,
-        wal: None,
-    })
+    Ok(file_entry(format!("/_db/{who}/{}.{ext}", d.engine), size, chunks, hash, now))
 }
 
 /// Every database of a Postgres server on its own (pg_dump -Fc), next to the full
@@ -740,26 +714,7 @@ pub(super) fn dump_each_db(
         }
         let r = db::pg_dump_db_cmd(d, ctrs, tcp, name).and_then(|args| stream_cmd(up, &args, tmpdir));
         match r {
-            Ok((chunks, hash, size)) => {
-                entries.push(Entry {
-                    path: format!("/_db/{who}/postgres/{name}.dump"),
-                    kind: 'f',
-                    mode: 0o600,
-                    uid: 0,
-                    gid: 0,
-                    mtime: now,
-                    ctime: now,
-                    ino: 0,
-                    size,
-                    target: None,
-                    chunks,
-                    hash: Some(hash),
-                    sqlite: false,
-                    xattrs: vec![],
-                    sparse: false,
-                    wal: None,
-                });
-            }
+            Ok((chunks, hash, size)) => entries.push(file_entry(format!("/_db/{who}/postgres/{name}.dump"), size, chunks, hash, now)),
             Err(e) => warnings.push(format!("pg_dump {name} in {who}: {e:#} (still in the full dump)")),
         }
     }
@@ -768,8 +723,7 @@ pub(super) fn dump_each_db(
 /// Run a command and chunk its stdout; fails on a non-zero exit (a partial dump is useless).
 pub(super) fn stream_cmd(up: &mut Uploader, args: &[String], tmpdir: &Path) -> Result<(Vec<String>, String, u64)> {
     let errf = tmpdir.join(format!("cmd-err-{}", rand::random::<u32>()));
-    let mut child = std::process::Command::new(&args[0])
-        .args(&args[1..])
+    let mut child = db::command(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(fs::File::create(&errf)?)
@@ -917,7 +871,7 @@ pub(super) fn walk(
         // what is hidden under them on the parent volume.
         let mount_roots: Vec<String> = roots.iter().map(|r| r.1.clone()).collect();
         for (root, logical_root, same_fs) in roots {
-            let it = walkdir::WalkDir::new(&root)
+            let mut it = walkdir::WalkDir::new(&root)
                 .follow_links(false)
                 .same_file_system(same_fs)
                 .into_iter()
@@ -925,18 +879,28 @@ pub(super) fn walk(
                     let lp = fsx::logical(&root, &logical_root, e.path());
                     !ex.matches(&lp) && (lp == logical_root || !mount_roots.contains(&lp))
                 });
-            for e in it {
+            while let Some(e) = it.next() {
                 let e = match e {
                     Ok(e) => e,
                     Err(err) => {
-                        // Files deleted while we walk are normal churn, not a problem.
-                        let vanished = err.io_error().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                        // Files deleted while we walk are normal churn, not a problem; a missing
+                        // include itself (typo, renamed folder) is.
+                        let vanished = err.depth() > 0 && err.io_error().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
                         if !vanished && warnings.len() < 1000 {
                             warnings.push(format!("walk: {err}"));
                         }
                         continue;
                     }
                 };
+                // Paths are stored as text: a lossy name (two names differing in one invalid byte become the same text) would
+                // restore under a wrong name or hide a second file, so say so instead.
+                if e.path().to_str().is_none() {
+                    warnings.push(format!("{}: name is not valid UTF-8, not backed up", e.path().to_string_lossy()));
+                    if e.file_type().is_dir() {
+                        it.skip_current_dir();
+                    }
+                    continue;
+                }
                 let path = fsx::logical(&root, &logical_root, e.path());
                 if !seen.insert(path.clone()) {
                     continue;

@@ -24,6 +24,22 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// A running web download, counted in `App::readers` while it lives.
+pub struct Reader(Arc<App>);
+
+impl Reader {
+    pub fn new(app: &Arc<App>) -> Self {
+        app.readers.fetch_add(1, Ordering::SeqCst);
+        Reader(app.clone())
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.0.readers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub struct App {
     pub db: Mutex<Connection>,
     pub repo: Arc<Repo>,
@@ -32,6 +48,10 @@ pub struct App {
     pub gc_running: AtomicBool,
     /// Held by a running copy backup; GC waits for it (the copy reads packs and chunks).
     pub copy_lock: Mutex<()>,
+    /// Running web downloads (they read chunks); GC waits while any runs.
+    pub readers: std::sync::atomic::AtomicUsize,
+    /// Signature of an agent binary: (path, mtime, hex), computed once per build, not per request.
+    pub sig_cache: Mutex<Option<(PathBuf, std::time::SystemTime, String)>>,
     pub snap_cache: Mutex<Vec<(String, Arc<Snapshot>)>>,
     /// Signs the agent binaries handed out for self-update (agents pin the public key).
     pub sign: ed25519_dalek::SigningKey,
@@ -39,15 +59,46 @@ pub struct App {
     pub events: tokio::sync::watch::Sender<String>,
     /// Flipped on shutdown so long-lived event streams end and graceful shutdown can finish.
     pub shutdown: tokio::sync::watch::Sender<bool>,
-    /// Password checks run one at a time, so parallel requests cannot skip the delay after a
-    /// failed login (brute force is limited to about one guess per second).
-    pub login_gate: tokio::sync::Mutex<()>,
+    pub gates: Gates,
+}
+
+/// Concurrency limits for expensive requests.
+pub struct Gates {
+    /// Password checks for one user name run one at a time, so parallel requests cannot skip the
+    /// delay after a failed login (about one guess per second per name). Names share 64 slots:
+    /// a flood against one name does not lock out the others.
+    pub login: Vec<tokio::sync::Mutex<()>>,
+    /// Argon2 checks at once (CPU).
+    pub argon: Arc<tokio::sync::Semaphore>,
+    /// Chunk batches buffered at once (each up to CHUNK_BODY_LIMIT).
+    pub chunks: Arc<tokio::sync::Semaphore>,
+    /// Manifests parsed at once (each may expand to SNAPSHOT_JSON_LIMIT).
+    pub snapshot: Arc<tokio::sync::Semaphore>,
+    /// Chunks a running restore job may read: (job id, chunk ids), a few recent jobs.
+    pub chunk_scope: Mutex<Vec<(i64, Arc<HashSet<String>>)>>,
+}
+
+impl Default for Gates {
+    fn default() -> Self {
+        Gates {
+            login: (0..64).map(|_| tokio::sync::Mutex::new(())).collect(),
+            argon: Arc::new(tokio::sync::Semaphore::new(4)),
+            chunks: Arc::new(tokio::sync::Semaphore::new(8)),
+            snapshot: Arc::new(tokio::sync::Semaphore::new(1)),
+            chunk_scope: Mutex::new(vec![]),
+        }
+    }
 }
 
 pub type St = State<Arc<App>>;
 
-/// Body limit for agent data uploads (chunk batches, manifests).
-const AGENT_BODY_LIMIT: usize = 512 << 20;
+/// Body limit for chunk batches (agents send at most 16 MiB plus one chunk).
+const CHUNK_BODY_LIMIT: usize = 64 << 20;
+/// Body limit for a compressed snapshot manifest, and the JSON it may expand to.
+const SNAPSHOT_BODY_LIMIT: usize = 512 << 20;
+const SNAPSHOT_JSON_LIMIT: u64 = 2 << 30;
+/// Body limit for every other route (JSON requests).
+const API_BODY_LIMIT: usize = 4 << 20;
 /// Body limit for routes reachable without credentials (login, enrollment).
 pub const PREAUTH_BODY_LIMIT: usize = 64 << 10;
 
@@ -139,33 +190,44 @@ pub async fn run_server() -> Result<()> {
         data,
         gc_running: AtomicBool::new(false),
         copy_lock: Mutex::new(()),
+        readers: Default::default(),
+        sig_cache: Default::default(),
         snap_cache: Mutex::new(vec![]),
         sign,
         events: tokio::sync::watch::channel(String::new()).0,
         shutdown: tokio::sync::watch::channel(false).0,
-        login_gate: tokio::sync::Mutex::new(()),
+        gates: Default::default(),
     });
     tokio::spawn(watch_changes(app.clone()));
-    // A chunk id migration interrupted by a restart continues where it stopped.
-    if app.repo.format() == crate::repo::Format::Migrating {
-        match migrate::start(&app, "server") {
-            Ok(job) => eprintln!("resuming the chunk id migration (job {job})"),
-            Err(e) => eprintln!("cannot resume the chunk id migration: {e:#}"),
-        }
-    }
     let a = app.clone();
-    tokio::task::spawn_blocking(move || match a.repo.check_recent(std::time::Duration::from_secs(24 * 3600)) {
-        Ok((n, bad)) => {
-            eprintln!("startup check: {n} recent chunks verified, {} damaged removed", bad.len());
-            db::record_bad_chunks(&a.db(), &bad, "damaged after an unclean shutdown");
+    tokio::task::spawn_blocking(move || {
+        {
+            // rewrites packs: no copy may list them meanwhile
+            let _copy = a.copy_lock.lock().unwrap_or_else(|p| p.into_inner());
+            match a.repo.check_recent(std::time::Duration::from_secs(24 * 3600)) {
+                Ok((n, bad)) => {
+                    eprintln!("startup check: {n} recent chunks verified, {} damaged removed", bad.len());
+                    db::record_bad_chunks(&a.db(), &bad, "damaged after an unclean shutdown");
+                }
+                Err(e) => eprintln!("startup check failed: {e:#}"),
+            }
         }
-        Err(e) => eprintln!("startup check failed: {e:#}"),
+        // An interrupted chunk id migration continues, after the check: a chunk torn by the
+        // crash is removed first instead of being taken as already migrated.
+        if a.repo.format() == crate::repo::Format::Migrating {
+            match migrate::start(&a, "server") {
+                Ok(job) => eprintln!("resuming the chunk id migration (job {job})"),
+                Err(e) => eprintln!("cannot resume the chunk id migration: {e:#}"),
+            }
+        }
     });
     let a = app.clone();
     tokio::task::spawn_blocking(move || {
         let size = a.repo.size();
         let _ = db::set_setting(&a.db(), "repo_size", &size.to_string());
     });
+    // maintenance refuses to start while the repository is migrating, so it cannot keep the
+    // migration above from resuming
     tokio::spawn(sched::run(app.clone()));
     let router = Router::new()
         // Unauthenticated: a small body limit, not the 512 MiB chunk-upload one.
@@ -186,7 +248,9 @@ pub async fn run_server() -> Result<()> {
         .route("/agent/binary", get(agent_binary))
         .route("/agent/binary.sig", get(agent_binary_sig))
         .merge(web::routes())
-        .layer(DefaultBodyLimit::max(AGENT_BODY_LIMIT))
+        // chunk and manifest uploads read their bodies themselves, after authentication
+        .layer(DefaultBodyLimit::max(API_BODY_LIMIT))
+        .layer(axum::middleware::map_response(web::security_headers))
         .with_state(app.clone());
     let l = tokio::net::TcpListener::bind(&listen)
         .await
@@ -231,19 +295,32 @@ async fn watch_changes(app: Arc<App>) {
 /// Rebuild snapshot rows from the repo (e.g. after the database was lost).
 fn reindex(c: &Connection, repo: &Repo) -> Result<()> {
     let mut n = 0;
+    // One unreadable manifest (or a stray folder) is reported and skipped: after losing the
+    // database this is how the other restore points become reachable again.
     for host in repo.hosts()? {
+        let Ok(ids) = repo.list_snapshots(&host) else {
+            eprintln!("reindex: skipping snapshots/{host}: not a host folder");
+            continue;
+        };
+        if ids.is_empty() {
+            continue; // a deleted host's empty folder must not bring it back
+        }
         c.execute(
             "INSERT OR IGNORE INTO hosts(name, paused, created) VALUES (?1, 1, ?2)",
             params![host, db::now()],
         )?;
-        for id in repo.list_snapshots(&host)? {
+        for id in ids {
             let known: Option<i64> = c
                 .query_row("SELECT 1 FROM snapshots WHERE host=?1 AND id=?2", params![host, id], |r| r.get(0))
                 .optional()?;
             if known.is_none() {
-                let s = repo.load_snapshot(&host, &id)?;
-                insert_snapshot_row(c, &s, 0, 0)?;
-                n += 1;
+                match repo.load_snapshot(&host, &id) {
+                    Ok(s) => {
+                        insert_snapshot_row(c, &s, 0, 0)?;
+                        n += 1;
+                    }
+                    Err(e) => eprintln!("reindex: skipping restore point {host}/{id}: {e:#}"),
+                }
             }
         }
     }
@@ -253,7 +330,8 @@ fn reindex(c: &Connection, repo: &Repo) -> Result<()> {
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
     for (h, id) in rows {
-        if !repo.list_snapshots(&h)?.contains(&id) {
+        // only when the folder could be listed: an I/O error must not drop rows (and their flags)
+        if repo.list_snapshots(&h).is_ok_and(|ids| !ids.contains(&id)) {
             c.execute("DELETE FROM snapshots WHERE host=?1 AND id=?2", params![h, id])?;
         }
     }
@@ -482,8 +560,8 @@ fn dispatch(app: &App, host: &str, poll_began: i64) -> R<Option<Command>> {
             return Ok(None);
         }
     }
-    // While chunk ids are migrated, jobs that read or write chunks wait in the queue.
-    if app.repo.format() == crate::repo::Format::Migrating
+    // While chunk ids are migrated or GC runs, jobs that read or write chunks wait in the queue.
+    if (app.repo.format() == crate::repo::Format::Migrating || app.gc_running.load(Ordering::SeqCst))
         && matches!(kind.as_str(), "backup" | "restore" | "dbrestore" | "pitr" | "pitrrestore")
     {
         return Ok(None);
@@ -491,9 +569,6 @@ fn dispatch(app: &App, host: &str, poll_began: i64) -> R<Option<Command>> {
     let chunk_ids = app.repo.chunk_ids().to_wire();
     let cmd = match kind.as_str() {
         "backup" => {
-            if app.gc_running.load(Ordering::SeqCst) {
-                return Ok(None);
-            }
             let max: i64 = db::setting(&c, "max_parallel").parse().unwrap_or(3);
             let running: i64 = c.query_row("SELECT count(*) FROM jobs WHERE kind='backup' AND status='running'", [], |r| {
                 r.get(0)
@@ -563,9 +638,6 @@ fn dispatch(app: &App, host: &str, poll_began: i64) -> R<Option<Command>> {
             })
         }
         "pitr" => {
-            if app.gc_running.load(Ordering::SeqCst) {
-                return Ok(None);
-            }
             let containers: String = c.query_row("SELECT pitr FROM hosts WHERE name=?1", [host], |r| r.get(0))?;
             let snapshot_id = crate::clock::utc("%Y%m%dT%H%M%SZ");
             c.execute(
@@ -682,7 +754,16 @@ async fn agent_parent(State(app): St, headers: HeaderMap, Query(q): Query<Parent
 }
 
 async fn agent_missing(State(app): St, headers: HeaderMap, axum::Json(hashes): axum::Json<Vec<String>>) -> R<axum::Json<Vec<String>>> {
-    agent_host(&app, &headers)?;
+    let host = agent_host(&app, &headers)?;
+    // only within a job that uploads or loads chunks: not a free existence oracle
+    let busy: i64 = app.db().query_row(
+        "SELECT count(*) FROM jobs WHERE host=?1 AND status='running' AND kind IN ('backup','pitr','dbrestore','restore')",
+        [&host],
+        |r| r.get(0),
+    )?;
+    if busy == 0 {
+        return Err(err(StatusCode::FORBIDDEN, "no running backup or restore job"));
+    }
     let repo = app.repo.clone();
     let v = tokio::task::spawn_blocking(move || {
         hashes
@@ -713,15 +794,19 @@ pub fn parse_batch(body: &[u8]) -> Result<Vec<(String, &[u8])>> {
 
 /// Read a request body only after the agent authenticated (a stranger must not make the server
 /// buffer hundreds of MiB).
-async fn agent_body(body: Body) -> R<Bytes> {
-    axum::body::to_bytes(body, AGENT_BODY_LIMIT)
+async fn agent_body(body: Body, limit: usize) -> R<Bytes> {
+    // a stalled upload must not hold its permit forever (agents give up after 600 s themselves)
+    tokio::time::timeout(std::time::Duration::from_secs(660), axum::body::to_bytes(body, limit))
         .await
+        .map_err(|_| err(StatusCode::REQUEST_TIMEOUT, "upload too slow"))?
         .map_err(|e| err(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()))
 }
 
 async fn agent_put_chunks(State(app): St, headers: HeaderMap, body: Body) -> R<StatusCode> {
     let host = agent_host(&app, &headers)?;
-    let body = agent_body(body).await?;
+    // owned: released when the blocking work below ends, not when a client disconnects
+    let permit = app.gates.chunks.clone().acquire_owned().await.map_err(anyhow::Error::from)?;
+    let body = agent_body(body, CHUNK_BODY_LIMIT).await?;
     // Uploads are a sign of life: one huge file can take longer than the stale-job limit.
     app.db().execute(
         "UPDATE jobs SET last_update=?1 WHERE host=?2 AND status='running'",
@@ -739,6 +824,7 @@ async fn agent_put_chunks(State(app): St, headers: HeaderMap, body: Body) -> R<S
     }
     let repo = app.repo.clone();
     let written = tokio::task::spawn_blocking(move || -> Result<u64> {
+        let _permit = permit;
         let mut n = 0;
         for (h, z) in parse_batch(&body)? {
             n += repo.put_chunk(&h, z)?;
@@ -757,9 +843,12 @@ async fn agent_put_chunks(State(app): St, headers: HeaderMap, body: Body) -> R<S
 }
 
 async fn agent_get_chunk(State(app): St, headers: HeaderMap, Path(hash): Path<String>) -> R<Vec<u8>> {
-    agent_host(&app, &headers)?;
+    let host = agent_host(&app, &headers)?;
     let repo = app.repo.clone();
     tokio::task::spawn_blocking(move || {
+        if !chunk_scope(&app, &host)?.contains(&hash) {
+            return Err(err(StatusCode::FORBIDDEN, "chunk not part of this host's restore job"));
+        }
         // 404 for a chunk that is gone, so the agent fails the file at once instead of retrying
         if !repo.has_chunk(&hash) {
             return Err(err(StatusCode::NOT_FOUND, format!("chunk {hash} missing")));
@@ -801,18 +890,38 @@ async fn agent_snapshot(State(app): St, headers: HeaderMap, Path(id): Path<i64>,
     if kind != "backup" && kind != "pitr" {
         return Err(err(StatusCode::BAD_REQUEST, "not a backup job"));
     }
-    let body = agent_body(body).await?;
+    // only hosts with a running backup get here, so bodies in flight are few; the permit bounds
+    // parsing and is not held while a slow agent is still sending
+    let body = agent_body(body, SNAPSHOT_BODY_LIMIT).await?;
+    let permit = app.gates.snapshot.clone().acquire_owned().await.map_err(anyhow::Error::from)?;
     // the job may have ended while the body was arriving
     running_job(&app, &host, id)?;
+    let dispatched: i64 = app
+        .db()
+        .query_row("SELECT coalesce(started,0) FROM jobs WHERE id=?1", [id], |r| r.get(0))?;
     let host2 = host.clone();
     let app2 = app.clone();
     tokio::task::spawn_blocking(move || -> R<()> {
-        let mut s: Snapshot = serde_json::from_slice(&zstd::decode_all(&body[..]).map_err(anyhow::Error::from)?)
-            .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        let _permit = permit;
+        // streamed, bounded JSON: a small body cannot expand without bound
+        let json = std::io::Read::take(
+            zstd::stream::read::Decoder::new(&body[..]).map_err(anyhow::Error::from)?,
+            SNAPSHOT_JSON_LIMIT,
+        );
+        let mut s: Snapshot = serde_json::from_reader(json).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
         s.host = host.clone();
         if !snapshot_id_allowed(&p, &s.id) {
             return Err(err(StatusCode::BAD_REQUEST, "bad snapshot id"));
         }
+        // archives and restores write these paths: no climbing out of the target
+        if let Some(e) = s.entries.iter().find(|e| !crate::repo::safe_path(&e.path)) {
+            return Err(err(StatusCode::BAD_REQUEST, format!("unsafe path in snapshot: {:?}", e.path)));
+        }
+        // the agent's clock must not date a restore point into the past or future (retention
+        // lock and point-in-time ordering use these)
+        let now = db::now();
+        s.finished = now;
+        s.started = s.started.clamp(dispatched.min(now), now); // min: the server clock may step back
         // An agent that ignored the chunk id key (too old) would commit unkeyed ids.
         if s.keyed != app2.repo.chunk_ids().keyed() {
             return Err(err(
@@ -858,7 +967,8 @@ async fn agent_snapshot(State(app): St, headers: HeaderMap, Path(id): Path<i64>,
             .query_map([], |r| r.get(0))?
             .collect::<Result<Vec<String>, _>>()?
             .into_iter()
-            .filter(|h| app2.repo.has_chunk(h))
+            // stored and intact: a damaged chunk still waiting for removal is not healed
+            .filter(|h| matches!(app2.repo.check_chunk(h), Ok(None)) && app2.repo.has_chunk(h))
             .collect();
         for h in &healed {
             c.execute("DELETE FROM bad_chunks WHERE hash=?1", [h])?;
@@ -906,65 +1016,103 @@ pub fn select_entries(s: &Snapshot, paths: &[String]) -> Vec<crate::repo::Entry>
         .iter()
         .filter(|e| {
             paths.iter().any(|p| {
-                let p = if p.len() > 1 { p.trim_end_matches('/') } else { p.as_str() };
-                p == "/" || e.path == p || (e.path.starts_with(p) && e.path.as_bytes().get(p.len()) == Some(&b'/'))
+                // "//" trims to "": everything, the same as "/"
+                let p = p.trim_end_matches('/');
+                p.is_empty() || e.path == p || (e.path.starts_with(p) && e.path.as_bytes().get(p.len()) == Some(&b'/'))
             })
         })
         .cloned()
         .collect()
 }
 
-async fn agent_entries(State(app): St, headers: HeaderMap, Path(id): Path<i64>) -> R<Vec<u8>> {
-    let host = agent_host(&app, &headers)?;
-    let (kind, p) = running_job(&app, &host, id)?;
-    let src_host = p["src_host"].as_str().unwrap_or("").to_string();
-    let snap = p["snapshot"].as_str().unwrap_or("").to_string();
+/// Entries a restore-type job reads (and so the chunks it may fetch).
+fn job_entries(app: &Arc<App>, kind: &str, p: &serde_json::Value) -> R<Vec<crate::repo::Entry>> {
+    let src_host = p["src_host"].as_str().unwrap_or("");
     if kind == "pitrrestore" {
-        let app2 = app.clone();
-        return Ok(tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            let find = |s: &Snapshot, path: &str| {
-                s.entries
-                    .iter()
-                    .find(|e| e.path == path)
-                    .cloned()
-                    .context("file gone from the repository")
-            };
-            let base = app2.snapshot(&src_host, p["base"][0].as_str().unwrap_or(""))?;
-            let mut sel = vec![find(&base, p["base"][1].as_str().unwrap_or(""))?];
-            let mut logs: std::collections::HashMap<String, Snapshot> = std::collections::HashMap::new();
-            for l in p["logs"].as_array().into_iter().flatten() {
-                let (log, path) = (l[0].as_str().unwrap_or(""), l[1].as_str().unwrap_or(""));
-                if !logs.contains_key(log) {
-                    logs.insert(log.to_string(), app2.repo.load_log(&src_host, log)?);
-                }
-                sel.push(find(&logs[log], path)?);
+        let find = |s: &Snapshot, path: &str| {
+            s.entries
+                .iter()
+                .find(|e| e.path == path)
+                .cloned()
+                .context("file gone from the repository")
+        };
+        let base = app.snapshot(src_host, p["base"][0].as_str().unwrap_or(""))?;
+        let mut sel = vec![find(&base, p["base"][1].as_str().unwrap_or(""))?];
+        let mut logs: std::collections::HashMap<String, Snapshot> = std::collections::HashMap::new();
+        for l in p["logs"].as_array().into_iter().flatten() {
+            let (log, path) = (l[0].as_str().unwrap_or(""), l[1].as_str().unwrap_or(""));
+            if !logs.contains_key(log) {
+                logs.insert(log.to_string(), app.repo.load_log(src_host, log)?);
             }
-            Ok(zstd::encode_all(&serde_json::to_vec(&sel)?[..], 3)?)
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!(e))??);
+            sel.push(find(&logs[log], path)?);
+        }
+        return Ok(sel);
     }
-    let paths: Vec<String> = match kind.as_str() {
+    let paths: Vec<String> = match kind {
         "restore" => serde_json::from_value(p["paths"].clone()).unwrap_or_default(),
         "dbrestore" => vec![p["path"].as_str().unwrap_or("").to_string()],
         _ => return Err(err(StatusCode::BAD_REQUEST, "job has no entries")),
     };
-    let app2 = app.clone();
-    Ok(tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-        let s = app2.snapshot(&src_host, &snap)?;
-        let mut sel = select_entries(&s, &paths);
-        if kind == "dbrestore" {
-            sel.retain(|e| e.kind == 'f');
-        }
-        Ok(zstd::encode_all(&serde_json::to_vec(&sel)?[..], 3)?)
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!(e))??)
+    let s = app.snapshot(src_host, p["snapshot"].as_str().unwrap_or(""))?;
+    let mut sel = select_entries(&s, &paths);
+    if kind == "dbrestore" {
+        sel.retain(|e| e.kind == 'f');
+    }
+    Ok(sel)
 }
 
-async fn agent_finish(State(app): St, headers: HeaderMap, Path(id): Path<i64>, axum::Json(f): axum::Json<Finish>) -> R<StatusCode> {
+async fn agent_entries(State(app): St, headers: HeaderMap, Path(id): Path<i64>) -> R<Vec<u8>> {
+    let host = agent_host(&app, &headers)?;
+    let (kind, p) = running_job(&app, &host, id)?;
+    tokio::task::spawn_blocking(move || -> R<Vec<u8>> {
+        let sel = job_entries(&app, &kind, &p)?;
+        Ok(zstd::encode_all(&serde_json::to_vec(&sel).map_err(anyhow::Error::from)?[..], 3).map_err(anyhow::Error::from)?)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!(e))?
+}
+
+/// Chunks the host's running restore job may fetch; an agent cannot read other hosts' data.
+fn chunk_scope(app: &Arc<App>, host: &str) -> R<Arc<HashSet<String>>> {
+    let job: Option<(i64, String, String)> = app
+        .db()
+        .query_row(
+            "SELECT id, kind, params FROM jobs WHERE host=?1 AND status='running' AND kind IN ('restore','dbrestore','pitrrestore') ORDER BY id DESC LIMIT 1",
+            [host],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let (id, kind, p) = job.ok_or_else(|| err(StatusCode::FORBIDDEN, "no running restore job"))?;
+    if let Some((_, set)) = app
+        .gates
+        .chunk_scope
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .find(|(j, _)| *j == id)
+    {
+        return Ok(set.clone());
+    }
+    let p: serde_json::Value = serde_json::from_str(&p).unwrap_or_default();
+    let set: Arc<HashSet<String>> = Arc::new(job_entries(app, &kind, &p)?.into_iter().flat_map(|e| e.chunks).collect());
+    let mut c = app.gates.chunk_scope.lock().unwrap_or_else(|p| p.into_inner());
+    // shortcut: parallel first requests of a job each build the set; restores fetch one chunk at a time
+    if let Some((_, s)) = c.iter().find(|(j, _)| *j == id) {
+        return Ok(s.clone());
+    }
+    c.insert(0, (id, set.clone()));
+    c.truncate(8);
+    Ok(set)
+}
+
+async fn agent_finish(State(app): St, headers: HeaderMap, Path(id): Path<i64>, body: Body) -> R<StatusCode> {
     let host = agent_host(&app, &headers)?;
     let (kind, _) = running_job(&app, &host, id)?;
+    // read after authentication: a backup with many warnings sends several MiB
+    let f: Finish =
+        serde_json::from_slice(&agent_body(body, CHUNK_BODY_LIMIT).await?).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    // the job may have ended (and another started) while the body was arriving
+    running_job(&app, &host, id)?;
     let subject = {
         let c = app.db();
         let (cancel, prev): (i64, String) =
@@ -1048,19 +1196,33 @@ struct ArchQ {
 
 /// Agent binary for deployment/self-update. Other architectures are shipped next to the
 /// server binary as /usr/local/share/rbackup/rbackup-<arch>.
-async fn agent_binary(Query(q): Query<ArchQ>) -> R<Vec<u8>> {
-    Ok(tokio::fs::read(agent_binary_path(&q.arch, &q.os)?)
+async fn agent_binary(Query(q): Query<ArchQ>) -> R<Response> {
+    // streamed: tens of MB per request are not held in memory
+    let f = tokio::fs::File::open(agent_binary_path(&q.arch, &q.os)?)
         .await
-        .map_err(anyhow::Error::from)?)
+        .map_err(anyhow::Error::from)?;
+    Ok(axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(f)).into_response())
 }
 
 /// Ed25519 signature (hex) of the agent binary; agents verify it before replacing themselves.
 async fn agent_binary_sig(State(app): St, Query(q): Query<ArchQ>) -> R<String> {
     use ed25519_dalek::Signer;
-    let bin = tokio::fs::read(agent_binary_path(&q.arch, &q.os)?)
+    let path = agent_binary_path(&q.arch, &q.os)?;
+    let mtime = tokio::fs::metadata(&path)
         .await
+        .and_then(|m| m.modified())
         .map_err(anyhow::Error::from)?;
-    Ok(hex::encode(app.sign.sign(&bin).to_bytes()))
+    // unauthenticated: read and sign each build once, not on every request
+    if let Some((p, t, sig)) = app.sig_cache.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
+        && *p == path
+        && *t == mtime
+    {
+        return Ok(sig.clone());
+    }
+    let bin = tokio::fs::read(&path).await.map_err(anyhow::Error::from)?;
+    let sig = hex::encode(app.sign.sign(&bin).to_bytes());
+    *app.sig_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some((path, mtime, sig.clone()));
+    Ok(sig)
 }
 
 /// Public signing key for agents enrolled before keys were pinned at enrollment.
@@ -1101,6 +1263,26 @@ fn agent_binary_path(arch: &str, os: &str) -> R<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_selection_stops_at_name_boundaries() {
+        let e = |p: &str| crate::repo::Entry {
+            path: p.into(),
+            kind: 'f',
+            ..serde_json::from_str(r#"{"path":"","kind":"f","mode":0,"uid":0,"gid":0,"mtime":0,"ctime":0,"ino":0,"size":0}"#).unwrap()
+        };
+        let s = Snapshot {
+            entries: ["/data", "/data/a", "/data2/b", "/etc/x"].map(e).to_vec(),
+            ..serde_json::from_str(r#"{"host":"h","id":"i","kind":"full","started":0,"finished":0,"entries":[]}"#).unwrap()
+        };
+        let sel = |p: &str| select_entries(&s, &[p.to_string()]).into_iter().map(|e| e.path).collect::<Vec<_>>();
+        assert_eq!(sel("/data"), ["/data", "/data/a"]);
+        assert_eq!(sel("/data/"), ["/data", "/data/a"]);
+        assert_eq!(sel("/data/a"), ["/data/a"]);
+        assert_eq!(sel("/").len(), 4);
+        assert_eq!(sel("//").len(), 4);
+        assert!(sel("/dat").is_empty());
+    }
 
     #[test]
     fn snapshot_ids() {

@@ -232,11 +232,13 @@ mod tests {
             data: dir.to_path_buf(),
             gc_running: AtomicBool::new(false),
             copy_lock: Mutex::new(()),
+            readers: Default::default(),
+            sig_cache: Default::default(),
             snap_cache: Mutex::new(vec![]),
             sign: ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]),
             events: tokio::sync::watch::channel(String::new()).0,
             shutdown: tokio::sync::watch::channel(false).0,
-            login_gate: tokio::sync::Mutex::new(()),
+            gates: Default::default(),
         })
     }
 

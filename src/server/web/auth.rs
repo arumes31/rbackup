@@ -38,7 +38,10 @@ impl FromRequestParts<Arc<App>> for User {
         // Sessions live in SQLite (token hashed) so they survive server restarts.
         let c = app.db();
         let now = db::now();
-        c.execute("DELETE FROM sessions WHERE expires < ?1", [now])?;
+        c.execute(
+            "DELETE FROM sessions WHERE expires < ?1 OR created < ?2",
+            params![now, now - SESSION_MAX_AGE],
+        )?;
         let th = crate::repo::hash_hex(tok.as_bytes());
         let row: Option<(String, String)> = c
             .query_row(
@@ -100,61 +103,99 @@ pub(super) struct Login {
     pass: String,
 }
 
-pub(super) async fn login(State(app): St, Json(l): Json<Login>) -> R<Response> {
-    // Bounded wait: a flood of bad logins must not queue real users for minutes.
-    let Ok(_gate) = tokio::time::timeout(std::time::Duration::from_secs(5), app.login_gate.lock()).await else {
-        return Err(err(StatusCode::TOO_MANY_REQUESTS, "too many login attempts, try again shortly"));
-    };
-    let row: Option<(String, String)> = app
-        .db()
-        .query_row("SELECT hash, role FROM users WHERE name=?1", [&l.user], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .optional()?;
-    // Unknown users cost a hash check too, so response times do not reveal which names exist.
-    let ok = match &row {
-        Some((h, _)) => verify_password(&l.pass, h),
-        None => {
-            verify_password(&l.pass, &DUMMY_HASH);
-            false
-        }
-    };
-    if !ok {
+pub(super) async fn login(State(app): St, headers: HeaderMap, Json(l): Json<Login>) -> R<Response> {
+    let _gate = login_gate(&app, &l.user).await?;
+    let ok = check_password(&app, &l.user, &l.pass).await?;
+    if !ok.0 {
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         let user: String = l.user.chars().take(64).collect();
         db::audit(&app.db(), &user, "login-failed", "");
         return Err(err(StatusCode::UNAUTHORIZED, "wrong user or password"));
     }
     drop(_gate);
-    let (hash, role) = row.unwrap_or_default();
+    let (hash, role) = ok.1.unwrap_or_default();
     let tok = hex::encode(rand::random::<[u8; 32]>());
     // Only while the checked password is still current: a password change in between has
     // already ended the user's sessions and must not miss this one.
+    let now = db::now();
     let n = app.db().execute(
-        "INSERT INTO sessions(token_hash, user, expires) SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM users WHERE name=?2 AND hash=?4)",
-        params![crate::repo::hash_hex(tok.as_bytes()), l.user, db::now() + SESSION_TTL, hash],
+        "INSERT INTO sessions(token_hash, user, expires, created) SELECT ?1, ?2, ?3, ?5 WHERE EXISTS (SELECT 1 FROM users WHERE name=?2 AND hash=?4)",
+        params![crate::repo::hash_hex(tok.as_bytes()), l.user, now + SESSION_TTL, hash, now],
     )?;
     if n == 0 {
         return Err(err(StatusCode::UNAUTHORIZED, "the password was changed, log in again"));
     }
     db::audit(&app.db(), &l.user, "login", "");
+    let secure = if https(&headers) { "; Secure" } else { "" };
     Ok((
         [(
             header::SET_COOKIE,
-            format!("rb_session={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL}"),
+            format!("rb_session={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL}{secure}"),
         )],
         Json(json!({"user": l.user, "role": role})),
     )
         .into_response())
 }
 
-pub(super) async fn logout(State(app): St, headers: HeaderMap) -> impl IntoResponse {
+/// Password checks for one name run one at a time (with the delay after a failure). Bounded
+/// wait: a flood of bad logins must not queue real users for minutes. Names share slots:
+/// guessing one account's password does not lock out the others.
+pub(super) async fn login_gate<'a>(app: &'a App, user: &str) -> R<tokio::sync::MutexGuard<'a, ()>> {
+    let slot = blake3::hash(user.to_lowercase().as_bytes()).as_bytes()[0] as usize % app.gates.login.len();
+    tokio::time::timeout(std::time::Duration::from_secs(5), app.gates.login[slot].lock())
+        .await
+        .map_err(|_| err(StatusCode::TOO_MANY_REQUESTS, "too many login attempts, try again shortly"))
+}
+
+/// Served over HTTPS (a TLS reverse proxy says so in X-Forwarded-Proto): cookies get `Secure`.
+fn https(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').next().is_some_and(|p| p.trim().eq_ignore_ascii_case("https")))
+}
+
+/// (password right, the user's (hash, role)). Argon2 checks run a few at a time (CPU); unknown
+/// users cost a hash check too, so response times do not reveal which names exist.
+pub(super) async fn check_password(app: &Arc<App>, user: &str, pass: &str) -> R<(bool, Option<(String, String)>)> {
+    let Ok(Ok(cpu)) = tokio::time::timeout(std::time::Duration::from_secs(5), app.gates.argon.clone().acquire_owned()).await else {
+        return Err(err(StatusCode::TOO_MANY_REQUESTS, "too many login attempts, try again shortly"));
+    };
+    let row: Option<(String, String)> = app
+        .db()
+        .query_row("SELECT hash, role FROM users WHERE name=?1", [user], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let (pass, hash) = (pass.to_string(), row.as_ref().map(|r| r.0.clone()));
+    // the permit lives as long as the hash check, also when the client disconnects
+    let ok = tokio::task::spawn_blocking(move || {
+        let _cpu = cpu;
+        match hash {
+            Some(h) => verify_password(&pass, &h),
+            None => {
+                verify_password(&pass, &DUMMY_HASH);
+                false
+            }
+        }
+    })
+    .await
+    .map_err(anyhow::Error::from)?;
+    Ok((ok, row))
+}
+
+pub(super) async fn logout(State(app): St, headers: HeaderMap) -> R<impl IntoResponse> {
+    // same CSRF guard as the API: another site must not log users out
+    if headers.get("x-rbackup").is_none() {
+        return Err(err(StatusCode::FORBIDDEN, "missing x-rbackup header"));
+    }
     if let Some(t) = cookie(&headers, "rb_session") {
         let _ = app
             .db()
             .execute("DELETE FROM sessions WHERE token_hash=?1", [crate::repo::hash_hex(t.as_bytes())]);
     }
-    [(header::SET_COOKIE, "rb_session=; Path=/; Max-Age=0".to_string())]
+    Ok([(
+        header::SET_COOKIE,
+        "rb_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0".to_string(),
+    )])
 }
 
 pub(super) async fn me(u: User) -> Json<Value> {
@@ -215,6 +256,10 @@ pub(super) async fn user_put(
         .unwrap_or_default();
     c.execute("DELETE FROM sessions WHERE user=?1 AND token_hash != ?2", params![name, own])?;
     db::audit(&c, &u.name, "password", &name);
+    if name == "admin" {
+        // the generated first password is no longer valid: do not leave it lying around
+        let _ = std::fs::remove_file(app.data.join("initial-admin-password"));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

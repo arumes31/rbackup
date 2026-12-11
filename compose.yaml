@@ -4,10 +4,14 @@
 #   RBACKUP_KEYS_DIR=/srv/rbackup/keys
 services:
   rbackup:
+    # pin RBACKUP_IMAGE to a sha-<commit> tag or a digest in production
     image: ${RBACKUP_IMAGE:-ghcr.io/arumes31/rbackup:latest}
     build: .
     container_name: rbackup
     restart: unless-stopped
+    # the server needs no capabilities (unprivileged port, non-root user)
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     # Host network so the UI/API bind only to the private (VPN) address. If the VPN is not up
     # yet at boot the bind fails and Docker restarts the container until it is.
     network_mode: host

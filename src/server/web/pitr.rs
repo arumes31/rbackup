@@ -46,7 +46,7 @@ pub(super) async fn pitr_restore(State(app): St, u: User, Json(r): Json<PitrRest
         .map_err(|e| anyhow::anyhow!(e))?
         .map_err(|e| err(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
     if plan.engine == "postgres" {
-        if !r.target.starts_with('/') || r.target.contains("/../") || r.target == "/" {
+        if !r.target.starts_with('/') || !crate::repo::safe_path_any_sep(&r.target) || r.target == "/" {
             return Err(err(StatusCode::BAD_REQUEST, "target: an absolute directory path (new or empty)"));
         }
     } else {

@@ -14,7 +14,8 @@ fn yes() -> bool {
     true
 }
 
-pub(super) async fn copies_list(State(app): St, _u: User) -> R<Json<Value>> {
+pub(super) async fn copies_list(State(app): St, u: User) -> R<Json<Value>> {
+    let admin = u.admin().is_ok();
     let c = app.db();
     let mut out = vec![];
     let mut q = c.prepare("SELECT name, config, enabled, last_job, last_status, last_ts FROM copy_targets ORDER BY name")?;
@@ -30,7 +31,10 @@ pub(super) async fn copies_list(State(app): St, _u: User) -> R<Json<Value>> {
     })?;
     for row in rows {
         let (name, cfg, enabled, last_job, last_status, last_ts) = row?;
-        let cfg: TargetConfig = serde_json::from_str(&cfg).unwrap_or_default();
+        let mut cfg: TargetConfig = serde_json::from_str(&cfg).unwrap_or_default();
+        if !admin {
+            cfg.s3.access_key = String::new();
+        }
         out.push(json!({"name": name, "enabled": enabled, "config": cfg.masked(), "last_job": last_job, "last_status": last_status, "last_ts": last_ts}));
     }
     Ok(Json(json!(out)))

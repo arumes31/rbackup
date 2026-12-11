@@ -213,6 +213,17 @@ pub fn valid_hash(h: &str) -> bool {
     h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+/// A manifest path that cannot climb out of a restore target: no `..` component.
+pub fn safe_path(p: &str) -> bool {
+    !p.contains('\0') && !p.split('/').any(|c| c == "..")
+}
+
+/// Like [`safe_path`], also splitting on `\\` (Windows separators, and archive readers that
+/// treat them as such).
+pub fn safe_path_any_sep(p: &str) -> bool {
+    !p.contains('\0') && !p.split(['/', '\\']).any(|c| c == "..")
+}
+
 /// Host names and snapshot ids become path components: keep them boring.
 pub fn valid_name(s: &str) -> bool {
     !s.is_empty()
@@ -228,6 +239,33 @@ pub struct Repo {
     /// key of the keyed chunk ids (derived from the repo key)
     id_key: [u8; 32],
     format: AtomicU8,
+    /// held while packs are rewritten: two rewrites share the open pack and would delete it
+    rewriting: Mutex<()>,
+}
+
+/// A folder's entries; None only when it does not exist. Any other error is an error: read as
+/// "empty", an unreadable folder would make GC delete every chunk only its manifests use.
+fn read_dir_or_none(p: &Path) -> Result<Option<fs::ReadDir>> {
+    match fs::read_dir(p) {
+        Ok(rd) => Ok(Some(rd)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow::Error::from(e).context(format!("listing {}", p.display()))),
+    }
+}
+
+/// Largest chunk the agent cuts (fastcdc maximum).
+pub const MAX_CHUNK_BYTES: usize = 4 << 20;
+
+/// Decompress at most `max` bytes: an upload that expands further (a decompression bomb from a
+/// compromised agent) is refused before it can exhaust the server's memory.
+pub fn decode_limited(z: &[u8], max: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut out = vec![];
+    zstd::stream::read::Decoder::new(z)?.take(max as u64 + 1).read_to_end(&mut out)?;
+    if out.len() > max {
+        bail!("decompresses to more than {max} bytes");
+    }
+    Ok(out)
 }
 
 pub fn load_or_create_key(path: &Path) -> Result<[u8; 32]> {
@@ -289,6 +327,7 @@ impl Repo {
             packs: Mutex::new(Packs::default()),
             id_key: blake3::derive_key("rbackup 2026-12 chunk id", &key),
             format: AtomicU8::new(Format::Plain as u8),
+            rewriting: Mutex::new(()),
         };
         let format = match fs::read_to_string(root.join("format")) {
             Ok(t) => match t.trim() {
@@ -466,6 +505,7 @@ impl Repo {
     /// pack, the old pack is deleted after a sync. Returns (records dropped, bytes freed).
     /// Caller must hold the repo write lock (no uploads meanwhile).
     fn rewrite_packs(&self, keep: impl Fn(&str, Loc) -> bool) -> Result<(u64, u64)> {
+        let _one = self.rewriting.lock().unwrap_or_else(|p| p.into_inner());
         // Close the open pack so every existing pack is immutable while we work.
         self.packs().writer = None;
         let (mut dropped, mut freed) = (0u64, 0u64);
@@ -506,6 +546,7 @@ impl Repo {
     /// Move small loose chunk files into packs (repositories written before 0.5.0).
     /// Caller must hold the repo write lock. Returns the number of chunks moved.
     pub fn repack_loose(&self) -> Result<u64> {
+        let _one = self.rewriting.lock().unwrap_or_else(|p| p.into_inner());
         let mut moved = vec![];
         for e in walkdir::WalkDir::new(self.root.join("chunks")).min_depth(2).max_depth(2) {
             let e = e?;
@@ -660,7 +701,7 @@ impl Repo {
         if !valid_hash(h) {
             bail!("invalid hash");
         }
-        let plain = zstd::decode_all(compressed).context("chunk is not valid zstd")?;
+        let plain = decode_limited(compressed, MAX_CHUNK_BYTES).context("chunk is not valid zstd")?;
         if !self.id_matches(h, &plain) {
             bail!("chunk content does not match its hash");
         }
@@ -692,6 +733,24 @@ impl Repo {
             },
         };
         self.open_sealed(&data, h.as_bytes())
+    }
+
+    /// Verification of one stored chunk: Ok(None) when intact (or removed since it was listed),
+    /// Ok(Some(why)) when its stored bytes are damaged, Err when it could not be read at all:
+    /// an I/O error proves nothing about the data, so it is never a reason to delete it.
+    pub fn check_chunk(&self, h: &str) -> Result<Option<String>> {
+        let data = match fs::read(self.chunk_path(h)) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match self.packed(h) {
+                Some(l) => self.read_packed(l)?,
+                None => return Ok(None),
+            },
+            Err(e) => return Err(e.into()),
+        };
+        Ok(match self.open_chunk(h, &data) {
+            Ok(_) => None,
+            Err(e) => Some(format!("{e:#}")),
+        })
     }
 
     pub fn get_chunk(&self, h: &str) -> Result<Vec<u8>> {
@@ -740,7 +799,7 @@ impl Repo {
 
     fn area_hosts(&self, area: Area) -> Result<Vec<String>> {
         let mut v = vec![];
-        if let Ok(rd) = fs::read_dir(self.root.join(area.dir())) {
+        if let Some(rd) = read_dir_or_none(&self.root.join(area.dir()))? {
             for e in rd {
                 let e = e?;
                 if e.file_type()?.is_dir() {
@@ -755,7 +814,7 @@ impl Repo {
     fn list_manifests(&self, area: Area, host: &str) -> Result<Vec<String>> {
         let dir = self.root.join(area.dir()).join(host);
         let mut v = vec![];
-        if let Ok(rd) = fs::read_dir(dir) {
+        if let Some(rd) = read_dir_or_none(&dir)? {
             for e in rd {
                 let n = e?.file_name().to_string_lossy().into_owned();
                 if let Some(id) = n.strip_suffix(".snap") {
@@ -954,6 +1013,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn safe_paths() {
+        assert!(safe_path("/etc/a..b") && safe_path("/_db/x.sql") && safe_path("/a/..\\b"));
+        assert!(!safe_path("/a/../b") && !safe_path("/a/..") && !safe_path("/a\0b"));
+        assert!(!safe_path_any_sep("/a/..\\b") && !safe_path_any_sep("C:\\x\\..\\y"));
+        assert!(safe_path_any_sep("/C:/Users/x"));
+    }
+
+    #[test]
     fn ranges() {
         assert_eq!(parse_range("bytes=0-99", 1000), Some((0, 99)));
         assert_eq!(parse_range("bytes=900-", 1000), Some((900, 999)));
@@ -1026,10 +1093,40 @@ mod tests {
         raw[last] ^= 1;
         fs::write(&p, raw).unwrap();
         assert!(r.get_chunk(&h).is_err());
+        // verification calls that damage (a read error would be Err, never a reason to delete)
+        assert!(r.check_chunk(&h).unwrap().is_some());
         // the startup check removes it so it gets re-uploaded
         r.sync().unwrap();
         assert_eq!(r.check_recent(std::time::Duration::from_secs(3600)).unwrap(), (1, vec![h.clone()]));
         assert!(!r.has_chunk(&h));
+        assert!(r.check_chunk(&put(&r, b"intact")).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_host_folder_is_an_error_not_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        let (d, r) = repo();
+        let dir = d.path().join("repo/snapshots/web1");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(r.list_snapshots("never-backed-up").unwrap().is_empty(), "missing: empty");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = fs::read_dir(&dir).is_err(); // root reads it anyway
+        if unreadable {
+            assert!(r.list_snapshots("web1").is_err(), "GC must not take its chunks as unreferenced");
+            assert!(r.gc().is_err());
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn uploads_cannot_expand_without_bound() {
+        let (_d, r) = repo();
+        let big = vec![0u8; MAX_CHUNK_BYTES + 1];
+        let z = zstd::encode_all(&big[..], 3).unwrap(); // a few hundred bytes
+        assert!(decode_limited(&z, MAX_CHUNK_BYTES).is_err());
+        assert!(r.put_chunk(&r.chunk_ids().of(&big), &z).is_err());
+        assert_eq!(decode_limited(&z, MAX_CHUNK_BYTES + 1).unwrap().len(), big.len());
     }
 
     fn put(r: &Repo, data: &[u8]) -> String {

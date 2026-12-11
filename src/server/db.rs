@@ -78,6 +78,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
         "ignore",
         r##"TEXT NOT NULL DEFAULT '["*.tmp","*.temp","*.swp","*.swo","*~",".#*","~$*","*.part","*.crdownload",".~lock.*#"]'"##,
     ),
+    // login time: sessions end SESSION_MAX_AGE after it, however active (0 = before this column)
+    ("sessions", "created", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// Chunks found damaged and removed: agents re-read the files that used them.
