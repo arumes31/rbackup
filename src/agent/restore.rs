@@ -2,8 +2,11 @@ use super::*;
 
 pub(super) fn fetch_entries(c: &Client, job: i64) -> Result<Vec<Entry>> {
     let z = c.get(&format!("/api/agent/job/{job}/entries"))?;
-    Ok(serde_json::from_slice(&zstd::decode_all(&z[..])?)?)
+    Ok(serde_json::from_slice(&crate::repo::decode_limited(&z, MANIFEST_LIMIT)?)?)
 }
+
+/// Decompressed size cap for a manifest from the server (it accepts up to 2 GiB).
+pub(super) const MANIFEST_LIMIT: usize = 2 << 30;
 
 /// Download a file's chunks into `out`; `done` counts restored bytes for the progress.
 pub(super) fn fetch_file(
@@ -21,7 +24,7 @@ pub(super) fn fetch_file(
         if let Some(l) = limit {
             l.take(z.len());
         }
-        let data = zstd::decode_all(&z[..])?;
+        let data = crate::repo::decode_limited(&z, crate::repo::MAX_CHUNK_BYTES)?;
         if ids.of(&data) != *h {
             bail!("chunk {h} corrupt in transit");
         }
@@ -43,8 +46,18 @@ pub(super) fn fetch_file(
 
 /// Join a snapshot path below a restore target without letting it escape.
 pub fn target_path(target: &str, p: &str) -> Result<PathBuf> {
-    if p.split('/').any(|c| c == "..") {
+    // on Windows `\` separates too
+    let safe = if cfg!(windows) {
+        crate::repo::safe_path_any_sep(p)
+    } else {
+        crate::repo::safe_path(p)
+    };
+    if !safe {
         bail!("refusing path with ..: {p}");
+    }
+    // a component with a drive or root (`C:x`, `\\x`) would replace the target when joined
+    if cfg!(windows) && !target.is_empty() && plat::relative(p).split('/').any(|c| c.contains(['\\', ':'])) {
+        bail!("refusing path that is not a plain Windows file name: {p}");
     }
     Ok(if target.is_empty() {
         plat::native(p)
@@ -236,7 +249,8 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
                 if e.kind == 'l' {
                     plat::symlink(e.target.as_deref().unwrap_or(""), &tmp)?;
                 } else {
-                    let f = fs::File::create(&tmp)?;
+                    // owner-only until set_meta: a restored /etc/shadow must not be readable meanwhile
+                    let f = plat::create_mode(fs::OpenOptions::new().write(true).create_new(true), 0o600).open(&tmp)?;
                     let written = if e.sparse {
                         let mut w = fsx::SparseWriter::new(f);
                         fetch_file(c, e, &mut w, limit.as_deref(), &mut done, Some(&*live), o.ids).and_then(|_| Ok(w.finish()?))

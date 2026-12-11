@@ -24,6 +24,9 @@ spec:
     metadata:
       labels: {app: rbackup-agent}
     spec:
+      # the agent never talks to the Kubernetes API
+      automountServiceAccountToken: false
+      # images: pin a sha-<commit> tag or a digest instead of :latest in production
       tolerations:
         - operator: Exists
       priorityClassName: system-node-critical

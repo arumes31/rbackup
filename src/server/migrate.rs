@@ -307,7 +307,7 @@ mod tests {
             sign: ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]),
             events: tokio::sync::watch::channel(String::new()).0,
             shutdown: tokio::sync::watch::channel(false).0,
-            login_gate: tokio::sync::Mutex::new(()),
+            gates: Default::default(),
         })
     }
 

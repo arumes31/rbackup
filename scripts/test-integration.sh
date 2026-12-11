@@ -342,6 +342,16 @@ U=$(api POST /api/hosts/testhost/update-agent | jq .job)
 [ "$(wait_job $U)" = failed ] || { echo "FAIL: broken update was installed"; exit 1; }
 api GET /api/jobs/$U | jq -r .error | grep -q "start check" || { api GET /api/jobs/$U | jq -r .error; echo "FAIL: wrong update error"; exit 1; }
 echo "broken update refused"
+# An agent reads chunks only for its own running restore job, and asks about them only in a job.
+Z=0000000000000000000000000000000000000000000000000000000000000000
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $OLDKEY" "$S/api/agent/chunk/$Z")
+[ "$code" = 403 ] || { echo "FAIL: chunk served without a restore job ($code)"; exit 1; }
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $OLDKEY" -H 'Content-Type: application/json' -d "[\"$Z\"]" "$S/api/agent/missing")
+[ "$code" = 403 ] || { echo "FAIL: chunk lookup without a job ($code)"; exit 1; }
+curl -fsSI "$S/" | grep -qi '^x-frame-options: deny' || { echo "FAIL: security headers missing"; exit 1; }
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$S/api/logout")
+[ "$code" = 403 ] || { echo "FAIL: logout without x-rbackup header ($code)"; exit 1; }
+echo "agent scoping and headers ok"
 R=$(api POST /api/hosts/testhost/rotate-key | jq .job)
 [ "$(wait_job $R)" = success ] || { api GET /api/jobs/$R | jq -r '.error, .log'; echo "FAIL: key rotation"; exit 1; }
 code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $OLDKEY" "$S/api/agent/poll?probation=true")

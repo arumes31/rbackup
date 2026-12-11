@@ -252,7 +252,10 @@ pub(super) fn fetch_parent(c: &Client, keyed: bool) -> Result<Option<Snapshot>> 
     if z.is_empty() {
         return Ok(None);
     }
-    Ok(serde_json::from_slice(&zstd::decode_all(&z[..])?)?)
+    Ok(serde_json::from_slice(&crate::repo::decode_limited(
+        &z,
+        super::restore::MANIFEST_LIMIT,
+    )?)?)
 }
 
 /// Entries of an interrupted backup whose chunks the server still has: files with unchanged
@@ -429,8 +432,15 @@ pub(super) fn backup(c: &Client, b: &BackupJob, rep: &mut Reporter) -> Result<se
         ));
     }
 
-    let tmpdir = PathBuf::from(format!("/var/tmp/rbackup-{job}"));
-    fs::create_dir_all(&tmpdir)?;
+    // unpredictable and created fresh: another local user cannot prepare it in advance
+    let tmpdir = PathBuf::from(format!("/var/tmp/rbackup-{job}-{:016x}", rand::random::<u64>()));
+    fs::create_dir_all("/var/tmp")?;
+    {
+        let mut b = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(&tmpdir)?;
+    }
     // Staged database copies: private to the agent, and not a directory another user prepared.
     #[cfg(unix)]
     {

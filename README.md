@@ -234,9 +234,14 @@ The UI is laid out like a backup console. Views update live: the server pushes a
 - **Health:** maintenance runs, test restores, alerts, "verify now" (refused while a maintenance run is active), a forecast of when the backup disk is full (from the daily free-space samples of the last 30 days; also in the status bar below 60 days), packed chunks and damaged chunks waiting to be re-uploaded.
 - **Settings:** defaults, SMTP with a test mail, users (admin / viewer), repository key export (re-asks for the password), audit log.
 
-Viewers can browse everything but cannot download, restore or change anything. Sessions are stored
-(hashed) in SQLite and survive server restarts. Password checks run one at a time with a delay after
-each failure (about one guess per second), and a password change ends the user's other sessions.
+Viewers can browse everything but cannot download, restore or change anything; they do not see the
+SMTP account or S3 access keys. Sessions are stored (hashed) in SQLite and survive server restarts;
+they end after 12 hours idle and 7 days at most. Password checks for one user name run one at a time
+with a delay after each failure (about one guess per second per name, also for the key export), and a
+password change ends the user's other sessions. Every response carries a restrictive
+Content-Security-Policy, `X-Frame-Options: DENY`, `nosniff` and `Referrer-Policy: no-referrer`; behind
+a TLS reverse proxy that sends `X-Forwarded-Proto: https` the session cookie is marked `Secure` (set
+HSTS at the proxy).
 
 Agents run on systemd and OpenRC (e.g. Alpine) hosts, x86_64 and aarch64.
 
@@ -296,7 +301,8 @@ CI runs on GitHub-hosted runners: fmt, clippy, tests, cargo-deny, image build, e
 
 - Device nodes, sockets and FIFOs are not backed up. Extended attributes are not written by `dr-restore` and are not part of downloaded archives.
 - Hard links are stored as separate files; content is deduplicated anyway.
-- Transport is plain HTTP inside a private VPN (e.g. WireGuard), which is already encrypted and authenticated. Agents authenticate with per-host keys.
+- Transport is plain HTTP inside a private VPN (e.g. WireGuard), which is already encrypted and authenticated. Agents authenticate with per-host keys. Do not bind `RBACKUP_LISTEN` to a public address. `scripts/deploy-agent.sh` checks the downloaded agent against a SHA-256 read over SSH from the server; the UI's one-line enroll command does not (it trusts the network).
+- An agent can only fetch chunks of its own running restore job, and ask which chunks exist only while it runs a job (deduplication works across hosts, so a compromised agent can still test for chunks it can compute).
 
 ## License
 

@@ -153,7 +153,15 @@ pub(super) fn write_archive(
     w: impl std::io::Write,
 ) -> Result<()> {
     let strip = parent_of(&base).to_string();
-    let rel = |p: &str| p.strip_prefix(&strip).unwrap_or(p).trim_start_matches('/').to_string();
+    // a name that could climb out of the extraction folder (`..`, also as `\\..`) is left out
+    let rel = |p: &str| {
+        let r = p.strip_prefix(&strip).unwrap_or(p).trim_start_matches('/');
+        if crate::repo::safe_path_any_sep(r) {
+            r.to_string()
+        } else {
+            String::new()
+        }
+    };
     if zip {
         use zip::write::SimpleFileOptions;
         let mut z = zip::ZipWriter::new_stream(w);
@@ -534,10 +542,12 @@ pub(super) struct RestoreReq {
 
 pub(super) async fn restore(State(app): St, u: User, Json(r): Json<RestoreReq>) -> R<Json<Value>> {
     u.admin()?;
-    if r.paths.is_empty() || r.paths.iter().any(|p| !p.starts_with('/') || p.contains("/../")) {
+    if r.paths.is_empty() || r.paths.iter().any(|p| !p.starts_with('/') || !crate::repo::safe_path(p)) {
         return Err(err(StatusCode::BAD_REQUEST, "select absolute paths to restore"));
     }
-    if !r.target_path.is_empty() && !crate::plat::to_logical(&r.target_path).starts_with('/') {
+    if !r.target_path.is_empty()
+        && (!crate::plat::to_logical(&r.target_path).starts_with('/') || !crate::repo::safe_path_any_sep(&r.target_path))
+    {
         return Err(err(
             StatusCode::BAD_REQUEST,
             "target path must be absolute (empty = original location)",
@@ -577,6 +587,9 @@ pub(super) struct DbRestoreReq {
 
 pub(super) async fn dbrestore(State(app): St, u: User, Json(r): Json<DbRestoreReq>) -> R<Json<Value>> {
     u.admin()?;
+    if !r.container.is_empty() && !valid_name(&r.container) {
+        return Err(err(StatusCode::BAD_REQUEST, "invalid container name"));
+    }
     let per_db = r.path.ends_with(".dump") && r.path.contains("/postgres/");
     let database = if per_db && r.database.is_empty() {
         r.path.rsplit('/').next().unwrap_or("").trim_end_matches(".dump").to_string()
@@ -686,15 +699,19 @@ pub(super) async fn snap_estimate(
 /// text). None for binary files.
 pub fn preview_type(path: &str, head: &[u8]) -> Option<&'static str> {
     let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    match ext.as_str() {
-        "png" => return Some("image/png"),
-        "jpg" | "jpeg" => return Some("image/jpeg"),
-        "gif" => return Some("image/gif"),
-        "webp" => return Some("image/webp"),
-        "bmp" => return Some("image/bmp"),
-        "ico" => return Some("image/x-icon"),
-        "pdf" => return Some("application/pdf"),
-        _ => {}
+    // the extension and the file's own signature must agree
+    let (ctype, magic): (&str, &[u8]) = match ext.as_str() {
+        "png" => ("image/png", b"\x89PNG"),
+        "jpg" | "jpeg" => ("image/jpeg", b"\xff\xd8\xff"),
+        "gif" => ("image/gif", b"GIF8"),
+        "webp" => ("image/webp", b"RIFF"),
+        "bmp" => ("image/bmp", b"BM"),
+        "ico" => ("image/x-icon", b"\0\0\x01\0"),
+        "pdf" => ("application/pdf", b"%PDF-"),
+        _ => ("", b""),
+    };
+    if !ctype.is_empty() && head.starts_with(magic) && (ext != "webp" || head.get(8..12) == Some(b"WEBP")) {
+        return Some(ctype);
     }
     let sample = &head[..head.len().min(8192)];
     if sample.contains(&0) {
@@ -720,7 +737,16 @@ pub(super) async fn snap_preview(State(app): St, u: User, Path((host, id)): Path
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "file not in this restore point"))?;
     let repo = app.repo.clone();
     let path = e.path.clone();
+    // as for downloads: counted as a reader first, then GC checked
+    let reading = super::super::Reader::new(&app);
+    if app.gc_running.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance is running; try again in a few minutes",
+        ));
+    }
     let (ctype, data) = tokio::task::spawn_blocking(move || -> R<(&'static str, Vec<u8>)> {
+        let _reading = reading;
         let mut head = vec![];
         if e.size > 0 {
             crate::repo::restore_range(&repo, &e, 0, e.size.min(8192) - 1, &mut head)?;

@@ -47,7 +47,9 @@ const JS: &[(&str, &str)] = &[
     ("calendar.js", include_str!("../../../web/js/calendar.js")),
 ];
 const APP_CSS: &str = include_str!("../../../web/app.css");
+/// Idle timeout of a session (renewed by each request) and its absolute lifetime.
 const SESSION_TTL: i64 = 12 * 3600;
+const SESSION_MAX_AGE: i64 = 7 * 24 * 3600;
 static DUMMY_HASH: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| hash_password("rbackup-no-such-user").unwrap_or_default());
 
 pub fn routes() -> Router<Arc<App>> {
@@ -107,6 +109,24 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/hosts/{name}/history", get(file_history))
         .route("/api/snapshots/{host}/{id}/estimate", post(snap_estimate))
         .route("/api/snapshots/{host}/{id}/preview", get(snap_preview))
+}
+
+/// Browser hardening on every response; a handler's own stricter policy (previews) is kept.
+pub async fn security_headers(mut res: Response) -> Response {
+    let h = res.headers_mut();
+    for (k, v) in [
+        (header::X_FRAME_OPTIONS, "DENY"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        // inline styles: the UI sets style attributes; scripts only from this server
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        ),
+    ] {
+        h.entry(k).or_insert(header::HeaderValue::from_static(v));
+    }
+    res
 }
 
 async fn js_module(headers: HeaderMap, Path(name): Path<String>) -> R<Response> {
@@ -326,8 +346,11 @@ mod tests {
 
     #[test]
     fn preview_types() {
-        assert_eq!(preview_type("/a/photo.JPG", b"\xff\xd8"), Some("image/jpeg"));
-        assert_eq!(preview_type("/a/doc.pdf", b"%PDF"), Some("application/pdf"));
+        assert_eq!(preview_type("/a/photo.JPG", b"\xff\xd8\xff\xe0"), Some("image/jpeg"));
+        assert_eq!(preview_type("/a/doc.pdf", b"%PDF-1.7"), Some("application/pdf"));
+        // a type is only claimed when the content agrees
+        assert_eq!(preview_type("/a/fake.pdf", b"<html>"), Some("text/plain; charset=utf-8"));
+        assert_eq!(preview_type("/a/fake.png", b"\x7fELF\0"), None);
         assert_eq!(
             preview_type("/etc/nginx.conf", b"server { listen 80; }"),
             Some("text/plain; charset=utf-8")

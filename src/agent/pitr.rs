@@ -94,6 +94,8 @@ fn ensure(ctrs: &[db::Ctr], d: &DbInfo) -> Result<()> {
     let _ = db::run(&["docker", "rm", "-f", &name]);
     let dir = spool(&c.name);
     fs::create_dir_all(&dir)?;
+    // raw logs hold database contents: the state directory stays owner-only
+    plat::set_mode(Path::new(STATE_DIR), 0o700)?;
     let s = |x: &str| x.to_string();
     let mut a = vec![
         s("docker"),
@@ -408,7 +410,7 @@ fn restore_mysql(
     rep.log(format!("dump loaded; replaying binlogs from {first} position {pos}"));
     let (user, pw) = db::mysql_login(ctr);
     let stop = stop_time(time, "%Y-%m-%d %H:%M:%S")?;
-    let tmp = format!("/tmp/rbackup-binlog-{job}");
+    let tmp = format!("/tmp/rbackup-binlog-{job}-{:016x}", rand::random::<u64>());
     let mut replayed = 0;
     let mut todo: Vec<&Entry> = logs.iter().collect();
     todo.sort_by(|a, b| a.path.cmp(&b.path));
@@ -419,7 +421,7 @@ fn restore_mysql(
         }
         // into the container first: the decoder needs a seekable file
         let mut cp = std::process::Command::new("docker")
-            .args(["exec", "-i", target, "sh", "-c", "cat > \"$1\"", "sh", &tmp])
+            .args(["exec", "-i", target, "sh", "-c", "set -C; cat > \"$1\"", "sh", &tmp])
             .stdin(Stdio::piped())
             .spawn()?;
         let mut stdin = cp.stdin.take().context("no stdin")?;

@@ -143,7 +143,9 @@ impl Backend {
                 fs::create_dir_all(dir)?;
                 let tmp = dir.join(format!(".tmp-{}", rand::random::<u64>()));
                 let r = (|| {
-                    let mut f = std::io::BufWriter::new(fs::File::create(&tmp)?);
+                    // an export is unencrypted backup data: owner-only
+                    let f = crate::plat::create_mode(fs::OpenOptions::new().write(true).create_new(true), 0o600).open(&tmp)?;
+                    let mut f = std::io::BufWriter::new(f);
                     write(&mut f)?;
                     f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
                     fs::rename(&tmp, &dst)?;
@@ -394,7 +396,7 @@ mod tests {
             sign: ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]),
             events: tokio::sync::watch::channel(String::new()).0,
             shutdown: tokio::sync::watch::channel(false).0,
-            login_gate: tokio::sync::Mutex::new(()),
+            gates: Default::default(),
         })
     }
 
