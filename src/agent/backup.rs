@@ -436,6 +436,7 @@ pub(super) fn backup(c: &Client, b: &BackupJob, rep: &mut Reporter) -> Result<se
     let tmpdir = PathBuf::from(format!("/var/tmp/rbackup-{job}-{:016x}", rand::random::<u64>()));
     fs::create_dir_all("/var/tmp")?;
     {
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut b = fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
