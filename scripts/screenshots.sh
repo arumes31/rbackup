@@ -93,5 +93,5 @@ here=$(cd "$(dirname "$0")/.." && (pwd -W 2>/dev/null || pwd))
 mkdir -p "$here/assets/screenshots"
 docker run --rm --network $NET --ipc=host -v "$here/tests/ui:/src:ro" -v "$here/assets/screenshots:/out" \
   -e BASE_URL=http://$P-server:8470 -e OUT=/out \
-  mcr.microsoft.com/playwright:v1.64.1-noble sh -c 'cp -r /src /ui && cd /ui && npm ci --silent --no-audit --no-fund && npx playwright test -c screenshots.config.js'
+  mcr.microsoft.com/playwright:v1.65.2-noble sh -c 'cp -r /src /ui && cd /ui && npm ci --silent --no-audit --no-fund && npx playwright test -c screenshots.config.js'
 echo "screenshots in assets/screenshots"
