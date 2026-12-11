@@ -4,7 +4,7 @@ use super::{App, R, St, db, err, sched, select_entries};
 use crate::repo::{Entry, valid_name};
 use anyhow::Result;
 use argon2::Argon2;
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use axum::Json;
 use axum::Router;
 use axum::body::Body;

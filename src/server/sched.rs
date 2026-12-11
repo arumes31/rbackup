@@ -465,7 +465,7 @@ fn run_maintenance(app: &Arc<App>, job: i64, full_verify: bool, test_restore: bo
     } else {
         db::setting(&app.db(), "verify_percent").parse().unwrap_or(5)
     };
-    chunks.shuffle(&mut rand::thread_rng());
+    chunks.shuffle(&mut rand::rng());
     let n = (chunks.len() * pct).div_ceil(100);
     let mut damaged = vec![];
     for h in chunks.iter().take(n) {
@@ -605,7 +605,7 @@ pub fn test_restore_snapshot(app: &Arc<App>, host: &str, id: &str) -> Result<Str
         .iter()
         .filter(|e| e.kind == 'f' && e.size > 0 && !e.path.starts_with("/_db/"))
         .collect();
-    files.shuffle(&mut rand::thread_rng());
+    files.shuffle(&mut rand::rng());
     let mut n = 0;
     for e in files.iter().take(25) {
         crate::repo::restore_file(&app.repo, e, &mut std::io::sink())?;
