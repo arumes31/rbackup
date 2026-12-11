@@ -1,6 +1,6 @@
 # Minifies the web UI (embedded into the binary); the repo keeps the readable sources.
 # Build stages run on the build machine (BUILDPLATFORM); only the final stage is per target.
-FROM --platform=$BUILDPLATFORM node:24-alpine AS web
+FROM --platform=$BUILDPLATFORM node:25-alpine AS web
 WORKDIR /web
 COPY web ./
 RUN npm install -g --silent esbuild@0.28.2 && esbuild js/*.js app.css --minify --outdir=. --allow-overwrite --log-level=warning
@@ -20,7 +20,7 @@ RUN cargo zigbuild --locked --release --target x86_64-unknown-linux-musl --targe
     cp target/aarch64-unknown-linux-musl/release/rbackup /out/arm64/ && \
     cp target/x86_64-pc-windows-gnu/release/rbackup.exe /out/
 
-FROM alpine:3.22
+FROM alpine:3.25
 # set by BuildKit: amd64 or arm64
 ARG TARGETARCH
 LABEL org.opencontainers.image.title="rbackup" \
