@@ -282,7 +282,7 @@ impl Uploader {
         let mut chunks = vec![];
         let mut hasher = blake3::Hasher::new();
         let mut size = 0u64;
-        for ch in fastcdc::v2020::StreamCDC::new(r, MIN_CHUNK, AVG_CHUNK, MAX_CHUNK) {
+        for ch in fastcdc::v2020::StreamCDC::new(r, MIN_CHUNK as usize, AVG_CHUNK as usize, MAX_CHUNK as usize) {
             let ch = ch.map_err(|e| anyhow!("read: {e:?}"))?;
             hasher.update(&ch.data);
             size += ch.data.len() as u64;
@@ -297,7 +297,7 @@ impl Uploader {
     /// which dominates the cost of many small files, so files up to IN_MEMORY are read whole.
     pub fn bytes(&mut self, data: &[u8]) -> Result<(Vec<String>, String, u64)> {
         let mut chunks = vec![];
-        for c in fastcdc::v2020::FastCDC::new(data, MIN_CHUNK, AVG_CHUNK, MAX_CHUNK) {
+        for c in fastcdc::v2020::FastCDC::new(data, MIN_CHUNK as usize, AVG_CHUNK as usize, MAX_CHUNK as usize) {
             let part = &data[c.offset..c.offset + c.length];
             let h = self.ids.of(part);
             self.add(&h, part.to_vec())?;

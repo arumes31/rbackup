@@ -57,17 +57,14 @@ impl FromRequestParts<Arc<App>> for User {
 }
 
 pub fn hash_password(p: &str) -> Result<String> {
-    let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
     Ok(Argon2::default()
-        .hash_password(p.as_bytes(), &salt)
+        .hash_password(p.as_bytes())
         .map_err(|e| anyhow::anyhow!("{e}"))?
         .to_string())
 }
 
 pub(super) fn verify_password(p: &str, h: &str) -> bool {
-    PasswordHash::new(h)
-        .map(|ph| Argon2::default().verify_password(p.as_bytes(), &ph).is_ok())
-        .unwrap_or(false)
+    Argon2::default().verify_password(p.as_bytes(), h).is_ok()
 }
 
 /// First start: create `admin` with a random password, written to <data>/initial-admin-password.

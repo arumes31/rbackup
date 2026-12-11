@@ -12,6 +12,10 @@ updates:
     groups:
       cargo-dependencies:
         patterns: ["*"]
+    ignore:
+      # walkdir 3 is a rewrite with its own Metadata type and weaker platform support; agents stay on 2
+      - dependency-name: walkdir
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: npm
     directory: /tests/ui

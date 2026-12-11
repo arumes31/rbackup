@@ -16,7 +16,6 @@
 use anyhow::{Context, Result, anyhow, bail};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -271,7 +270,7 @@ pub fn decode_limited(z: &[u8], max: usize) -> Result<Vec<u8>> {
 pub fn load_or_create_key(path: &Path) -> Result<[u8; 32]> {
     if !path.exists() {
         let mut k = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut k);
+        rand::fill(&mut k);
         if let Some(p) = path.parent() {
             fs::create_dir_all(p)?;
         }
@@ -577,10 +576,10 @@ impl Repo {
 
     fn seal(&self, plain: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
         let mut nonce = [0u8; 24];
-        rand::thread_rng().fill_bytes(&mut nonce);
+        rand::fill(&mut nonce);
         let ct = self
             .cipher
-            .encrypt(XNonce::from_slice(&nonce), Payload { msg: plain, aad })
+            .encrypt(&XNonce::from(nonce), Payload { msg: plain, aad })
             .map_err(|_| anyhow!("encrypt failed"))?;
         let mut out = Vec::with_capacity(4 + 24 + ct.len());
         out.extend_from_slice(MAGIC);
@@ -594,7 +593,10 @@ impl Repo {
             bail!("bad object header");
         }
         self.cipher
-            .decrypt(XNonce::from_slice(&data[4..28]), Payload { msg: &data[28..], aad })
+            .decrypt(
+                &XNonce::try_from(&data[4..28]).map_err(|_| anyhow!("bad nonce"))?,
+                Payload { msg: &data[28..], aad },
+            )
             .map_err(|_| anyhow!("decrypt/authentication failed"))
     }
 
