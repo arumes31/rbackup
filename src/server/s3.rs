@@ -119,7 +119,7 @@ impl S3 {
             .split_once("://")
             // host[:port] only: no user info, query or fragment that would change where requests go
             .filter(|(s, a)| {
-                (*s == "http" || *s == "https") && !a.is_empty() && a.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+                (*s == "http" || *s == "https") && !a.is_empty() && a.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b))
             })
             .ok_or_else(|| anyhow!("S3 endpoint must be http(s)://host[:port]"))?;
         if cfg.bucket.is_empty() || cfg.access_key.is_empty() || cfg.secret_key.is_empty() {
@@ -446,5 +446,6 @@ mod tests {
         assert!(S3::new(cfg("http://user@169.254.169.254", true)).is_err());
         assert!(S3::new(cfg("http://x?y", true)).is_err());
         assert!(S3::new(cfg("http://[::1]:9000", true)).is_ok());
+        assert!(S3::new(cfg("http://my_minio:9000", true)).is_ok());
     }
 }

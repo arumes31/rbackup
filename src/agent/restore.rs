@@ -114,6 +114,9 @@ pub(super) fn set_meta(path: &Path, e: &Entry, symlink: bool, keep_owner: bool, 
             }
         }
         failed = fsx::write_xattrs(path, &e.xattrs);
+    } else if !symlink && e.kind == 'f' {
+        // created owner-only during the download: the usual default once complete
+        let _ = plat::set_mode(path, 0o644);
     }
     if symlink {
         return failed;

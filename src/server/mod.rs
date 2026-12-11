@@ -914,7 +914,7 @@ async fn agent_snapshot(State(app): St, headers: HeaderMap, Path(id): Path<i64>,
         // lock and point-in-time ordering use these)
         let now = db::now();
         s.finished = now;
-        s.started = s.started.clamp(dispatched, now);
+        s.started = s.started.clamp(dispatched.min(now), now); // min: the server clock may step back
         // An agent that ignored the chunk id key (too old) would commit unkeyed ids.
         if s.keyed != app2.repo.chunk_ids().keyed() {
             return Err(err(
