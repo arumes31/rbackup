@@ -114,9 +114,6 @@ pub(super) fn set_meta(path: &Path, e: &Entry, symlink: bool, keep_owner: bool, 
             }
         }
         failed = fsx::write_xattrs(path, &e.xattrs);
-    } else if !symlink && e.kind == 'f' {
-        // created owner-only during the download: the usual default (umask) once complete
-        let _ = plat::set_mode(path, plat::default_file_mode());
     }
     if symlink {
         return failed;
@@ -252,8 +249,12 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
                 if e.kind == 'l' {
                     plat::symlink(e.target.as_deref().unwrap_or(""), &tmp)?;
                 } else {
-                    // owner-only until set_meta: a restored /etc/shadow must not be readable meanwhile
-                    let f = plat::create_mode(fs::OpenOptions::new().write(true).create_new(true), 0o600).open(&tmp)?;
+                    // The default permissions (umask, default ACLs) are kept for restores without
+                    // metadata, but the content stays owner-only until complete: a restored
+                    // /etc/shadow must not be readable meanwhile. The file is still empty here.
+                    let f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+                    let default_perm = f.metadata()?.permissions();
+                    plat::set_mode(&tmp, 0o600)?;
                     let written = if e.sparse {
                         let mut w = fsx::SparseWriter::new(f);
                         fetch_file(c, e, &mut w, limit.as_deref(), &mut done, Some(&*live), o.ids).and_then(|_| Ok(w.finish()?))
@@ -267,6 +268,9 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
                             let _ = fs::remove_file(&tmp);
                             return Err(err);
                         }
+                    }
+                    if o.no_meta {
+                        fs::set_permissions(&tmp, default_perm)?;
                     }
                 }
                 xattr_failed += set_meta(&tmp, e, e.kind == 'l', !o.no_meta, o.strip_acls);

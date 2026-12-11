@@ -890,8 +890,10 @@ async fn agent_snapshot(State(app): St, headers: HeaderMap, Path(id): Path<i64>,
     if kind != "backup" && kind != "pitr" {
         return Err(err(StatusCode::BAD_REQUEST, "not a backup job"));
     }
-    let permit = app.gates.snapshot.clone().acquire_owned().await.map_err(anyhow::Error::from)?;
+    // only hosts with a running backup get here, so bodies in flight are few; the permit bounds
+    // parsing and is not held while a slow agent is still sending
     let body = agent_body(body, SNAPSHOT_BODY_LIMIT).await?;
+    let permit = app.gates.snapshot.clone().acquire_owned().await.map_err(anyhow::Error::from)?;
     // the job may have ended while the body was arriving
     running_job(&app, &host, id)?;
     let dispatched: i64 = app
@@ -1109,6 +1111,8 @@ async fn agent_finish(State(app): St, headers: HeaderMap, Path(id): Path<i64>, b
     // read after authentication: a backup with many warnings sends several MiB
     let f: Finish =
         serde_json::from_slice(&agent_body(body, CHUNK_BODY_LIMIT).await?).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    // the job may have ended (and another started) while the body was arriving
+    running_job(&app, &host, id)?;
     let subject = {
         let c = app.db();
         let (cancel, prev): (i64, String) =

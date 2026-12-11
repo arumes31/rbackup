@@ -153,20 +153,17 @@ pub(super) fn write_archive(
     w: impl std::io::Write,
 ) -> Result<()> {
     let strip = parent_of(&base).to_string();
-    // a name that could climb out of the extraction folder (`..`, also as `\\..`) is left out
-    let rel = |p: &str| {
+    let rel = |p: &str| -> Result<String> {
         let r = p.strip_prefix(&strip).unwrap_or(p).trim_start_matches('/');
-        if crate::repo::safe_path_any_sep(r) {
-            r.to_string()
-        } else {
-            String::new()
-        }
+        // a name that could climb out of the extraction folder fails the archive, not silently
+        anyhow::ensure!(crate::repo::safe_path_any_sep(r), "unsafe name for an archive: {p:?}");
+        Ok(r.to_string())
     };
     if zip {
         use zip::write::SimpleFileOptions;
         let mut z = zip::ZipWriter::new_stream(w);
         for e in &entries {
-            let name = rel(&e.path);
+            let name = rel(&e.path)?;
             if name.is_empty() {
                 continue;
             }
@@ -193,7 +190,7 @@ pub(super) fn write_archive(
     } else {
         let mut t = tar::Builder::new(zstd::Encoder::new(w, 3)?.auto_finish());
         for e in &entries {
-            let name = rel(&e.path);
+            let name = rel(&e.path)?;
             if name.is_empty() {
                 continue;
             }
@@ -546,7 +543,8 @@ pub(super) async fn restore(State(app): St, u: User, Json(r): Json<RestoreReq>) 
         return Err(err(StatusCode::BAD_REQUEST, "select absolute paths to restore"));
     }
     if !r.target_path.is_empty()
-        && (!crate::plat::to_logical(&r.target_path).starts_with('/') || !crate::repo::safe_path_any_sep(&r.target_path))
+        && (!(crate::plat::to_logical(&r.target_path).starts_with('/') || r.target_path.starts_with("\\\\"))
+            || !crate::repo::safe_path_any_sep(&r.target_path))
     {
         return Err(err(
             StatusCode::BAD_REQUEST,
@@ -587,7 +585,13 @@ pub(super) struct DbRestoreReq {
 
 pub(super) async fn dbrestore(State(app): St, u: User, Json(r): Json<DbRestoreReq>) -> R<Json<Value>> {
     u.admin()?;
-    if !r.container.is_empty() && !valid_name(&r.container) {
+    // Docker's own rule for names ([a-zA-Z0-9][a-zA-Z0-9_.-]*), which allows more than 64 chars
+    let docker_name = |s: &str| {
+        s.len() <= 255
+            && s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    };
+    if !r.container.is_empty() && !docker_name(&r.container) {
         return Err(err(StatusCode::BAD_REQUEST, "invalid container name"));
     }
     let per_db = r.path.ends_with(".dump") && r.path.contains("/postgres/");
