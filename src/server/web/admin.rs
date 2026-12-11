@@ -163,11 +163,17 @@ pub(super) const SETTING_KEYS: &[&str] = &[
     "smtp_tls",
 ];
 
-pub(super) async fn settings_get(State(app): St, _u: User) -> R<Json<Value>> {
+pub(super) async fn settings_get(State(app): St, u: User) -> R<Json<Value>> {
     let c = app.db();
     let mut m = serde_json::Map::new();
+    let admin = u.admin().is_ok();
     for k in SETTING_KEYS {
-        let v = db::setting(&c, k);
+        // the mail account is the admins' business
+        let v = if !admin && k.starts_with("smtp_") && *k != "smtp_port" && *k != "smtp_tls" {
+            String::new()
+        } else {
+            db::setting(&c, k)
+        };
         m.insert(
             k.to_string(),
             json!(if *k == "smtp_pass" && !v.is_empty() {
@@ -200,7 +206,8 @@ pub(super) async fn settings_put(State(app): St, u: User, Json(v): Json<HashMap<
             "verify_percent" | "min_free_gb" | "warn_free_gb" | "smtp_port" => val.parse::<u32>().is_err(),
             "default_excludes" => serde_json::from_str::<Vec<String>>(val).is_err(),
             "smtp_tls" => !["starttls", "tls", "none"].contains(&val.as_str()),
-            _ => false,
+            // line breaks would inject SMTP commands or mail headers
+            _ => k.starts_with("smtp_") && val.contains(['\r', '\n', '\0']),
         };
         if bad {
             return Err(err(StatusCode::BAD_REQUEST, format!("invalid value for {k}")));
@@ -232,10 +239,17 @@ pub(super) struct KeyReq {
 /// Repository key export for disaster recovery; re-asks the password.
 pub(super) async fn key_export(State(app): St, u: User, Json(k): Json<KeyReq>) -> R<Json<Value>> {
     u.admin()?;
-    let h: String = app
+    // same throttling as a login: a stolen session must not guess the password quickly
+    let _gate = login_gate(&app, &u.name).await?;
+    let (ok, row) = check_password(&app, &u.name, &k.password).await?;
+    // and the password was not changed while it was being checked
+    let current: Option<String> = app
         .db()
-        .query_row("SELECT hash FROM users WHERE name=?1", [&u.name], |r| r.get(0))?;
-    if !verify_password(&k.password, &h) {
+        .query_row("SELECT hash FROM users WHERE name=?1", [&u.name], |r| r.get(0))
+        .optional()?;
+    if !ok || current != row.map(|r| r.0) {
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        db::audit(&app.db(), &u.name, "key-export-failed", "");
         return Err(err(StatusCode::FORBIDDEN, "wrong password"));
     }
     let path = std::env::var("RBACKUP_KEY")

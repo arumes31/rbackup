@@ -117,10 +117,16 @@ impl S3 {
         let url = cfg.endpoint.trim().trim_end_matches('/');
         let (scheme, authority) = url
             .split_once("://")
-            .filter(|(s, a)| (*s == "http" || *s == "https") && !a.is_empty() && !a.contains('/'))
+            // host[:port] only: no user info, query or fragment that would change where requests go
+            .filter(|(s, a)| {
+                (*s == "http" || *s == "https") && !a.is_empty() && a.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b))
+            })
             .ok_or_else(|| anyhow!("S3 endpoint must be http(s)://host[:port]"))?;
         if cfg.bucket.is_empty() || cfg.access_key.is_empty() || cfg.secret_key.is_empty() {
             bail!("S3 needs a bucket, an access key and a secret key");
+        }
+        if !crate::repo::valid_name(&cfg.bucket) || !crate::repo::safe_path(&cfg.prefix) {
+            bail!("S3 bucket: letters, digits, '.', '-', '_'; prefix: no '..'");
         }
         let host = if cfg.path_style {
             authority.to_string()
@@ -437,5 +443,9 @@ mod tests {
         assert_eq!(s.path("format"), "/x/format");
         assert!(S3::new(cfg("ftp://x", true)).is_err());
         assert!(S3::new(cfg("http://x/path", true)).is_err());
+        assert!(S3::new(cfg("http://user@169.254.169.254", true)).is_err());
+        assert!(S3::new(cfg("http://x?y", true)).is_err());
+        assert!(S3::new(cfg("http://[::1]:9000", true)).is_ok());
+        assert!(S3::new(cfg("http://my_minio:9000", true)).is_ok());
     }
 }

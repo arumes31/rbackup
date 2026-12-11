@@ -478,7 +478,8 @@ pub fn dump_cmd(db: &DbInfo, ctrs: &[Ctr], tcp: bool, pitr: bool) -> Result<Vec<
 pub fn valid_db_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 63 * 2 + 1
-        && !s.starts_with(['-', '.'])
+        // each part becomes its own argument (`schema.table` -> -n schema -t table)
+        && s.split('.').all(|p| !p.is_empty() && !p.starts_with('-'))
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
 }
 
@@ -718,6 +719,7 @@ crond"
     fn per_database_args() {
         assert!(valid_db_name("immich") && valid_db_name("public.assets") && valid_db_name("app_2"));
         assert!(!valid_db_name("-c") && !valid_db_name("a b") && !valid_db_name("") && !valid_db_name("x;y"));
+        assert!(!valid_db_name("public.-t") && !valid_db_name(".a") && !valid_db_name("a."));
         let p = Ctr {
             name: "pg".into(),
             ..ctr("postgres:16", &[("POSTGRES_USER", "app"), ("POSTGRES_PASSWORD", "pw")], &[])

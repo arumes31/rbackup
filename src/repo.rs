@@ -213,6 +213,17 @@ pub fn valid_hash(h: &str) -> bool {
     h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+/// A manifest path that cannot climb out of a restore target: no `..` component.
+pub fn safe_path(p: &str) -> bool {
+    !p.contains('\0') && !p.split('/').any(|c| c == "..")
+}
+
+/// Like [`safe_path`], also splitting on `\\` (Windows separators, and archive readers that
+/// treat them as such).
+pub fn safe_path_any_sep(p: &str) -> bool {
+    !p.contains('\0') && !p.split(['/', '\\']).any(|c| c == "..")
+}
+
 /// Host names and snapshot ids become path components: keep them boring.
 pub fn valid_name(s: &str) -> bool {
     !s.is_empty()
@@ -1000,6 +1011,14 @@ pub fn parse_range(h: &str, size: u64) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn safe_paths() {
+        assert!(safe_path("/etc/a..b") && safe_path("/_db/x.sql") && safe_path("/a/..\\b"));
+        assert!(!safe_path("/a/../b") && !safe_path("/a/..") && !safe_path("/a\0b"));
+        assert!(!safe_path_any_sep("/a/..\\b") && !safe_path_any_sep("C:\\x\\..\\y"));
+        assert!(safe_path_any_sep("/C:/Users/x"));
+    }
 
     #[test]
     fn ranges() {
