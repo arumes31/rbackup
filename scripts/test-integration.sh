@@ -243,7 +243,10 @@ sleep 2; T=$(date +%s); sleep 2
 docker exec $P-pg psql -U app -d app -qc "INSERT INTO pit VALUES (2); DROP TABLE pit;"
 docker exec $P-mdb mariadb -uroot -pmdbpw -e "INSERT INTO shop.pit VALUES (2); DROP DATABASE shop;"
 sleep 1
-U=$(capi POST /api/hosts/testhost/pitr/upload | docker exec -i $P-cli jq .job)
+# enabling PITR queues a scheduled upload at once: wait until it is done (409 meanwhile)
+U=""
+for i in $(seq 90); do r=$(capi POST /api/hosts/testhost/pitr/upload 2>/dev/null) && U=$(echo "$r" | docker exec -i $P-cli jq .job) && break; sleep 2; done
+[ -n "$U" ] || { echo "FAIL: log upload could not be queued"; exit 1; }
 [ "$(wait_done $U)" = success ] || { job_field $U '.error, .log' | tail -20; echo "FAIL: log upload"; exit 1; }
 capi GET /api/hosts/testhost/pitr | docker exec -i $P-cli jq -e 'length == 2' >/dev/null || { echo "FAIL: log ranges"; exit 1; }
 # PostgreSQL: a data directory that recovers until T, started in a fresh container
