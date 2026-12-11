@@ -158,7 +158,7 @@ fn https(headers: &HeaderMap) -> bool {
 /// (password right, the user's (hash, role)). Argon2 checks run a few at a time (CPU); unknown
 /// users cost a hash check too, so response times do not reveal which names exist.
 pub(super) async fn check_password(app: &Arc<App>, user: &str, pass: &str) -> R<(bool, Option<(String, String)>)> {
-    let Ok(_cpu) = tokio::time::timeout(std::time::Duration::from_secs(5), app.gates.argon.acquire()).await else {
+    let Ok(Ok(cpu)) = tokio::time::timeout(std::time::Duration::from_secs(5), app.gates.argon.clone().acquire_owned()).await else {
         return Err(err(StatusCode::TOO_MANY_REQUESTS, "too many login attempts, try again shortly"));
     };
     let row: Option<(String, String)> = app
@@ -166,11 +166,15 @@ pub(super) async fn check_password(app: &Arc<App>, user: &str, pass: &str) -> R<
         .query_row("SELECT hash, role FROM users WHERE name=?1", [user], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     let (pass, hash) = (pass.to_string(), row.as_ref().map(|r| r.0.clone()));
-    let ok = tokio::task::spawn_blocking(move || match hash {
-        Some(h) => verify_password(&pass, &h),
-        None => {
-            verify_password(&pass, &DUMMY_HASH);
-            false
+    // the permit lives as long as the hash check, also when the client disconnects
+    let ok = tokio::task::spawn_blocking(move || {
+        let _cpu = cpu;
+        match hash {
+            Some(h) => verify_password(&pass, &h),
+            None => {
+                verify_password(&pass, &DUMMY_HASH);
+                false
+            }
         }
     })
     .await

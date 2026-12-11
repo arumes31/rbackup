@@ -125,7 +125,7 @@ impl S3 {
         if cfg.bucket.is_empty() || cfg.access_key.is_empty() || cfg.secret_key.is_empty() {
             bail!("S3 needs a bucket, an access key and a secret key");
         }
-        if !crate::repo::valid_name(&cfg.bucket) || !crate::repo::safe_path_any_sep(&cfg.prefix) {
+        if !crate::repo::valid_name(&cfg.bucket) || !crate::repo::safe_path(&cfg.prefix) {
             bail!("S3 bucket: letters, digits, '.', '-', '_'; prefix: no '..'");
         }
         let host = if cfg.path_style {

@@ -234,9 +234,10 @@ The UI is laid out like a backup console. Views update live: the server pushes a
 - **Health:** maintenance runs, test restores, alerts, "verify now" (refused while a maintenance run is active), a forecast of when the backup disk is full (from the daily free-space samples of the last 30 days; also in the status bar below 60 days), packed chunks and damaged chunks waiting to be re-uploaded.
 - **Settings:** defaults, SMTP with a test mail, users (admin / viewer), repository key export (re-asks for the password), audit log.
 
-Viewers can browse everything but cannot download, restore or change anything; they do not see the
+Viewers can browse everything but cannot download, preview, restore or change anything; they do not see the
 SMTP account or S3 access keys. Sessions are stored (hashed) in SQLite and survive server restarts;
-they end after 12 hours idle and 7 days at most. Password checks for one user name run one at a time
+a login lasts 12 hours (the browser cookie's lifetime); on the server a session also ends after 12
+hours without requests. Password checks for one user name run one at a time
 with a delay after each failure (about one guess per second per name, also for the key export), and a
 password change ends the user's other sessions. Every response carries a restrictive
 Content-Security-Policy, `X-Frame-Options: DENY`, `nosniff` and `Referrer-Policy: no-referrer`; behind

@@ -140,6 +140,23 @@ pub fn set_mode(p: &Path, mode: u32) -> io::Result<()> {
     fs::set_permissions(p, perm)
 }
 
+/// Mode a new file gets by default (0666 less the process umask, read from /proc on Linux;
+/// 0644 where it cannot be read).
+#[cfg(unix)]
+pub fn default_file_mode() -> u32 {
+    let umask = fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("Umask:").map(|v| v.trim().to_string())))
+        .and_then(|v| u32::from_str_radix(&v, 8).ok())
+        .unwrap_or(0o022);
+    0o666 & !umask
+}
+
+#[cfg(windows)]
+pub fn default_file_mode() -> u32 {
+    0o644
+}
+
 /// Creation mode of a new file (before the umask); Windows: inherited ACLs instead.
 #[cfg(unix)]
 pub fn create_mode(o: &mut OpenOptions, mode: u32) -> &mut OpenOptions {

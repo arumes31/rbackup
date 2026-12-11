@@ -69,11 +69,11 @@ pub struct Gates {
     /// a flood against one name does not lock out the others.
     pub login: Vec<tokio::sync::Mutex<()>>,
     /// Argon2 checks at once (CPU).
-    pub argon: tokio::sync::Semaphore,
+    pub argon: Arc<tokio::sync::Semaphore>,
     /// Chunk batches buffered at once (each up to CHUNK_BODY_LIMIT).
-    pub chunks: tokio::sync::Semaphore,
+    pub chunks: Arc<tokio::sync::Semaphore>,
     /// Manifests parsed at once (each may expand to SNAPSHOT_JSON_LIMIT).
-    pub snapshot: tokio::sync::Semaphore,
+    pub snapshot: Arc<tokio::sync::Semaphore>,
     /// Chunks a running restore job may read: (job id, chunk ids), a few recent jobs.
     pub chunk_scope: Mutex<Vec<(i64, Arc<HashSet<String>>)>>,
 }
@@ -82,9 +82,9 @@ impl Default for Gates {
     fn default() -> Self {
         Gates {
             login: (0..64).map(|_| tokio::sync::Mutex::new(())).collect(),
-            argon: tokio::sync::Semaphore::new(4),
-            chunks: tokio::sync::Semaphore::new(8),
-            snapshot: tokio::sync::Semaphore::new(1),
+            argon: Arc::new(tokio::sync::Semaphore::new(4)),
+            chunks: Arc::new(tokio::sync::Semaphore::new(8)),
+            snapshot: Arc::new(tokio::sync::Semaphore::new(1)),
             chunk_scope: Mutex::new(vec![]),
         }
     }
@@ -795,14 +795,17 @@ pub fn parse_batch(body: &[u8]) -> Result<Vec<(String, &[u8])>> {
 /// Read a request body only after the agent authenticated (a stranger must not make the server
 /// buffer hundreds of MiB).
 async fn agent_body(body: Body, limit: usize) -> R<Bytes> {
-    axum::body::to_bytes(body, limit)
+    // a stalled upload must not hold its permit forever (agents give up after 600 s themselves)
+    tokio::time::timeout(std::time::Duration::from_secs(660), axum::body::to_bytes(body, limit))
         .await
+        .map_err(|_| err(StatusCode::REQUEST_TIMEOUT, "upload too slow"))?
         .map_err(|e| err(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()))
 }
 
 async fn agent_put_chunks(State(app): St, headers: HeaderMap, body: Body) -> R<StatusCode> {
     let host = agent_host(&app, &headers)?;
-    let _permit = app.gates.chunks.acquire().await.map_err(anyhow::Error::from)?;
+    // owned: released when the blocking work below ends, not when a client disconnects
+    let permit = app.gates.chunks.clone().acquire_owned().await.map_err(anyhow::Error::from)?;
     let body = agent_body(body, CHUNK_BODY_LIMIT).await?;
     // Uploads are a sign of life: one huge file can take longer than the stale-job limit.
     app.db().execute(
@@ -821,6 +824,7 @@ async fn agent_put_chunks(State(app): St, headers: HeaderMap, body: Body) -> R<S
     }
     let repo = app.repo.clone();
     let written = tokio::task::spawn_blocking(move || -> Result<u64> {
+        let _permit = permit;
         let mut n = 0;
         for (h, z) in parse_batch(&body)? {
             n += repo.put_chunk(&h, z)?;
@@ -886,7 +890,7 @@ async fn agent_snapshot(State(app): St, headers: HeaderMap, Path(id): Path<i64>,
     if kind != "backup" && kind != "pitr" {
         return Err(err(StatusCode::BAD_REQUEST, "not a backup job"));
     }
-    let _permit = app.gates.snapshot.acquire().await.map_err(anyhow::Error::from)?;
+    let permit = app.gates.snapshot.clone().acquire_owned().await.map_err(anyhow::Error::from)?;
     let body = agent_body(body, SNAPSHOT_BODY_LIMIT).await?;
     // the job may have ended while the body was arriving
     running_job(&app, &host, id)?;
@@ -896,6 +900,7 @@ async fn agent_snapshot(State(app): St, headers: HeaderMap, Path(id): Path<i64>,
     let host2 = host.clone();
     let app2 = app.clone();
     tokio::task::spawn_blocking(move || -> R<()> {
+        let _permit = permit;
         // streamed, bounded JSON: a small body cannot expand without bound
         let json = std::io::Read::take(
             zstd::stream::read::Decoder::new(&body[..]).map_err(anyhow::Error::from)?,
@@ -1089,14 +1094,21 @@ fn chunk_scope(app: &Arc<App>, host: &str) -> R<Arc<HashSet<String>>> {
     let p: serde_json::Value = serde_json::from_str(&p).unwrap_or_default();
     let set: Arc<HashSet<String>> = Arc::new(job_entries(app, &kind, &p)?.into_iter().flat_map(|e| e.chunks).collect());
     let mut c = app.gates.chunk_scope.lock().unwrap_or_else(|p| p.into_inner());
+    // shortcut: parallel first requests of a job each build the set; restores fetch one chunk at a time
+    if let Some((_, s)) = c.iter().find(|(j, _)| *j == id) {
+        return Ok(s.clone());
+    }
     c.insert(0, (id, set.clone()));
     c.truncate(8);
     Ok(set)
 }
 
-async fn agent_finish(State(app): St, headers: HeaderMap, Path(id): Path<i64>, axum::Json(f): axum::Json<Finish>) -> R<StatusCode> {
+async fn agent_finish(State(app): St, headers: HeaderMap, Path(id): Path<i64>, body: Body) -> R<StatusCode> {
     let host = agent_host(&app, &headers)?;
     let (kind, _) = running_job(&app, &host, id)?;
+    // read after authentication: a backup with many warnings sends several MiB
+    let f: Finish =
+        serde_json::from_slice(&agent_body(body, CHUNK_BODY_LIMIT).await?).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let subject = {
         let c = app.db();
         let (cancel, prev): (i64, String) =
