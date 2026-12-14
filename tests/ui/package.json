@@ -9,7 +9,7 @@
     "lint": "cd ../.. && tests/ui/node_modules/.bin/eslint web/js"
   },
   "devDependencies": {
-    "@playwright/test": "1.65.2",
+    "@playwright/test": "1.66.0",
     "eslint": "10.16.0"
   }
 }
