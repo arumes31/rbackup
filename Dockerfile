@@ -1,6 +1,6 @@
 # Minifies the web UI (embedded into the binary); the repo keeps the readable sources.
 # Build stages run on the build machine (BUILDPLATFORM); only the final stage is per target.
-FROM --platform=$BUILDPLATFORM node:25-alpine AS web
+FROM --platform=$BUILDPLATFORM node:26-alpine AS web
 WORKDIR /web
 COPY web ./
 RUN npm install -g --silent esbuild@0.28.2 && esbuild js/*.js app.css --minify --outdir=. --allow-overwrite --log-level=warning
