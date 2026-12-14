@@ -1,12 +1,12 @@
 # Minifies the web UI (embedded into the binary); the repo keeps the readable sources.
 # Build stages run on the build machine (BUILDPLATFORM); only the final stage is per target.
-FROM --platform=$BUILDPLATFORM node:25-alpine AS web
+FROM --platform=$BUILDPLATFORM node:26-alpine AS web
 WORKDIR /web
 COPY web ./
 RUN npm install -g --silent esbuild@0.28.2 && esbuild js/*.js app.css --minify --outdir=. --allow-overwrite --log-level=warning
 
 # Builds static musl binaries for x86_64 and aarch64 (server and agent on both).
-FROM --platform=$BUILDPLATFORM ghcr.io/rust-cross/cargo-zigbuild:latest@sha256:3abe26afb5537ea225c223c6790c1bf056271ef51ea52d2c4e343c569c8f129a AS build
+FROM --platform=$BUILDPLATFORM ghcr.io/rust-cross/cargo-zigbuild:latest@sha256:ea4ead607c097ff56803a672b2c6516ae231fa104fe75002b21c44865e4756b5 AS build
 WORKDIR /src
 COPY rust-toolchain.toml ./
 RUN rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnu
