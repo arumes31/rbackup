@@ -1,17 +1,24 @@
 """Encode the README tour from existing synthetic fixture screenshots.
 
-Requirements: Python 3, Pillow, and DejaVu Sans. No service is started.
+Run from the repository root: python .github/assets/build-screenshot-tour.py
+Requires Python 3, Pillow, and the regular and bold DejaVu Sans TTFs. The
+Debian/Ubuntu font directory is the default; set RBACKUP_TOUR_FONT_DIR to the
+folder containing both fonts if they are installed elsewhere. No service is started.
 """
+from os import environ
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 P=ROOT.parent
 def slideshow(n,name,shots,title,palette):
  from PIL import Image,ImageDraw,ImageFont
  d=P/n/'.github/assets';d.mkdir(parents=True,exist_ok=True)
- font='/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf';bold='/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'
+ font_dir=Path(environ.get('RBACKUP_TOUR_FONT_DIR','/usr/share/fonts/truetype/dejavu'))
+ font=font_dir/'DejaVuSans.ttf';bold=font_dir/'DejaVuSans-Bold.ttf'
  frames=[]
  for i,(path,caption) in enumerate(shots,1):
-  orig=Image.open(P/n/path).convert('RGB');orig.thumbnail((1160,625))
+  with Image.open(P/n/path) as source:
+   orig=source.convert('RGB')
+  orig.thumbnail((1160,625))
   frame=Image.new('RGB',(1200,768),palette[0]); frame.paste(orig,((1200-orig.width)//2,65+(626-orig.height)//2))
   p=ImageDraw.Draw(frame); p.text((25,15),title,font=ImageFont.truetype(bold,28),fill=palette[1])
   p.text((25,715),f'{i} / {len(shots)}  ·  {caption}',font=ImageFont.truetype(font,24),fill=palette[1])
