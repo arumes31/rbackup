@@ -107,9 +107,7 @@ fn dr_restore(repo: &str, key: &str, host: &str, snap: &str, path: &str, target:
                     if let Some(p) = dst.parent() {
                         std::fs::create_dir_all(p)?;
                     }
-                    let mut f = std::fs::File::create(&dst)?;
-                    repo::restore_file(&r, e, &mut f)?;
-                    plat::set_mode(&dst, e.mode)?;
+                    restore_regular_file_atomic(&dst, e.mode, |f| repo::restore_file(&r, e, f))?;
                     n += 1;
                 }
                 _ => {}
@@ -126,4 +124,58 @@ fn dr_restore(repo: &str, key: &str, host: &str, snap: &str, path: &str, target:
         bail!("{errors} errors");
     }
     Ok(())
+}
+
+
+// Stage next to the destination and atomically replace its directory entry. Never
+// open the final name for writing: it may already be a local file link.
+fn restore_regular_file_atomic(
+    dst: &Path,
+    mode: u32,
+    write: impl FnOnce(&mut std::fs::File) -> Result<()>,
+) -> Result<()> {
+    let parent = dst.parent().context("missing restore directory")?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    write(temp.as_file_mut())?;
+    plat::set_file_mode(temp.as_file(), mode)?;
+    temp.as_file().sync_all()?;
+    temp.persist(dst).map_err(|error| error.error)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod dr_restore_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn regular_restore_replaces_only_the_destination_entry() {
+        use std::{io::Write, os::unix::fs::PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let other = root.path().join("other-operator-file");
+        let dst = root.path().join("restore-result");
+        std::fs::write(&other, "unchanged").unwrap();
+        std::os::unix::fs::symlink(&other, &dst).unwrap();
+        restore_regular_file_atomic(&dst, 0o640, |f| Ok(f.write_all(b"restored")?)).unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"unchanged");
+        assert!(!dst.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"restored");
+        assert_eq!(dst.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+    }
+
+    #[test]
+    fn interrupted_regular_restore_preserves_previous_file() {
+        use std::io::Write;
+        let root = tempfile::tempdir().unwrap();
+        let dst = root.path().join("restore-result");
+        std::fs::write(&dst, "previous complete copy").unwrap();
+        let result = restore_regular_file_atomic(&dst, 0o600, |f| {
+            f.write_all(b"incomplete")?;
+            bail!("synthetic restore error");
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"previous complete copy");
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
 }
