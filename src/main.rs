@@ -126,14 +126,9 @@ fn dr_restore(repo: &str, key: &str, host: &str, snap: &str, path: &str, target:
     Ok(())
 }
 
-
 // Stage next to the destination and atomically replace its directory entry. Never
 // open the final name for writing: it may already be a local file link.
-fn restore_regular_file_atomic(
-    dst: &Path,
-    mode: u32,
-    write: impl FnOnce(&mut std::fs::File) -> Result<()>,
-) -> Result<()> {
+fn restore_regular_file_atomic(dst: &Path, mode: u32, write: impl FnOnce(&mut std::fs::File) -> Result<()>) -> Result<()> {
     let parent = dst.parent().context("missing restore directory")?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     write(temp.as_file_mut())?;
