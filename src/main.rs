@@ -2,6 +2,7 @@ mod agent;
 mod clock;
 mod plat;
 mod proto;
+mod recovery_check;
 mod repo;
 mod server;
 
@@ -17,6 +18,7 @@ const USAGE: &str = "rbackup <command>
   check                          start check of the agent (config + one authenticated poll)
   version
 Disaster recovery (reads the repo directly, no server needed):
+  dr-check-dumps <repo> <keyfile> <host> <snapshot> <dump-path>...
   dr-list <repo> <keyfile> [host]
   dr-restore <repo> <keyfile> <host> <snapshot> <path> <target-dir>";
 
@@ -31,6 +33,24 @@ fn main() -> Result<()> {
         "check" => agent::check(),
         "version" => {
             println!("{}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        "dr-check-dumps" => {
+            if args.len() < 6 {
+                bail!("{USAGE}");
+            }
+            let key = repo::parse_key(&std::fs::read_to_string(a(2)).context("read key file")?)?;
+            let repo = repo::Repo::open_read_only(Path::new(a(1)), key)?;
+            let warnings = recovery_check::check_dumps(&repo, a(3), a(4), &args[5..])?;
+            if warnings > 0 {
+                eprintln!("Snapshot recorded {warnings} warning(s); inspect the backup job before sign-off.");
+            }
+            println!(
+                "{} expected DB dump(s) verified in {}/{}; no database import performed",
+                args.len() - 5,
+                a(3),
+                a(4)
+            );
             Ok(())
         }
         "dr-list" => dr_list(a(1), a(2), a(3)),
