@@ -140,6 +140,20 @@ pub fn set_mode(p: &Path, mode: u32) -> io::Result<()> {
     fs::set_permissions(p, perm)
 }
 
+/// Apply mode bits through an already opened file, not by resolving its name again.
+#[cfg(unix)]
+pub fn set_file_mode(f: &File, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    f.set_permissions(fs::Permissions::from_mode(mode))
+}
+
+#[cfg(windows)]
+pub fn set_file_mode(f: &File, mode: u32) -> io::Result<()> {
+    let mut perm = f.metadata()?.permissions();
+    perm.set_readonly(mode & 0o222 == 0);
+    f.set_permissions(perm)
+}
+
 /// Creation mode of a new file (before the umask); Windows: inherited ACLs instead.
 #[cfg(unix)]
 pub fn create_mode(o: &mut OpenOptions, mode: u32) -> &mut OpenOptions {
