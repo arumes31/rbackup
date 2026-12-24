@@ -95,7 +95,7 @@ mod tests {
     #[test]
     fn checks_named_dumps_in_the_selected_snapshot_only() {
         let temp = tempfile::tempdir().unwrap();
-        let key = [7; 32];
+        let key: [u8; 32] = rand::random();
         let repository = Repo::open(temp.path(), key).unwrap();
         let first = entry(&repository, DUMP, b"test archive content");
         let second = entry(&repository, SECOND, b"test SQL content");
@@ -129,7 +129,7 @@ mod tests {
     #[test]
     fn refuses_wrong_hash_size_or_missing_chunk() {
         let temp = tempfile::tempdir().unwrap();
-        let repository = Repo::open(temp.path(), [7; 32]).unwrap();
+        let repository = Repo::open(temp.path(), rand::random::<[u8; 32]>()).unwrap();
         let good = entry(&repository, DUMP, b"test archive content");
         for (wanted, change) in [("content hash mismatch", 0), ("recorded size", 1), ("verify expected dump", 2)] {
             let mut dump = good.clone();
@@ -154,7 +154,7 @@ mod tests {
     #[test]
     fn read_only_check_leaves_a_pack_tail_untouched() {
         let temp = tempfile::tempdir().unwrap();
-        let key = [7; 32];
+        let key: [u8; 32] = rand::random();
         let repository = Repo::open(temp.path(), key).unwrap();
         let dump = entry(&repository, DUMP, b"test archive content");
         repository
