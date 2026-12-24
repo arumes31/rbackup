@@ -28,7 +28,10 @@ LABEL org.opencontainers.image.title="rbackup" \
       org.opencontainers.image.description="Deduplicating backup server with web UI and host agents" \
       org.opencontainers.image.licenses="MIT"
 COPY LICENSE THIRD_PARTY_LICENSES.html /usr/share/licenses/rbackup/
-RUN apk upgrade --no-cache && adduser -D -H -u 10001 rbackup && mkdir -p /data /usr/local/share/rbackup && chown rbackup /data
+# Require the fixed BusyBox family on both release architectures (CVE-2026-124747).
+RUN apk upgrade --no-cache \
+ && apk add --no-cache --upgrade 'busybox>=1.38.0-r13' 'busybox-binsh>=1.38.0-r13' 'ssl_client>=1.38.0-r13' \
+ && adduser -D -H -u 10001 rbackup && mkdir -p /data /usr/local/share/rbackup && chown rbackup /data
 COPY --from=build /out/${TARGETARCH}/rbackup /usr/local/bin/rbackup
 # agent binaries for both architectures (self-update and deploy), whatever the server runs on
 COPY --from=build /out/amd64/rbackup /usr/local/share/rbackup/rbackup-x86_64
