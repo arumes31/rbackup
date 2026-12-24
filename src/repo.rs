@@ -313,13 +313,29 @@ fn write_file(path: &Path, data: &[u8], durable: bool, mode: u32) -> Result<()> 
 
 impl Repo {
     pub fn open(root: &Path, key: [u8; 32]) -> Result<Repo> {
-        fs::create_dir_all(root.join("chunks"))?;
-        fs::create_dir_all(root.join("snapshots"))?;
-        fs::create_dir_all(root.join("packs"))?;
-        let fresh = !root.join("format").exists()
-            && fs::read_dir(root.join("snapshots"))?.next().is_none()
-            && fs::read_dir(root.join("chunks"))?.next().is_none()
-            && fs::read_dir(root.join("packs"))?.next().is_none();
+        Self::open_impl(root, key, true)
+    }
+
+    /// Open an existing recovery copy without creating directories or repairing pack files.
+    pub fn open_read_only(root: &Path, key: [u8; 32]) -> Result<Repo> {
+        Self::open_impl(root, key, false)
+    }
+
+    fn open_impl(root: &Path, key: [u8; 32], writable: bool) -> Result<Repo> {
+        let fresh = if writable {
+            fs::create_dir_all(root.join("chunks"))?;
+            fs::create_dir_all(root.join("snapshots"))?;
+            fs::create_dir_all(root.join("packs"))?;
+            !root.join("format").exists()
+                && fs::read_dir(root.join("snapshots"))?.next().is_none()
+                && fs::read_dir(root.join("chunks"))?.next().is_none()
+                && fs::read_dir(root.join("packs"))?.next().is_none()
+        } else {
+            if !fs::metadata(root.join("snapshots"))?.is_dir() {
+                bail!("not an rbackup repository");
+            }
+            false
+        };
         let r = Repo {
             root: root.to_path_buf(),
             cipher: XChaCha20Poly1305::new(&key.into()),
@@ -335,16 +351,18 @@ impl Repo {
                 "1to2" => Format::Migrating,
                 other => bail!("unknown repository format {other:?} (written by a newer version?)"),
             },
+            Err(e) if !writable && e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             Err(_) if fresh => Format::Keyed,
             Err(_) => Format::Plain,
         };
         if fresh {
             r.set_format(format)?;
         } else {
-            // read-only copies (disaster recovery) must open without writing
             r.format.store(format as u8, Ordering::SeqCst);
         }
-        r.load_packs()?;
+        if writable || root.join("packs").try_exists()? {
+            r.load_packs(writable)?;
+        }
         Ok(r)
     }
 
@@ -437,11 +455,11 @@ impl Repo {
         Ok(out)
     }
 
-    fn load_packs(&self) -> Result<()> {
+    fn load_packs(&self, repair: bool) -> Result<()> {
         let mut index = HashMap::new();
         let ids = self.pack_ids()?;
         for id in &ids {
-            for (h, loc) in self.scan_pack(*id, true)? {
+            for (h, loc) in self.scan_pack(*id, repair)? {
                 if let Some(k) = key_of(&h) {
                     index.insert(k, loc);
                 }
