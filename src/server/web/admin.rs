@@ -239,19 +239,7 @@ pub(super) struct KeyReq {
 /// Repository key export for disaster recovery; re-asks the password.
 pub(super) async fn key_export(State(app): St, u: User, Json(k): Json<KeyReq>) -> R<Json<Value>> {
     u.admin()?;
-    // same throttling as a login: a stolen session must not guess the password quickly
-    let _gate = login_gate(&app, &u.name).await?;
-    let (ok, row) = check_password(&app, &u.name, &k.password).await?;
-    // and the password was not changed while it was being checked
-    let current: Option<String> = app
-        .db()
-        .query_row("SELECT hash FROM users WHERE name=?1", [&u.name], |r| r.get(0))
-        .optional()?;
-    if !ok || current != row.map(|r| r.0) {
-        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-        db::audit(&app.db(), &u.name, "key-export-failed", "");
-        return Err(err(StatusCode::FORBIDDEN, "wrong password"));
-    }
+    confirm_password(&app, &u, &k.password, "key-export").await?;
     let path = std::env::var("RBACKUP_KEY")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| app.data.join("keys/repo.key"));

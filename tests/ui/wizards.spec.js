@@ -108,14 +108,29 @@ test("history filters and a read-only viewer", async ({ page }) => {
   await expect(page.getByRole("row", { name: /File restore/ }).first()).toBeVisible();
 
   const viewer = "viewer" + Date.now(); // unique: the test may run again against the same server
-  const r = await page.request.post("/api/users", {
-    headers: { "x-rbackup": "1" },
-    data: { name: viewer, password: "viewer-pass-123", role: "viewer" },
-  });
-  expect(r.status()).toBeLessThan(300);
+  // the session alone is not enough to change accounts
+  const headers = { "x-rbackup": "1" };
+  const user = { name: viewer, password: "viewer-pass-123", role: "viewer" };
+  expect((await page.request.post("/api/users", { headers, data: user })).status()).toBe(403);
+  const own = { password: "another-pass-123", current_password: "wrong" };
+  expect((await page.request.put("/api/users/admin", { headers, data: own })).status()).toBe(403);
+  expect((await page.request.delete("/api/users/nobody", { headers, data: { current_password: "wrong" } })).status()).toBe(403);
+  await page.goto("/#/settings/users");
+  await page.getByLabel("Your current password").fill(ADMIN.pass);
+  await page.getByLabel("User name").fill(viewer);
+  await page.getByLabel("Password", { exact: true }).fill(user.password);
+  await page.getByRole("button", { name: "Add user" }).click();
+  await expect(page.getByRole("row", { name: new RegExp(viewer) })).toBeVisible();
   await page.getByRole("button", { name: "Log out" }).click();
   await login(page, { user: viewer, pass: "viewer-pass-123" });
   await page.getByRole("row", { name: /testhost/ }).click();
   await expect(page.getByRole("button", { name: "Start", exact: true })).toBeDisabled();
   await expect(page.getByRole("button", { name: "Add host" })).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Log out" }).click();
+  await login(page);
+  await page.goto("/#/settings/users");
+  await page.getByLabel("Your current password").fill(ADMIN.pass);
+  await page.getByRole("row", { name: new RegExp(viewer) }).getByRole("button", { name: "Delete user" }).click();
+  await expect(page.getByRole("row", { name: new RegExp(viewer) })).toHaveCount(0);
 });

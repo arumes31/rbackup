@@ -229,17 +229,20 @@ function copyDialog(c) {
 }
 
 export async function settingsUsers() {
-  const pw = el("input", { type: "password", autocomplete: "new-password", minlength: 10, "aria-label": "New password" });
-  const own = el("div", { class: "panel" }, el("b", {}, `Change my password (${S.ME.user})`), el("div", { class: "row", style: "margin-top:8px" }, pw,
-    el("button", { onclick: () => act(() => api("PUT", "/api/users/" + enc(S.ME.user), { password: pw.value }), "Password changed") }, "Change")));
+  const cur = el("input", { type: "password", autocomplete: "current-password", placeholder: "your current password", "aria-label": "Your current password" });
+  const pw = el("input", { type: "password", autocomplete: "new-password", minlength: 10, placeholder: "new password (min 10)", "aria-label": "New password" });
+  const own = el("div", {},
+    el("div", { class: "panel" }, el("b", {}, "Confirm with your current password"), el("div", { class: "row", style: "margin-top:8px" }, cur, el("span", { class: "muted" }, "Every change on this page needs it."))),
+    el("div", { class: "panel" }, el("b", {}, `Change my password (${S.ME.user})`), el("div", { class: "row", style: "margin-top:8px" }, pw,
+      el("button", { onclick: () => act(() => api("PUT", "/api/users/" + enc(S.ME.user), { password: pw.value, current_password: cur.value }), "Password changed").then(() => { cur.value = pw.value = ""; }) }, "Change"))));
   if (!isAdmin()) return own;
   const users = await api("GET", "/api/users");
   const n = el("input", { placeholder: "name", "aria-label": "User name" }), p = el("input", { type: "password", placeholder: "password (min 10)", autocomplete: "new-password", "aria-label": "Password" });
   const r = el("select", { "aria-label": "Role" }, el("option", { value: "viewer" }, "viewer (read-only)"), el("option", { value: "admin" }, "admin"));
   return el("div", {}, own,
     el("div", { class: "panel", style: "padding:0" }, grid(users, [["User", (u) => el("span", { class: "nm" }, icon("user"), u.name)], ["Role", (u) => u.role],
-      ["", (u) => (u.name !== S.ME.user ? el("button", { class: "icon", title: "Delete user", "aria-label": "Delete user", onclick: () => act(() => api("DELETE", "/api/users/" + enc(u.name)), "Deleted").then(() => pageSettings("users")) }, icon("trash")) : null)]], {})),
-    el("div", { class: "panel row" }, n, p, r, el("button", { onclick: () => act(() => api("POST", "/api/users", { name: n.value, password: p.value, role: r.value }), "User added").then(() => pageSettings("users")) }, "Add user")));
+      ["", (u) => (u.name !== S.ME.user ? el("button", { class: "icon", title: "Delete user", "aria-label": "Delete user", onclick: () => act(() => api("DELETE", "/api/users/" + enc(u.name), { current_password: cur.value }), "Deleted").then(() => pageSettings("users")) }, icon("trash")) : null)]], {})),
+    el("div", { class: "panel row" }, n, p, r, el("button", { onclick: () => act(() => api("POST", "/api/users", { name: n.value, password: p.value, role: r.value, current_password: cur.value }), "User added").then(() => pageSettings("users")) }, "Add user")));
 }
 
 export function settingsKey() {
