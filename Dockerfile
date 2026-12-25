@@ -1,12 +1,12 @@
 # Minifies the web UI (embedded into the binary); the repo keeps the readable sources.
 # Build stages run on the build machine (BUILDPLATFORM); only the final stage is per target.
-FROM --platform=$BUILDPLATFORM node:26-alpine AS web
+FROM --platform=$BUILDPLATFORM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS web
 WORKDIR /web
 COPY web ./
 RUN npm install -g --silent esbuild@0.28.2 && esbuild js/*.js app.css --minify --outdir=. --allow-overwrite --log-level=warning
 
 # Builds static musl binaries for x86_64 and aarch64 (server and agent on both).
-FROM --platform=$BUILDPLATFORM ghcr.io/rust-cross/cargo-zigbuild:latest@sha256:ea4ead607c097ff56803a672b2c6516ae231fa104fe75002b21c44865e4756b5 AS build
+FROM --platform=$BUILDPLATFORM ghcr.io/rust-cross/cargo-zigbuild:0.25.1@sha256:e98041d7748fa23021dc2ceabd710cf86548bdec7e934da7cc6c152f15566e69 AS build
 WORKDIR /src
 COPY rust-toolchain.toml ./
 RUN rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnu
@@ -20,7 +20,7 @@ RUN cargo zigbuild --locked --release --target x86_64-unknown-linux-musl --targe
     cp target/aarch64-unknown-linux-musl/release/rbackup /out/arm64/ && \
     cp target/x86_64-pc-windows-gnu/release/rbackup.exe /out/
 
-FROM alpine:3.25
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 # set by BuildKit: amd64 or arm64
 ARG TARGETARCH
 LABEL org.opencontainers.image.title="rbackup" \

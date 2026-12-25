@@ -1,7 +1,5 @@
-# Data (repo + SQLite) and the key live in separate host directories; set them in .env:
-#   RBACKUP_LISTEN=<private address>:8470
-#   RBACKUP_DATA_DIR=/srv/rbackup/data
-#   RBACKUP_KEYS_DIR=/srv/rbackup/keys
+# Data (repo + SQLite) and the key live in separate host directories; set them in .env
+# (copy .env.example).
 services:
   rbackup:
     # pin RBACKUP_IMAGE to a sha-<commit> tag or a digest in production
