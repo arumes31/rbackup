@@ -310,10 +310,21 @@ fn restore_pg(
     drop(ar); // a failed unpack ends the download (broken pipe)
     feeder.join().map_err(|_| anyhow!("download thread panicked"))??;
     unpacked.context("unpacking the base backup")?;
+    // The base comes from the database container. Links are normal in it (tablespaces), but one
+    // under a name used below would lead root's reads and writes out of the data directory.
+    for name in ["PG_VERSION", "postgresql.auto.conf", "recovery.signal"] {
+        if dir.join(name).symlink_metadata().is_ok_and(|m| !m.is_file()) {
+            bail!("the base backup holds {name} as something other than a file: not used");
+        }
+    }
     let owner = fs::metadata(dir.join("PG_VERSION")).context("the base backup has no PG_VERSION")?;
     let (_, uid, gid, _) = plat::unix_meta(&owner);
+    // always a new folder: the base may hold one, left over from an earlier restore or planted
     let wal = dir.join("pitr_wal");
-    fs::create_dir_all(&wal)?;
+    if wal.symlink_metadata().is_ok() {
+        fs::remove_dir_all(&wal)?;
+    }
+    fs::create_dir(&wal)?;
     let mut bytes = 0u64;
     for (i, e) in logs.iter().enumerate() {
         let name = e.path.rsplit('/').next().unwrap_or_default();

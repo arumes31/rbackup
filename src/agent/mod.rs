@@ -420,6 +420,110 @@ CREATE TABLE t (x int);"
         assert_eq!(plat::open_regular(&dir.join(".last")).unwrap().1.len(), 13);
     }
 
+    /// A server with one restore job of these files; `on_chunk` runs before each chunk is sent.
+    #[cfg(unix)]
+    fn serve(files: Vec<(Entry, Vec<u8>)>, on_chunk: impl Fn() + Send + 'static) -> Client {
+        use std::io::BufRead;
+        let (mut entries, mut chunks) = (vec![], HashMap::new());
+        for (mut e, data) in files {
+            let h = crate::repo::hash_hex(&data);
+            (e.size, e.chunks) = (data.len() as u64, vec![h.clone()]);
+            chunks.insert(h, zstd::encode_all(&data[..], 1).unwrap());
+            entries.push(e);
+        }
+        let entries = zstd::encode_all(&serde_json::to_vec(&entries).unwrap()[..], 1).unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+                let (mut req, mut len) = (String::new(), 0);
+                r.read_line(&mut req).unwrap();
+                loop {
+                    let mut h = String::new();
+                    r.read_line(&mut h).unwrap();
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    if h.trim().is_empty() {
+                        break;
+                    }
+                }
+                std::io::copy(&mut r.take(len), &mut std::io::sink()).unwrap();
+                let path = req.split(' ').nth(1).unwrap();
+                let body = if path.ends_with("/entries") {
+                    &entries[..]
+                } else if let Some((_, h)) = path.split_once("/chunk/") {
+                    on_chunk();
+                    &chunks[h][..]
+                } else {
+                    br#"{"cancel":false}"#
+                };
+                write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+                s.write_all(body).unwrap();
+            }
+        });
+        Client::new(&url, "key")
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_base_backup_cannot_lead_out_of_the_data_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let (file, folder) = (d.path().join("host-file"), d.path().join("host-folder"));
+        fs::write(&file, "host").unwrap();
+        fs::create_dir(&folder).unwrap();
+        let (_, uid, gid, _) = plat::unix_meta(&fs::metadata(d.path()).unwrap());
+        let segment = "000000010000000000000001";
+        for (i, (link, to, usable)) in [
+            ("PG_VERSION", &file, false),
+            ("postgresql.auto.conf", &file, false),
+            ("recovery.signal", &file, false),
+            ("pitr_wal", &folder, true),
+            (format!("pitr_wal/{segment}").as_str(), &file, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut t = tar::Builder::new(vec![]);
+            let mut h = tar::Header::new_gnu();
+            h.set_mode(0o600);
+            h.set_uid(uid.into());
+            h.set_gid(gid.into());
+            if link != "PG_VERSION" {
+                h.set_size(3);
+                t.append_data(&mut h.clone(), "PG_VERSION", &b"17\n"[..]).unwrap();
+            }
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            t.append_link(&mut h, link, to).unwrap();
+            let e = |p: &str| file_entry(p.into(), 0, vec![], String::new(), 0);
+            let mut files = vec![
+                (e("/_db/pg/pitr-base.tar"), t.into_inner().unwrap()),
+                (e(&format!("/_pitr/pg/postgres/{segment}")), b"wal".to_vec()),
+            ];
+            files.iter_mut().for_each(|(e, _)| e.hash = None);
+            let c = serve(files, || ());
+            let target = d.path().join(format!("data{i}"));
+            let r = pitr::restore(
+                &c,
+                1,
+                "postgres",
+                target.to_str().unwrap(),
+                1_700_000_000,
+                ChunkIds::Plain,
+                &mut Reporter::new(&c, 1),
+            );
+            assert_eq!(r.is_ok(), usable, "{link}: {r:?}");
+            assert_eq!(fs::read(&file).unwrap(), b"host", "{link}");
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), 0, "{link}");
+            if usable {
+                assert_eq!(fs::read(target.join("pitr_wal").join(segment)).unwrap(), b"wal");
+            }
+        }
+    }
+
     #[test]
     fn target_paths() {
         assert_eq!(target_path("", "/etc/x").unwrap(), PathBuf::from("/etc/x"));
