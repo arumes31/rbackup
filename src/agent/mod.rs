@@ -614,6 +614,24 @@ CREATE TABLE t (x int);"
     }
 
     #[test]
+    #[cfg(windows)]
+    fn junctions_are_not_followed() {
+        let d = tempfile::tempdir().unwrap();
+        let (real, link) = (d.path().join("real"), d.path().join("link"));
+        fs::create_dir(&real).unwrap();
+        // a junction, unlike a symlink, needs no privilege
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .status();
+        assert!(made.unwrap().success());
+        assert!(!through_symlink("", &real.join("f")));
+        assert!(through_symlink("", &link.join("f")));
+        assert!(prepare_target(link.to_str().unwrap()).is_err());
+    }
+
+    #[test]
     fn target_paths() {
         assert_eq!(target_path("", "/etc/x").unwrap(), PathBuf::from("/etc/x"));
         assert_eq!(target_path("/restore", "/etc/x").unwrap(), PathBuf::from("/restore/etc/x"));

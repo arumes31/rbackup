@@ -82,7 +82,8 @@ pub fn through_symlink(target: &str, dst: &Path) -> bool {
 }
 
 /// `p` with the links on the way resolved; None when one of them is not owned by root, also one
-/// reached through a root-owned link (/srv/app -> /home/alice/current -> /etc).
+/// reached through a root-owned link (/srv/app -> /home/alice/current -> /etc). On Windows None for
+/// any link or junction: their owner is not known here.
 fn trusted_path(p: &Path, depth: u8) -> Option<PathBuf> {
     if depth > 40 {
         return None; // a loop, or deeper than the kernel follows: refuse
@@ -98,7 +99,7 @@ fn trusted_path(p: &Path, depth: u8) -> Option<PathBuf> {
         if let Ok(m) = out.symlink_metadata()
             && m.file_type().is_symlink()
         {
-            if plat::unix_meta(&m).1 != 0 {
+            if cfg!(windows) || plat::unix_meta(&m).1 != 0 {
                 return None;
             }
             out = trusted_path(&parent.join(fs::read_link(&out).ok()?), depth + 1)?;
