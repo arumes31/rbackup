@@ -17,18 +17,21 @@ Stop-ScheduledTask -TaskName rbackup-agent -ErrorAction SilentlyContinue
 Get-Process rbackup -ErrorAction SilentlyContinue | Stop-Process -Force
 Copy-Item $Exe (Join-Path $dir 'rbackup.exe') -Force
 $bin = Join-Path $dir 'rbackup.exe'
-# Owner and permissions of $path back to the default (inherited), then the same for what is inside:
-# top down, so that nobody can add to a folder that is already done, and never through a link.
-function Reset-Permission([string]$path, [string[]]$grant) {
+# Administrators own $path and what is inside. With $sddl these are its only permissions, set in one
+# step so that existing files are never readable in between; what is inside inherits them. Top down,
+# so that nobody can add to a folder that is already done, and never through a link.
+function Reset-Permission([string]$path, [string]$sddl) {
     $item = Get-Item -LiteralPath $path -Force
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$path is a link: remove it, then run this again" }
-    icacls $path /setowner '*S-1-5-32-544' /Q | Out-Null
+    takeown /F $path /A | Out-Null
     if ($LASTEXITCODE) { throw "taking over $path failed" }
-    icacls $path /reset /Q | Out-Null
-    if ($LASTEXITCODE) { throw "resetting permissions on $path failed" }
-    if ($grant) {
-        icacls $path /inheritance:r /grant:r $grant /Q | Out-Null
-        if ($LASTEXITCODE) { throw "setting permissions on $path failed" }
+    if ($sddl) {
+        $acl = New-Object Security.AccessControl.DirectorySecurity
+        $acl.SetSecurityDescriptorSddlForm($sddl, 'Access')
+        Set-Acl -LiteralPath $path -AclObject $acl
+    } else {
+        icacls $path /reset /Q | Out-Null
+        if ($LASTEXITCODE) { throw "resetting permissions on $path failed" }
     }
     if ($item.PSIsContainer) { Get-ChildItem -LiteralPath $path -Force | ForEach-Object { Reset-Permission $_.FullName } }
 }
@@ -36,7 +39,7 @@ function Reset-Permission([string]$path, [string[]]$grant) {
 # this folder before the first install)
 $data = 'C:\ProgramData\rbackup'
 New-Item -ItemType Directory -Force $data | Out-Null
-Reset-Permission $data '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F'
+Reset-Permission $data 'D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
 if ($Server) {
     & $bin enroll $Server $Token
     if ($LASTEXITCODE) { throw 'enroll failed' }
