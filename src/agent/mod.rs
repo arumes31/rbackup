@@ -43,7 +43,7 @@ pub const STATE_DIR: &str = "/var/lib/rbackup";
 #[cfg(windows)]
 pub const STATE_DIR: &str = "C:/ProgramData/rbackup/state";
 
-/// Backups should not slow down the services on the host: lowest CPU and idle I/O priority,
+/// Backups should not slow down the services on the host: low CPU and lowest best-effort I/O priority,
 /// inherited by every thread and child process (systemd sets the same; OpenRC does not).
 fn lower_priority() {
     // SAFETY: plain syscalls on the calling process; failures only leave the default priority.

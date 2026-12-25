@@ -43,6 +43,12 @@ The numbers below are the versions that `Cargo.toml` and `rbackup version` had, 
 ### Security
 
 - Restores to the original location refuse symlinks that do not belong to root, and `dr-restore` refuses symlinks below its target.
+- Backups read each file through one open handle and never follow a link that replaced it.
+- Restores hold the checked folder open and set owner, mode and attributes on the open file. A new target folder is readable by the agent only, and a target that another user prepared in a shared folder such as `/var/tmp` is refused.
+- Windows: restores to the original location refuse links and junctions, database copies are staged in the protected folder, and the installer takes over an existing data folder.
+- Point-in-time recovery no longer trusts links in the log spool or in a base backup.
+- MySQL and MariaDB dumps are loaded with client commands turned off (`--binary-mode`).
+- The server closes its database folder to other local users at every start.
 - Agents can fetch only the chunks of their own running restore job, and look up chunks only during a job.
 - Limits for request bodies, uploads and decompression; login delay per user name.
 - Security headers on every response, and `Secure` cookies behind an HTTPS proxy.
