@@ -10,7 +10,7 @@ Before every backup the agent detects databases running natively or in Docker an
 |---|---|
 | PostgreSQL (incl. Immich) | `pg_dumpall --clean --if-exists`, streamed into the snapshot as `/_db/<container>/postgres.sql`; in addition each database as `/_db/<container>/postgres/<db>.dump` (`pg_dump -Fc -Z0`, per host option, on by default) so one database or one table can be restored |
 | PostgreSQL under Patroni | same, connecting with `connect_address`, superuser and TLS settings from the Patroni config (read at dump time, never stored) |
-| MySQL / MariaDB | `mariadb-dump`/`mysqldump --single-transaction` (`--lock-all-tables` for Aria images) |
+| MySQL / MariaDB | `mariadb-dump`/`mysqldump --single-transaction` (`--lock-all-tables` for Aria images); a restore needs a client of MySQL 5.6 or MariaDB 5.5 at least |
 | MongoDB | `mongodump --archive` |
 | Redis / Valkey | `BGSAVE` (password from env or `--requirepass`), then the fresh RDB file is backed up |
 | SQLite (any file with the SQLite header) | online backup API copy; incrementals reuse the copy while the database file and its `-wal` are unchanged (WAL writes change the `-wal`), otherwise it is copied again; old `-wal`/`-shm` files are left out |

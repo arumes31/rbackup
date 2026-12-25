@@ -16,6 +16,7 @@ The parts, the data path and every per-job option. The short version is in the
 
   Every restore point can be restored on its own.
 - **Captured per file**: content, owner, mode, times, symlink targets and extended attributes (POSIX ACLs, file capabilities, SELinux labels; also for unchanged files). Sparse files are restored with holes. On restore, ACLs a file would inherit from the target directory's default ACL are removed when the backup recorded none (backups made by 0.5.0+).
+- **Restore targets**: a missing target folder is created for the agent only (mode 0700). A target that another user made in a folder everyone can write to, such as `/var/tmp`, is refused, and so is a path that leads through a link of another user. On Windows this holds for every link, junction and mounted volume on the path, also when you restore to the original location: restore to another folder and name its real path. A dry run reports the same refusals.
 - **Per host** (Job settings → Storage and network):
   - bandwidth limit for uploads and restores, plus optional time windows (`mon-fri 08:00-18:00 20000`, `* 22:00-06:00 0`; first match wins, 0 = unlimited) that change the limit during a running backup or restore (agents 0.6.0+);
   - stay on one filesystem (other filesystems mounted below an include are skipped);
