@@ -129,8 +129,6 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .st svg { width: 15px; height: 15px; flex: none; }
 .muted { color: var(--muted); }
 .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
-.dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; }
-.green { background: var(--green); } .yellow { background: var(--yellow); } .red { background: var(--red); } .paused, .grey { background: var(--grey); }
 
 /* ---------- session details ---------- */
 .sess { padding: 10px 14px; }
