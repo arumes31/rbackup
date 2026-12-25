@@ -1,0 +1,98 @@
+# Release tags only: ci.yml builds, tests and publishes main (sha-<commit>, latest, edge) and checks pull requests.
+name: Release image
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: docker-publish-${{ github.ref }}
+
+env:
+  IMAGE: ghcr.io/arumes31/rbackup
+
+jobs:
+  publish:
+    name: build, scan and tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # adds latest for a stable version, not for a pre-release such as v1.2.3-rc.1
+      - name: Tags and labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+      - name: Build both platforms and push them without a tag
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha
+          cache-to: type=gha
+          provenance: true
+          sbom: true
+      # Before any tag moves: an image that fails here is never published under a name.
+      - name: Trivy (fixable CRITICAL fails the release)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          for arch in amd64 arm64; do
+            docker run --rm -v rbackup-trivy-cache:/root/.cache \
+              aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+              image --image-src remote --platform "linux/$arch" --scanners vuln --severity CRITICAL \
+              --ignore-unfixed --exit-code 1 --no-progress "$IMAGE@$DIGEST"
+          done
+      - name: Attest the build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+          # storage records exist only for organization-owned repositories
+          create-storage-record: false
+      - name: Move the tags to the scanned digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          digest_of() {
+            docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$1" 2>/dev/null || true
+          }
+          sha_tag="$IMAGE:sha-${GITHUB_SHA:0:7}"
+          tested=$(digest_of "$sha_tag")
+          for tag in $TAGS; do
+            case "$tag" in
+              # the build that ci.yml tested for this commit keeps the sha tag
+              "$sha_tag") if [ -n "$tested" ]; then continue; fi ;;
+              # latest follows main: move it only while it is ci.yml's build of this same commit
+              *:latest) if [ -z "$tested" ] || [ "$(digest_of "$tag")" != "$tested" ]; then continue; fi ;;
+            esac
+            docker buildx imagetools create --tag "$tag" "$IMAGE@$DIGEST"
+            test "$(digest_of "$tag")" = "$DIGEST"
+          done
