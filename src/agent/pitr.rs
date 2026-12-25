@@ -289,7 +289,7 @@ fn restore_pg(
     ids: ChunkIds,
     rep: &mut Reporter,
 ) -> Result<serde_json::Value> {
-    let dir = &prepare_target(target)?;
+    let dir = &prepare_target(target, true)?;
     if fs::read_dir(dir).map(|mut d| d.next().is_some()).unwrap_or(true) {
         bail!("{target} exists and is not an empty directory");
     }

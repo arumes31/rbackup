@@ -108,20 +108,29 @@ fn trusted_path(p: &Path, depth: u8) -> Option<PathBuf> {
     Some(out)
 }
 
-/// Where the restore target really is; created owner-only when missing. Below a folder everyone
-/// can write to (/var/tmp) any user could have made it first and would own what is restored.
-pub(super) fn prepare_target(target: &str) -> Result<PathBuf> {
-    let t = trusted_path(Path::new(target), 0).with_context(|| format!("{target} leads through a symlink that is not trusted"))?;
-    if t.symlink_metadata().is_err() {
+/// Where the restore target really is; with `create`, made owner-only when missing. Below a folder
+/// everyone can write to (/var/tmp) any user could have made it first and would own what is restored.
+pub(super) fn prepare_target(target: &str, create: bool) -> Result<PathBuf> {
+    let t = trusted_path(Path::new(target), 0)
+        .with_context(|| format!("{target} leads through a link that is not trusted: name the real folder instead"))?;
+    if create && t.symlink_metadata().is_err() {
         fs::create_dir_all(t.parent().unwrap_or(&t))?;
         plat::create_private_dir(&t).with_context(|| format!("creating {target}"))?;
     }
+    let theirs = |m: &fs::Metadata| ![0, plat::euid()].contains(&plat::unix_meta(m).1);
+    // A network share can report one fixed owner for everything, also for a file made just now:
+    // there an owner says nothing about who made a folder.
+    let fixed_owner = || {
+        let at = t.ancestors().find(|a| a.is_dir())?;
+        let m = tempfile::tempfile_in(at).ok()?.metadata().ok()?;
+        theirs(&m).then(|| plat::device(&m))
+    };
     let foreign = |a: &Path| {
         let shared = a
             .parent()
             .and_then(|p| p.metadata().ok())
             .is_some_and(|m| plat::unix_meta(&m).0 & 0o002 != 0);
-        shared && a.metadata().is_ok_and(|m| ![0, plat::euid()].contains(&plat::unix_meta(&m).1))
+        shared && a.metadata().is_ok_and(|m| theirs(&m) && fixed_owner() != Some(plat::device(&m)))
     };
     if t.ancestors().any(foreign) {
         bail!("{target} belongs to another user in a folder everyone can write to: restore to a new folder, or one owned by root");
@@ -252,14 +261,14 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
         total,
         if o.no_meta { ", without owner/permissions" } else { "" }
     ));
-    if o.dry_run {
-        return restore_plan(&entries, o, rep);
-    }
     let target = if o.target.is_empty() {
         PathBuf::new()
     } else {
-        prepare_target(o.target)?
+        prepare_target(o.target, !o.dry_run)?
     };
+    if o.dry_run {
+        return restore_plan(&entries, o, rep);
+    }
     let target = target.to_str().context("the target path is not valid UTF-8")?;
     let limit = Some(upload::Limiter::new(o.bwlimit_kbit));
     let live = rep.live.clone();

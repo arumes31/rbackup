@@ -598,19 +598,25 @@ CREATE TABLE t (x int);"
         fs::create_dir(&shared).unwrap();
         plat::set_mode(&shared, 0o1777).unwrap();
         let t = shared.join("restore");
+        assert_eq!(prepare_target(t.to_str().unwrap(), false).unwrap(), t);
+        assert!(!t.exists(), "a dry run creates nothing");
         for _ in 0..2 {
-            assert_eq!(prepare_target(t.to_str().unwrap()).unwrap(), t, "new, then its own");
+            assert_eq!(prepare_target(t.to_str().unwrap(), true).unwrap(), t, "new, then its own");
             assert_eq!(mode(&t), 0o700);
         }
         plat::symlink(&t, shared.join("link")).unwrap();
         if plat::lchown(&t, 1000, 1000).is_err() || plat::lchown(&shared.join("link"), 1000, 1000).is_err() {
             return; // not root: no folder of another user to test with
         }
-        assert!(prepare_target(t.to_str().unwrap()).is_err());
-        assert!(prepare_target(t.join("below").to_str().unwrap()).is_err());
-        assert!(prepare_target(shared.join("link/x").to_str().unwrap()).is_err());
+        assert!(prepare_target(t.to_str().unwrap(), true).is_err());
+        assert!(prepare_target(t.to_str().unwrap(), false).is_err());
+        assert!(prepare_target(t.join("below").to_str().unwrap(), true).is_err());
+        assert!(prepare_target(shared.join("link/x").to_str().unwrap(), true).is_err());
         plat::set_mode(&shared, 0o755).unwrap();
-        assert!(prepare_target(t.to_str().unwrap()).is_ok(), "a user's folder elsewhere is a choice");
+        assert!(
+            prepare_target(t.to_str().unwrap(), true).is_ok(),
+            "a user's folder elsewhere is a choice"
+        );
     }
 
     #[test]
@@ -628,7 +634,7 @@ CREATE TABLE t (x int);"
         assert!(made.unwrap().success());
         assert!(!through_symlink("", &real.join("f")));
         assert!(through_symlink("", &link.join("f")));
-        assert!(prepare_target(link.to_str().unwrap()).is_err());
+        assert!(prepare_target(link.to_str().unwrap(), true).is_err());
     }
 
     #[test]

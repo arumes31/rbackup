@@ -100,18 +100,26 @@ pub fn read_exact_at(f: &File, mut buf: &mut [u8], mut off: u64) -> io::Result<(
 pub fn open_regular(p: &Path) -> io::Result<(File, Metadata)> {
     #[cfg(target_os = "linux")]
     let f = {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let c = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(p.as_os_str()))?;
         // O_PATH takes hold of the name without opening a FIFO or device behind it (O_NONBLOCK
-        // would do for a FIFO, but fails on files under a lease, e.g. those Samba has open)
-        let at = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
-            .open(p)?;
+        // would do for a FIFO, but fails on files under a lease, e.g. those Samba has open).
+        // Not OpenOptions: it drops the flag on musl, where O_ACCMODE includes O_PATH.
+        // SAFETY: a valid C string; the descriptor is new and owned by the File alone.
+        let at = unsafe {
+            match libc::open(c.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) {
+                -1 => return Err(io::Error::last_os_error()),
+                fd => File::from_raw_fd(fd),
+            }
+        };
         if !at.metadata()?.is_file() {
             return Err(io::Error::other("no longer a regular file"));
         }
-        File::open(format!("/proc/self/fd/{}", at.as_raw_fd()))?
+        // the file is held: only a missing /proc is "not found" here, and callers skip vanished files
+        File::open(format!("/proc/self/fd/{}", at.as_raw_fd())).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => io::Error::other("cannot read files without /proc"),
+            _ => e,
+        })?
     };
     #[cfg(all(unix, not(target_os = "linux")))]
     let f = {
@@ -232,6 +240,17 @@ pub fn create_private_dir(p: &Path) -> io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
     b.create(p)
+}
+
+/// The filesystem a file is on (Windows: always 0).
+#[cfg(unix)]
+pub fn device(m: &Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::dev(m)
+}
+
+#[cfg(windows)]
+pub fn device(_: &Metadata) -> u64 {
+    0
 }
 
 /// Uid this process works as (Windows: 0, like the owner in `unix_meta`).
