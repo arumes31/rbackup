@@ -104,9 +104,9 @@ pub(super) async fn login(State(app): St, headers: HeaderMap, Json(l): Json<Logi
     let _gate = login_gate(&app, &l.user).await?;
     let ok = check_password(&app, &l.user, &l.pass).await?;
     if !ok.0 {
-        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         let user: String = l.user.chars().take(64).collect();
         db::audit(&app.db(), &user, "login-failed", "");
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         return Err(err(StatusCode::UNAUTHORIZED, "wrong user or password"));
     }
     drop(_gate);
@@ -190,8 +190,9 @@ pub(super) async fn confirm_password(app: &Arc<App>, u: &User, pass: &str, actio
         .query_row("SELECT hash FROM users WHERE name=?1", [&u.name], |r| r.get(0))
         .optional()?;
     if !ok || current != row.map(|r| r.0) {
-        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        // before the delay: a client that hangs up must not skip the entry
         db::audit(&app.db(), &u.name, &format!("{action}-failed"), "");
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         return Err(err(StatusCode::FORBIDDEN, "wrong password"));
     }
     Ok(())
