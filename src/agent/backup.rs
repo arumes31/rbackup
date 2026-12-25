@@ -226,6 +226,13 @@ pub(super) const PARENT_CACHE: &str = "C:/ProgramData/rbackup/state/parent.json.
 #[cfg(windows)]
 pub(super) const CHECKPOINT: &str = "C:/ProgramData/rbackup/state/checkpoint.json.zst";
 
+/// Where database copies are staged. Windows has no owner-only mode for a new folder: it inherits
+/// the permissions the installer gave the agent's own one.
+#[cfg(unix)]
+const STAGING: &str = "/var/tmp";
+#[cfg(windows)]
+pub(super) const STAGING: &str = STATE_DIR;
+
 /// Agent state holds file lists of the host: root-only directory and files.
 pub(super) fn write_state(path: &str, data: &[u8]) -> Result<()> {
     fs::create_dir_all(STATE_DIR)?;
@@ -438,8 +445,8 @@ pub(super) fn backup(c: &Client, b: &BackupJob, rep: &mut Reporter) -> Result<se
     }
 
     // unpredictable and created fresh: another local user cannot prepare it in advance
-    let tmpdir = PathBuf::from(format!("/var/tmp/rbackup-{job}-{:016x}", rand::random::<u64>()));
-    fs::create_dir_all("/var/tmp")?;
+    let tmpdir = PathBuf::from(format!("{STAGING}/rbackup-{job}-{:016x}", rand::random::<u64>()));
+    fs::create_dir_all(STAGING)?;
     plat::create_private_dir(&tmpdir)?;
     // Staged database copies: private to the agent, and not a directory another user prepared.
     #[cfg(unix)]

@@ -632,6 +632,12 @@ CREATE TABLE t (x int);"
     }
 
     #[test]
+    #[cfg(windows)]
+    fn database_copies_are_staged_in_the_protected_folder() {
+        assert!(Path::new(STAGING).starts_with(Path::new(CONFIG).parent().unwrap()));
+    }
+
+    #[test]
     fn target_paths() {
         assert_eq!(target_path("", "/etc/x").unwrap(), PathBuf::from("/etc/x"));
         assert_eq!(target_path("/restore", "/etc/x").unwrap(), PathBuf::from("/restore/etc/x"));
