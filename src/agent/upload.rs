@@ -6,8 +6,7 @@ use crate::repo::{ChunkIds, hash_hex};
 use anyhow::{Result, anyhow};
 use std::collections::HashSet;
 use std::fs;
-use std::io::Read;
-use std::path::Path;
+use std::io::{Read, Seek};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -306,17 +305,18 @@ impl Uploader {
         Ok((chunks, hash_hex(data), data.len() as u64))
     }
 
-    /// Chunk a file, in memory when it is small.
-    pub fn file(&mut self, p: &Path) -> Result<(Vec<String>, String, u64)> {
-        let f = fs::File::open(p)?;
+    /// Chunk a whole open file, in memory when it is small.
+    pub fn file(&mut self, mut f: fs::File) -> Result<(Vec<String>, String, u64)> {
+        f.rewind()?; // on Windows reading at an offset moves the position
         if f.metadata()?.len() <= IN_MEMORY {
             let mut data = vec![];
             (&f).take(IN_MEMORY + 1).read_to_end(&mut data)?;
             if data.len() as u64 <= IN_MEMORY {
                 return self.bytes(&data);
             }
+            f.rewind()?;
         }
-        self.stream(fs::File::open(p)?)
+        self.stream(f)
     }
 }
 

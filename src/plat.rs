@@ -94,6 +94,57 @@ pub fn read_exact_at(f: &File, mut buf: &mut [u8], mut off: u64) -> io::Result<(
     Ok(())
 }
 
+/// Open the regular file `p` and return what is known about the file that was opened. The name
+/// may have been swapped since it was listed: a link is not followed (a user could have root
+/// read any file as theirs) and a FIFO is not waited for.
+pub fn open_regular(p: &Path) -> io::Result<(File, Metadata)> {
+    #[cfg(target_os = "linux")]
+    let f = {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_PATH takes hold of the name without opening a FIFO or device behind it (O_NONBLOCK
+        // would do for a FIFO, but fails on files under a lease, e.g. those Samba has open)
+        let at = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .open(p)?;
+        if !at.metadata()?.is_file() {
+            return Err(io::Error::other("no longer a regular file"));
+        }
+        File::open(format!("/proc/self/fd/{}", at.as_raw_fd()))?
+    };
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let f = {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(p)?
+    };
+    #[cfg(windows)]
+    let f = File::open(p)?;
+    let m = f.metadata()?;
+    if !m.is_file() {
+        return Err(io::Error::other("no longer a regular file"));
+    }
+    Ok((f, m))
+}
+
+/// Where the open file or folder `f` really is, without links (Linux; elsewhere the path `p`
+/// it was opened by).
+pub fn real_path(f: &File, p: &Path) -> io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = p;
+        fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(f)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = f;
+        Ok(p.to_path_buf())
+    }
+}
+
 /// Set the modification time (ns since the epoch); also on read-only files and directories.
 pub fn set_mtime(p: &Path, ns: i64) -> io::Result<()> {
     let t = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(ns.max(0) as u64);

@@ -389,6 +389,25 @@ CREATE TABLE t (x int);"
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn a_file_swapped_for_a_link_or_fifo_is_not_read() {
+        let d = tempfile::tempdir().unwrap();
+        let secret = d.path().join("secret.db");
+        let conn = rusqlite::Connection::open(&secret).unwrap();
+        conn.execute_batch("CREATE TABLE t(x)").unwrap();
+        let link = d.path().join("mine.db");
+        plat::symlink(&secret, &link).unwrap();
+        assert!(plat::open_regular(&link).is_err());
+        assert!(sqlite_copy(&link, d.path()).is_err());
+        let fifo = d.path().join("fifo");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        assert!(plat::open_regular(&fifo).is_err(), "and does not wait for a writer");
+        let (f, m) = plat::open_regular(&secret).unwrap();
+        assert_eq!(m.len(), fs::metadata(&secret).unwrap().len());
+        assert_eq!(plat::real_path(&f, &secret).unwrap(), secret.canonicalize().unwrap());
+    }
+
+    #[test]
     fn target_paths() {
         assert_eq!(target_path("", "/etc/x").unwrap(), PathBuf::from("/etc/x"));
         assert_eq!(target_path("/restore", "/etc/x").unwrap(), PathBuf::from("/restore/etc/x"));

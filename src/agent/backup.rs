@@ -171,7 +171,12 @@ pub(super) fn is_sqlite(f: &fs::File, len: u64) -> bool {
 pub(super) fn sqlite_copy(src: &Path, tmpdir: &Path) -> Result<PathBuf> {
     use rusqlite::{Connection, OpenFlags};
     let dst = tmpdir.join(format!("sqlite-{}.db", rand::random::<u64>()));
-    let s = Connection::open_with_flags(src, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    // `src` is the file's real path here (plat::real_path): a link on it was put there since
+    if cfg!(target_os = "linux") {
+        flags |= OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    }
+    let s = Connection::open_with_flags(src, flags)?;
     s.busy_timeout(Duration::from_secs(30))?;
     let mut d = Connection::open(&dst)?;
     {
@@ -960,7 +965,15 @@ pub(super) fn walk(
                     }
                     entries.push(en);
                 } else {
-                    match file_content(up, e.path(), &m, tmpdir) {
+                    let read = plat::open_regular(e.path()).map_err(anyhow::Error::from).and_then(|(f, m)| {
+                        // owner and mode of the file that is read, whatever its name led to before
+                        en = Entry {
+                            xattrs: std::mem::take(&mut en.xattrs),
+                            ..meta_entry(&path, &m, 'f')
+                        };
+                        file_content(up, f, &m, e.path(), tmpdir)
+                    });
+                    match read {
                         Ok((chunks, hash, size, sqlite, copied, warn, sig)) => {
                             // A database is never reused by incrementals (WAL writes keep the
                             // mtime); its -wal/-shm are only dropped when the online copy worked.
@@ -1044,15 +1057,14 @@ pub(super) fn walk(
 /// source fingerprint for reusing the copy)
 pub(super) type Content = (Vec<String>, String, u64, bool, bool, Option<String>, Option<String>);
 
-pub(super) fn file_content(up: &mut Uploader, p: &Path, m: &fs::Metadata, tmpdir: &Path) -> Result<Content> {
-    let f = fs::File::open(p)?;
+pub(super) fn file_content(up: &mut Uploader, f: fs::File, m: &fs::Metadata, p: &Path, tmpdir: &Path) -> Result<Content> {
     let mut sqlite_warn = None;
     let sqlite = m.len() <= SQLITE_MAX && is_sqlite(&f, m.len());
     if sqlite {
         let before = sqlite_source(p);
-        match sqlite_copy(p, tmpdir) {
+        match plat::real_path(&f, p).map_err(Into::into).and_then(|p| sqlite_copy(&p, tmpdir)) {
             Ok(copy) => {
-                let r = up.file(&copy);
+                let r = fs::File::open(&copy).map_err(Into::into).and_then(|f| up.file(f));
                 let _ = fs::remove_file(&copy);
                 let (c, h, s) = r?;
                 let sig = sqlite_signature(before, sqlite_source(p));
@@ -1066,7 +1078,6 @@ pub(super) fn file_content(up: &mut Uploader, p: &Path, m: &fs::Metadata, tmpdir
             }
         }
     }
-    drop(f);
-    let (c, h, s) = up.file(p)?;
+    let (c, h, s) = up.file(f)?;
     Ok((c, h, s, sqlite, false, sqlite_warn, None))
 }
