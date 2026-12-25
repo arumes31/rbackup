@@ -379,7 +379,9 @@ pub fn detect(ctrs: &[Ctr]) -> Vec<DbInfo> {
 }
 
 const MYSQL_SH: &str = r#"exec "$(command -v mariadb-dump || command -v mysqldump)" "$@""#;
-const MYSQL_CLI_SH: &str = r#"exec "$(command -v mariadb || command -v mysql)" "$@""#;
+/// Loads SQL from stdin. --binary-mode: the client runs `\! command` and `system command` lines
+/// in a shell otherwise, and a dump comes from another machine.
+const MYSQL_CLI_SH: &str = r#"exec "$(command -v mariadb || command -v mysql)" --binary-mode "$@""#;
 /// Dump that records the binlog position (a comment), where point-in-time replay starts.
 const MYSQL_PITR_SH: &str = r#"D="$(command -v mariadb-dump || command -v mysqldump)"; case "$D" in *mariadb*) P=--master-data=2 ;; *) P=--source-data=2 ;; esac; exec "$D" "$P" "$@""#;
 
@@ -713,6 +715,12 @@ crond"
         assert_eq!(data_dir(&ls, "mysql"), "/opt/mdb/databases");
         let none = ctr("postgres:16", &[], &[]);
         assert_eq!(data_dir(&none, "postgres"), "");
+    }
+
+    #[test]
+    fn a_loaded_dump_runs_no_shell_commands() {
+        let l = load_cmd("mysql", "", &[], "", "").unwrap();
+        assert!(l.iter().any(|a| a.contains(" --binary-mode ")), "{l:?}");
     }
 
     #[test]

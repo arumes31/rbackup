@@ -460,7 +460,7 @@ fn restore_mysql(
             s(target),
             s("sh"),
             s("-c"),
-            s(r#"f="$1"; shift; B="$(command -v mariadb-binlog || command -v mysqlbinlog)"; C="$(command -v mariadb || command -v mysql)"; { "$B" "$@" "$f"; echo $? > "$f.rc"; } | "$C" -u"$RB_USER"; s=$?; r=$(cat "$f.rc"); rm -f "$f" "$f.rc"; [ "$r" = 0 ] || exit "$r"; exit $s"#),
+            s(r#"f="$1"; shift; B="$(command -v mariadb-binlog || command -v mysqlbinlog)"; C="$(command -v mariadb || command -v mysql)"; { "$B" "$@" "$f"; echo $? > "$f.rc"; } | "$C" --binary-mode -u"$RB_USER"; s=$?; r=$(cat "$f.rc"); rm -f "$f" "$f.rc"; [ "$r" = 0 ] || exit "$r"; exit $s"#),
             s("sh"),
             tmp.clone(),
             format!("--stop-datetime={stop}"),
