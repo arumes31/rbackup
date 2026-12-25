@@ -408,6 +408,19 @@ CREATE TABLE t (x int);"
     }
 
     #[test]
+    #[cfg(unix)]
+    fn spool_notes_replace_a_planted_link() {
+        let d = tempfile::tempdir().unwrap();
+        let (dir, victim) = (d.path().join("db"), d.path().join("host-file"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(&victim, "host").unwrap();
+        plat::symlink(&victim, dir.join(".last")).unwrap();
+        pitr::note(&dir, ".last", b"binlog.000002").unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"host");
+        assert_eq!(plat::open_regular(&dir.join(".last")).unwrap().1.len(), 13);
+    }
+
+    #[test]
     fn target_paths() {
         assert_eq!(target_path("", "/etc/x").unwrap(), PathBuf::from("/etc/x"));
         assert_eq!(target_path("/restore", "/etc/x").unwrap(), PathBuf::from("/restore/etc/x"));

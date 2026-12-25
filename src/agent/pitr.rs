@@ -46,6 +46,15 @@ fn spooled(dir: &Path) -> Result<Vec<(String, fs::Metadata)>> {
     Ok(v)
 }
 
+/// Leave a note in a spool. The streamer container can write there: a link it put under that
+/// name is replaced, never followed (it would lead root's write to any file of the host).
+pub(super) fn note(dir: &Path, name: &str, data: &[u8]) -> Result<()> {
+    let mut f = tempfile::NamedTempFile::new_in(dir.parent().unwrap_or(dir))?;
+    f.write_all(data)?;
+    f.persist(dir.join(name))?;
+    Ok(())
+}
+
 /// Bring the streamers in line with `wanted` (container names): start missing ones, recreate
 /// ones whose database container changed, remove the others (with their spool). Returns
 /// warnings.
@@ -167,9 +176,9 @@ pub(super) fn upload(
         };
         let dir = spool(name);
         let Ok(files) = spooled(&dir) else { continue };
-        let prev: HashMap<String, (u64, i64)> = fs::read(dir.join(".uploaded"))
+        let prev: HashMap<String, (u64, i64)> = plat::open_regular(&dir.join(".uploaded"))
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .and_then(|(f, _)| serde_json::from_reader(std::io::BufReader::new(f.take(1 << 20))).ok())
             .unwrap_or_default();
         plan.push((name, d.engine.clone(), dir, files, prev));
     }
@@ -188,7 +197,7 @@ pub(super) fn upload(
         let mut uploaded = HashMap::new();
         for (f, m) in files {
             let mtime = plat::mtime(m);
-            let (chunks, hash, size) = up.stream(fs::File::open(dir.join(f))?)?;
+            let (chunks, hash, size) = up.stream(plat::open_regular(&dir.join(f))?.0)?;
             entries.push(file_entry(format!("/_pitr/{name}/{engine}/{f}"), size, chunks, hash, mtime));
             // WAL: renamed from .partial when full; binlog: every file but the one being written
             let done = if engine == "postgres" {
@@ -226,9 +235,9 @@ pub(super) fn upload(
         let _ = fs::remove_file(f);
     }
     for (dir, uploaded, newest) in state {
-        let _ = fs::write(dir.join(".uploaded"), serde_json::to_vec(&uploaded)?);
+        let _ = note(&dir, ".uploaded", &serde_json::to_vec(&uploaded)?);
         if let Some(n) = newest {
-            let _ = fs::write(dir.join(".last"), n);
+            let _ = note(&dir, ".last", n.as_bytes());
         }
     }
     rep.totals(up.bytes_new(), up.bytes_read);
