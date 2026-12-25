@@ -1,0 +1,52 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public: remove keys, tokens, host names and addresses. Report security problems [privately](https://github.com/arumes31/rbackup/security/advisories/new).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1.
+        2.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `rbackup version`, or the image tag or digest. Name both if server and agent differ.
+    validations:
+      required: true
+  - type: dropdown
+    id: part
+    attributes:
+      label: Where does it happen?
+      multiple: true
+      options:
+        - Server or web UI
+        - Agent on Linux
+        - Agent on Windows
+        - Agent on macOS
+        - Agent on FreeBSD
+        - Agent on Kubernetes
+        - Disaster recovery commands (dr-*)
+        - Packages or deployment scripts
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log output
+      description: The session log from the web UI, `docker logs rbackup`, or the log of the agent service.
+      render: text
