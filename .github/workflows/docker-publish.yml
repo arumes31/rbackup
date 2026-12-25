@@ -35,20 +35,19 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Require the image that ci.yml tested for this commit
-        id: tested
+      - name: Require a commit that ci.yml tested and published
         run: |
-          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE:sha-${GITHUB_SHA:0:7}") || {
+          docker buildx imagetools inspect "$IMAGE:sha-${GITHUB_SHA:0:7}" || {
             echo "::error::ci.yml has not published this commit: tag a commit of main after its CI run passed"
             exit 1
           }
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-      # adds latest for a stable version, not for a pre-release such as v1.2.3-rc.1; the sha tag is ci.yml's
+      # latest, edge and sha-<commit> belong to ci.yml: two workflows moving latest could set it back
       - name: Tags and labels
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -87,16 +86,8 @@ jobs:
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
           TAGS: ${{ steps.meta.outputs.tags }}
-          TESTED: ${{ steps.tested.outputs.digest }}
         run: |
-          digest_of() {
-            docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$1"
-          }
           for tag in $TAGS; do
-            # latest follows main: move it only while it is ci.yml's build of this same commit
-            case "$tag" in
-              *:latest) if [ "$(digest_of "$tag")" != "$TESTED" ]; then continue; fi ;;
-            esac
             docker buildx imagetools create --tag "$tag" "$IMAGE@$DIGEST"
-            test "$(digest_of "$tag")" = "$DIGEST"
+            test "$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$tag")" = "$DIGEST"
           done
