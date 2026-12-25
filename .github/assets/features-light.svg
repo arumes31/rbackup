@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="456" aria-labelledby="title desc" role="img" viewBox="0 0 960 456">
+  <title id="title">rbackup features</title>
+  <desc id="desc">
+    Deduplicated: only new chunks leave the host. Encrypted: XChaCha20-Poly1305 at rest. Database-aware: PostgreSQL, MySQL, MongoDB, Redis, SQLite. Self-checking: daily chunk checks, weekly test restores. Point in time: replay PostgreSQL and MySQL logs. Server optional: restore with the repository and its key.
+  </desc>
+  <style>
+    .slide { animation: slide 6s ease-in-out infinite }
+    .lock { animation: lock 6s ease-in-out .5s infinite }
+    .ring { animation: ring 6s ease-in-out 1s infinite }
+    .tick { stroke-dasharray: 34; animation: tick 6s ease-out 1.5s infinite }
+    .hand { animation: hand 8s ease-in-out 2s infinite }
+    .drop { animation: drop 6s ease-in-out 2.5s infinite }
+    @keyframes slide { 0%, 45%, 100% { transform: none } 20% { transform: translate(12px, -12px); opacity: .35 } }
+    @keyframes lock { 0%, 40%, 100% { transform: none } 20% { transform: translateY(-5px) } }
+    @keyframes ring { 0%, 60%, 100% { opacity: 1 } 30% { opacity: .25 } }
+    @keyframes tick { 0% { stroke-dashoffset: 34 } 15%, 100% { stroke-dashoffset: 0 } }
+    @keyframes hand { 0%, 60%, 100% { transform: none } 30% { transform: rotate(-180deg) } }
+    @keyframes drop { 0%, 40%, 100% { transform: none } 20% { transform: translateY(-8px) } }
+    @media (prefers-reduced-motion: reduce){*{animation:none!important}}
+  </style>
+  <g fill="#f6f9fd" stroke="#c9d5e6" stroke-width="2">
+    <rect width="302" height="214" x="1" y="1" rx="16"/>
+    <rect width="302" height="214" x="329" y="1" rx="16"/>
+    <rect width="302" height="214" x="657" y="1" rx="16"/>
+    <rect width="302" height="214" x="1" y="241" rx="16"/>
+    <rect width="302" height="214" x="329" y="241" rx="16"/>
+    <rect width="302" height="214" x="657" y="241" rx="16"/>
+  </g>
+  <g fill="none" stroke="#087e58" stroke-linecap="round" stroke-linejoin="round" stroke-width="4">
+    <g transform="translate(48 50)">
+      <path d="M-20-2h18v18h-18ZM4-2h18v18H4Z"/>
+      <path fill="#087e58" d="M-8-26h18v18H-8Z" class="slide"/>
+    </g>
+    <g transform="translate(376 50)">
+      <path d="M-11-4v-9a11 11 0 0 1 22 0v9" class="lock"/>
+      <path d="M-20-4h40v24h-40ZM0 6v5"/>
+    </g>
+    <g transform="translate(704 50)">
+      <path d="M-20-16a20 7 0 0 1 40 0 20 7 0 0 1-40 0v30a20 7 0 0 0 40 0v-30"/>
+      <path d="M-20-1a20 7 0 0 0 40 0" class="ring"/>
+    </g>
+    <g transform="translate(48 290)">
+      <path d="m0-24 20 8V0c0 12-10 20-20 24-10-4-20-12-20-24v-16Z"/>
+      <path d="m-9 0 7 7L10-7" class="tick"/>
+    </g>
+    <g transform="translate(376 290)">
+      <circle r="22"/>
+      <path d="M0 0v-13" class="hand"/>
+      <path d="M0 0h9"/>
+    </g>
+    <g transform="translate(704 290)">
+      <path d="M0-22V6M-10-4 0 6 10-4" class="drop"/>
+      <path d="M-20 8v12h40V8"/>
+    </g>
+  </g>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif">
+    <g fill="#101726" font-size="28" font-weight="700">
+      <text x="26" y="118">Deduplicated</text>
+      <text x="354" y="118">Encrypted</text>
+      <text x="682" y="118">Database-aware</text>
+      <text x="26" y="358">Self-checking</text>
+      <text x="354" y="358">Point in time</text>
+      <text x="682" y="358">Server optional</text>
+    </g>
+    <g fill="#41506a" font-size="22">
+      <text x="26" y="154">Only new chunks</text>
+      <text x="26" y="184">leave the host.</text>
+      <text x="354" y="154">XChaCha20-Poly1305</text>
+      <text x="354" y="184">for all stored data.</text>
+      <text x="682" y="154">Postgres, MySQL,</text>
+      <text x="682" y="184">Mongo, Redis, SQLite.</text>
+      <text x="26" y="394">Daily chunk checks,</text>
+      <text x="26" y="424">weekly test restores.</text>
+      <text x="354" y="394">Log replay for</text>
+      <text x="354" y="424">Postgres and MySQL.</text>
+      <text x="682" y="394">The repository and its</text>
+      <text x="682" y="424">key restore files.</text>
+    </g>
+  </g>
+</svg>

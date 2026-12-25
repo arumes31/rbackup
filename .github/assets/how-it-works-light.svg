@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="280" aria-labelledby="title desc" role="img" viewBox="0 0 960 280">
+  <title id="title">How rbackup works</title>
+  <desc id="desc">
+    1. The agent on every host dials out to the server, cuts files into chunks and sends only new ones. 2. The server, one Docker container, encrypts the chunks and runs the schedule, checks, test restores and the web console. 3. The repository is encrypted at rest and readable with only its key.
+  </desc>
+  <style>
+    .flow { stroke-dasharray: 10 8; animation: flow 6s linear infinite }
+    @keyframes flow { from { stroke-dashoffset: 144 } to { stroke-dashoffset: 0 } }
+    @media (prefers-reduced-motion: reduce){*{animation:none!important}}
+  </style>
+  <g fill="#f6f9fd" stroke="#c9d5e6" stroke-width="2">
+    <rect width="270" height="278" x="1" y="1" rx="16"/>
+    <rect width="270" height="278" x="345" y="1" rx="16"/>
+    <rect width="270" height="278" x="689" y="1" rx="16"/>
+  </g>
+  <g fill="none" stroke="#087e58" stroke-linecap="round" stroke-linejoin="round" stroke-width="4">
+    <path d="M280 140h48" class="flow"/>
+    <path d="m322 130 11 10-11 10"/>
+    <path d="M624 140h48" class="flow"/>
+    <path d="m666 130 11 10-11 10"/>
+  </g>
+  <g fill="#087e58">
+    <circle cx="44" cy="46" r="20"/>
+    <circle cx="388" cy="46" r="20"/>
+    <circle cx="732" cy="46" r="20"/>
+  </g>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif">
+    <g fill="#ffffff" font-size="24" font-weight="700" text-anchor="middle">
+      <text x="44" y="54">1</text>
+      <text x="388" y="54">2</text>
+      <text x="732" y="54">3</text>
+    </g>
+    <g fill="#101726" font-size="28" font-weight="700">
+      <text x="76" y="56">Agent</text>
+      <text x="420" y="56">Server</text>
+      <text x="764" y="56">Repository</text>
+    </g>
+    <g fill="#087e58" font-size="21" font-weight="600">
+      <text x="24" y="106">on every host</text>
+      <text x="368" y="106">one Docker container</text>
+      <text x="712" y="106">encrypted at rest</text>
+    </g>
+    <g fill="#41506a" font-size="21">
+      <text x="24" y="146">Dials out to the</text>
+      <text x="24" y="176">server, cuts files into</text>
+      <text x="24" y="206">chunks and sends</text>
+      <text x="24" y="236">only the new ones.</text>
+      <text x="368" y="146">Encrypts the chunks,</text>
+      <text x="368" y="176">runs the schedule,</text>
+      <text x="368" y="206">checks, test restores</text>
+      <text x="368" y="236">and the web console.</text>
+      <text x="712" y="146">Chunks, packs and</text>
+      <text x="712" y="176">restore points, all</text>
+      <text x="712" y="206">readable with only</text>
+      <text x="712" y="236">the repository key.</text>
+    </g>
+  </g>
+</svg>
