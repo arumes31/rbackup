@@ -291,7 +291,7 @@ mod tests {
     #[test]
     fn archive_entries_hold_what_their_header_announces() {
         let d = tempfile::tempdir().unwrap();
-        let repo = Arc::new(crate::repo::Repo::open(&d.path().join("repo"), [5u8; 32]).unwrap());
+        let repo = Arc::new(crate::repo::Repo::open(&d.path().join("repo"), rand::random()).unwrap());
         let data = vec![7u8; 2000];
         let h = repo.chunk_ids().of(&data);
         repo.put_chunk(&h, &zstd::encode_all(&data[..], 1).unwrap()).unwrap();
@@ -315,9 +315,11 @@ mod tests {
         };
         let archive = |entries| {
             let mut out = vec![];
-            write_archive(repo.clone(), entries, "/".into(), false, &mut out).map(|()| out)
+            let r = write_archive(repo.clone(), entries, "/".into(), false, &mut out);
+            (r.is_ok(), out)
         };
-        let out = archive(vec![entry("/a.db", 512, true), entry("/b", 2000, false)]).unwrap();
+        let (ok, out) = archive(vec![entry("/a.db", 512, true), entry("/b", 2000, false)]);
+        assert!(ok);
         let mut t = tar::Archive::new(zstd::Decoder::new(&out[..]).unwrap());
         let found: Vec<_> = t
             .entries()
@@ -327,8 +329,26 @@ mod tests {
         assert_eq!(found, [("a.db".to_string(), 2000), ("b".to_string(), 2000)]);
         // a manifest that lies about a size could hide entries in the archive
         for size in [512, 4096] {
-            assert!(archive(vec![entry("/x", size, false)]).is_err(), "{size}");
+            let (ok, out) = archive(vec![entry("/a", 2000, false), entry("/x", size, false)]);
+            assert!(!ok && zstd::decode_all(&out[..]).is_err(), "{size}: must not look complete");
         }
+    }
+
+    #[test]
+    fn a_failed_download_does_not_end_like_a_complete_one() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            for fails in [false, true] {
+                let (rd, mut wr) = tokio::io::duplex(2);
+                let done = tokio::spawn(async move {
+                    wr.write_all(b"data").await?;
+                    if fails { Err(anyhow::anyhow!("chunk missing")) } else { Ok(()) }
+                });
+                let mut got = vec![];
+                let r = Download { rd, done }.read_to_end(&mut got).await;
+                assert_eq!((r.is_err(), &got[..]), (fails, &b"data"[..]));
+            }
+        });
     }
 
     #[test]

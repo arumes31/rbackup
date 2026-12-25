@@ -195,7 +195,7 @@ pub(super) fn write_archive(
         }
         z.finish()?;
     } else {
-        let mut t = tar::Builder::new(zstd::Encoder::new(w, 3)?.auto_finish());
+        let mut t = tar::Builder::new(zstd::Encoder::new(w, 3)?);
         for e in &entries {
             let name = rel(&e.path)?;
             if name.is_empty() {
@@ -238,9 +238,37 @@ pub(super) fn write_archive(
                 _ => {}
             }
         }
-        t.into_inner()?;
+        // only here: after an error the end is missing, and the archive does not pass for complete
+        t.into_inner()?.finish()?;
     }
     Ok(())
+}
+
+/// What a task writes, and an error instead of the end when the task failed: the client must not
+/// take a file that stops early for a complete one.
+pub(super) struct Download {
+    pub rd: tokio::io::DuplexStream,
+    pub done: tokio::task::JoinHandle<Result<()>>,
+}
+
+impl tokio::io::AsyncRead for Download {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        std::task::ready!(std::pin::Pin::new(&mut self.rd).poll_read(cx, buf))?;
+        if buf.filled().len() > before {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        let failed = !matches!(std::task::ready!(std::pin::Pin::new(&mut self.done).poll(cx)), Ok(Ok(())));
+        std::task::Poll::Ready(if failed {
+            Err(std::io::Error::other("download failed"))
+        } else {
+            Ok(())
+        })
+    }
 }
 
 pub(super) async fn snap_download(
@@ -259,6 +287,14 @@ pub(super) async fn snap_download(
         return Err(err(StatusCode::NOT_FOUND, "path not in snapshot"));
     }
     let single = sel.len() == 1 && sel[0].kind == 'f';
+    // counted as a reader first, then GC checked (GC does the reverse): never both at once
+    let reading = super::super::Reader::new(&app);
+    if app.gc_running.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance is running; try again in a few minutes",
+        ));
+    }
     if single && sel[0].sqlite {
         let (repo, e) = (app.repo.clone(), sel[0].clone());
         sel[0].size = tokio::task::spawn_blocking(move || stored_size(&repo, &e))
@@ -289,15 +325,7 @@ pub(super) async fn snap_download(
     } else {
         format!("{host}-{id}-{name}.tar.zst")
     };
-    // counted as a reader first, then GC checked (GC does the reverse): never both at once
-    let reading = super::super::Reader::new(&app);
-    if app.gc_running.load(std::sync::atomic::Ordering::SeqCst) {
-        return Err(err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "maintenance is running; try again in a few minutes",
-        ));
-    }
-    tokio::task::spawn_blocking(move || {
+    let done = tokio::task::spawn_blocking(move || {
         let _reading = reading;
         let mut w = tokio_util::io::SyncIoBridge::new(wr);
         let r = if let Some((a, b)) = range {
@@ -307,12 +335,13 @@ pub(super) async fn snap_download(
         } else {
             write_archive(repo, sel, path, zip, &mut w)
         };
-        if let Err(e) = r {
+        if let Err(e) = &r {
             eprintln!("download failed: {e:#}");
         }
         let _ = std::io::Write::flush(&mut w);
+        r
     });
-    let body = Body::from_stream(tokio_util::io::ReaderStream::new(rd));
+    let body = Body::from_stream(tokio_util::io::ReaderStream::new(Download { rd, done }));
     let safe: String = filename
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' })
