@@ -68,7 +68,7 @@ One Rust binary is both the server (scheduler, repository, web UI) and the agent
    docker compose pull && docker compose up -d
    sudo cat /srv/rbackup/data/initial-admin-password
    ```
-3. Open `http://<private address>:8470`, sign in, and add the first host. Run this in a clone of the repository, on a machine that reaches the server and the host over ssh:
+3. Open `http://<private address>:8470`, sign in, and add the first host. The script creates it under its ssh alias (or a second argument), so do not create it in the web UI. Run it in a clone of the repository, on a machine that reaches the server and the host over ssh:
    ```sh
    SERVER_SSH="<server ssh alias>" SERVER_URL="http://<private address>:8470" \
      scripts/deploy-agent.sh "<host ssh alias>"
@@ -110,11 +110,11 @@ docker run -d --name rbackup --restart unless-stopped --network host \
 
 ```sh
 docker compose stop
-sudo sh -c 'umask 077; tar -czf /root/rbackup-state.tar.gz -C /srv/rbackup --exclude=data/repo data keys'
+sudo sh -euc '. ./.env; umask 077; tar -czf /root/rbackup-state.tar.gz --exclude="$RBACKUP_DATA_DIR/repo" "$RBACKUP_DATA_DIR" "$RBACKUP_KEYS_DIR"'
 docker compose pull && docker compose up -d
 ```
 
-Without Compose, pull the image, run `docker rm -f rbackup` and repeat the `docker run` command. The repository itself is too large for this archive; [copy backups](docs/operator-guide.md#copy-backups) mirror it. Older versions cannot read repositories of newer formats: see [Upgrading to 0.6.0](docs/how-it-works.md#upgrading-to-060-keyed-chunk-ids).
+Without Compose, put your two folders into the `tar` command, pull the image, run `docker rm -f rbackup` and repeat the `docker run` command. The repository itself is too large for this archive; [copy backups](docs/operator-guide.md#copy-backups) mirror it. Older versions cannot read repositories of newer formats: see [Upgrading to 0.6.0](docs/how-it-works.md#upgrading-to-060-keyed-chunk-ids).
 - **Check the origin** of images published since December 2026: `gh attestation verify oci://ghcr.io/arumes31/rbackup:<tag> --owner arumes31`
 - **Build the image yourself:** set `RBACKUP_IMAGE=rbackup:local` in `.env`, then run `docker compose build && docker compose up -d`.
 
