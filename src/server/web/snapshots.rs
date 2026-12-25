@@ -145,6 +145,13 @@ impl std::io::Read for ChunkReader {
     }
 }
 
+/// Bytes stored for `e`, read from its chunks.
+fn stored_size(repo: &crate::repo::Repo, e: &Entry) -> Result<u64> {
+    let mut n = Count(std::io::sink(), 0);
+    crate::repo::restore_file(repo, e, &mut n)?;
+    Ok(n.1)
+}
+
 pub(super) fn write_archive(
     repo: Arc<crate::repo::Repo>,
     entries: Vec<Entry>,
@@ -206,14 +213,22 @@ pub(super) fn write_archive(
                     t.append_data(&mut h, &name, std::io::empty())?;
                 }
                 'f' => {
-                    h.set_size(e.size);
-                    let r = ChunkReader {
-                        repo: repo.clone(),
-                        chunks: e.chunks.clone().into_iter(),
-                        buf: vec![],
-                        pos: 0,
-                    };
-                    t.append_data(&mut h, &name, r)?;
+                    // agents up to 0.6.0 gave a reused database copy the size of the live file
+                    let size = if e.sqlite { stored_size(&repo, e)? } else { e.size };
+                    h.set_size(size);
+                    let mut r = std::io::Read::take(
+                        ChunkReader {
+                            repo: repo.clone(),
+                            chunks: e.chunks.clone().into_iter(),
+                            buf: vec![],
+                            pos: 0,
+                        },
+                        size,
+                    );
+                    t.append_data(&mut h, &name, &mut r)?;
+                    // content past the announced size would be read as further archive entries
+                    let exact = r.limit() == 0 && std::io::Read::read(&mut r.into_inner(), &mut [0])? == 0;
+                    anyhow::ensure!(exact, "{:?}: stored content and recorded size differ", e.path);
                 }
                 'l' => {
                     h.set_entry_type(tar::EntryType::Symlink);
@@ -239,11 +254,17 @@ pub(super) async fn snap_download(
     u.admin()?;
     let s = load(&app, host.clone(), id.clone()).await?;
     let path = if q.path.is_empty() { "/".to_string() } else { q.path.clone() };
-    let sel = select_entries(&s, std::slice::from_ref(&path));
+    let mut sel = select_entries(&s, std::slice::from_ref(&path));
     if sel.is_empty() && path != "/_db" {
         return Err(err(StatusCode::NOT_FOUND, "path not in snapshot"));
     }
     let single = sel.len() == 1 && sel[0].kind == 'f';
+    if single && sel[0].sqlite {
+        let (repo, e) = (app.repo.clone(), sel[0].clone());
+        sel[0].size = tokio::task::spawn_blocking(move || stored_size(&repo, &e))
+            .await
+            .map_err(|e| anyhow::anyhow!(e))??;
+    }
     // Single files can be resumed (HTTP range requests); archives are generated on the fly.
     let range = if single {
         headers

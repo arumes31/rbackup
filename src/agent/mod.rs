@@ -353,8 +353,10 @@ CREATE TABLE t (x int);"
         prev.size = 1; // the copy's size differs from the live file's: must not matter
         prev.wal = sqlite_signature(sqlite_source(&db), sqlite_source(&db));
         assert!(prev.wal.is_some());
-        let now = meta_entry("/app.db", &fs::metadata(&db).unwrap(), 'f');
+        let mut now = meta_entry("/app.db", &fs::metadata(&db).unwrap(), 'f');
         assert!(reusable_sqlite(&prev, &now, &db));
+        reuse(&mut now, &prev);
+        assert_eq!((now.size, now.sqlite), (1, true), "the size of the copy that is reused");
         // a write that only reaches the WAL changes the WAL signature, not the database file
         conn.execute("INSERT INTO t VALUES (2)", []).unwrap();
         let now = meta_entry("/app.db", &fs::metadata(&db).unwrap(), 'f');
