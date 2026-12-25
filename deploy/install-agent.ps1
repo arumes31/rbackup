@@ -17,16 +17,26 @@ Stop-ScheduledTask -TaskName rbackup-agent -ErrorAction SilentlyContinue
 Get-Process rbackup -ErrorAction SilentlyContinue | Stop-Process -Force
 Copy-Item $Exe (Join-Path $dir 'rbackup.exe') -Force
 $bin = Join-Path $dir 'rbackup.exe'
-# agent key and file lists: SYSTEM and Administrators only (ProgramData lets Users read)
+# Owner and permissions of $path back to the default (inherited), then the same for what is inside:
+# top down, so that nobody can add to a folder that is already done, and never through a link.
+function Reset-Permission([string]$path, [string[]]$grant) {
+    $item = Get-Item -LiteralPath $path -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$path is a link: remove it, then run this again" }
+    icacls $path /setowner '*S-1-5-32-544' /Q | Out-Null
+    if ($LASTEXITCODE) { throw "taking over $path failed" }
+    icacls $path /reset /Q | Out-Null
+    if ($LASTEXITCODE) { throw "resetting permissions on $path failed" }
+    if ($grant) {
+        icacls $path /inheritance:r /grant:r $grant /Q | Out-Null
+        if ($LASTEXITCODE) { throw "setting permissions on $path failed" }
+    }
+    if ($item.PSIsContainer) { Get-ChildItem -LiteralPath $path -Force | ForEach-Object { Reset-Permission $_.FullName } }
+}
+# agent key and file lists: SYSTEM and Administrators only (ProgramData lets Users read, and create
+# this folder before the first install)
 $data = 'C:\ProgramData\rbackup'
 New-Item -ItemType Directory -Force $data | Out-Null
-icacls $data /inheritance:r /remove:g '*S-1-5-32-545' '*S-1-5-11' '*S-1-1-0' '*S-1-3-0' /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /Q | Out-Null
-if ($LASTEXITCODE) { throw 'setting permissions on C:\ProgramData\rbackup failed' }
-# files from earlier installs inherit the new permissions
-Get-ChildItem $data | ForEach-Object {
-    icacls $_.FullName /reset /T /Q | Out-Null
-    if ($LASTEXITCODE) { throw "resetting permissions on $($_.FullName) failed" }
-}
+Reset-Permission $data '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F'
 if ($Server) {
     & $bin enroll $Server $Token
     if ($LASTEXITCODE) { throw 'enroll failed' }
