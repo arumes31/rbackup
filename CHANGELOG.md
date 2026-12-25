@@ -38,6 +38,8 @@ The numbers below are the versions that `Cargo.toml` and `rbackup version` had, 
 - Schedules close to midnight start on the right day.
 - Several races between cleanup, uploads and running restores could lose chunks.
 - A folder of the repository that cannot be read is an error and no longer counts as empty.
+- An unchanged SQLite database was recorded with the size of the live file instead of its copy, so a `.tar.zst` download of its folder could contain a broken database and miss the files after it, without an error. Restores were not affected. Downloads from older restore points are complete now, too.
+- A download that fails half-way is reported as failed. Until now an incomplete archive could look complete.
 - `dr-restore` replaces each file in one step, so an interrupted restore keeps the previous file.
 
 ### Security
@@ -51,6 +53,7 @@ The numbers below are the versions that `Cargo.toml` and `rbackup version` had, 
 - The server closes its database folder to other local users at every start.
 - Agents can fetch only the chunks of their own running restore job, and look up chunks only during a job.
 - Limits for request bodies, uploads and decompression; login delay per user name.
+- Adding and deleting users and changing a password ask for your own password again. Scripts that call `/api/users` have to send it as `current_password`.
 - Security headers on every response, and `Secure` cookies behind an HTTPS proxy.
 - Database passwords no longer appear in process arguments or error messages.
 - Updated dependencies with known vulnerabilities (among them `lettre` and `serde_json`) and the BusyBox packages of the image.

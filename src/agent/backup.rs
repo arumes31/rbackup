@@ -795,6 +795,16 @@ pub(super) fn reusable(p: &Entry, en: &Entry) -> bool {
         && (p.size == 0 || !p.chunks.is_empty())
 }
 
+/// Take over the stored content of `p`. For an unchanged database that is its earlier online
+/// copy, whose size is not that of the live file.
+pub(super) fn reuse(en: &mut Entry, p: &Entry) {
+    en.chunks = p.chunks.clone();
+    en.hash = p.hash.clone();
+    en.size = p.size;
+    en.sqlite = p.sqlite;
+    en.wal = p.wal.clone();
+}
+
 /// Where to read each include from: (walk root, path it has on the live system, stay on one
 /// filesystem). With filesystem snapshots, each filesystem below the include is read from
 /// its own snapshot where the filesystem supports it.
@@ -955,12 +965,8 @@ pub(super) fn walk(
                     } else {
                         stats.resumed += 1;
                     }
-                    en.chunks = p.chunks.clone();
-                    en.hash = p.hash.clone();
+                    reuse(&mut en, p);
                     if p.sqlite {
-                        // unchanged database: the earlier online copy is still current
-                        en.sqlite = true;
-                        en.wal = p.wal.clone();
                         sqlite_dbs.insert(path.clone());
                     }
                     entries.push(en);

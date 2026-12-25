@@ -104,9 +104,9 @@ pub(super) async fn login(State(app): St, headers: HeaderMap, Json(l): Json<Logi
     let _gate = login_gate(&app, &l.user).await?;
     let ok = check_password(&app, &l.user, &l.pass).await?;
     if !ok.0 {
-        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         let user: String = l.user.chars().take(64).collect();
         db::audit(&app.db(), &user, "login-failed", "");
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         return Err(err(StatusCode::UNAUTHORIZED, "wrong user or password"));
     }
     drop(_gate);
@@ -179,6 +179,25 @@ pub(super) async fn check_password(app: &Arc<App>, user: &str, pass: &str) -> R<
     Ok((ok, row))
 }
 
+/// Asks for the caller's password again: a stolen session alone must not be enough for `action`.
+pub(super) async fn confirm_password(app: &Arc<App>, u: &User, pass: &str, action: &str) -> R<()> {
+    // same throttling as a login: a stolen session must not guess the password quickly
+    let _gate = login_gate(app, &u.name).await?;
+    let (ok, row) = check_password(app, &u.name, pass).await?;
+    // and the password was not changed while it was being checked
+    let current: Option<String> = app
+        .db()
+        .query_row("SELECT hash FROM users WHERE name=?1", [&u.name], |r| r.get(0))
+        .optional()?;
+    if !ok || current != row.map(|r| r.0) {
+        // before the delay: a client that hangs up must not skip the entry
+        db::audit(&app.db(), &u.name, &format!("{action}-failed"), "");
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        return Err(err(StatusCode::FORBIDDEN, "wrong password"));
+    }
+    Ok(())
+}
+
 pub(super) async fn logout(State(app): St, headers: HeaderMap) -> R<impl IntoResponse> {
     // same CSRF guard as the API: another site must not log users out
     if headers.get("x-rbackup").is_none() {
@@ -211,6 +230,14 @@ pub(super) struct NewUser {
     #[serde(default)]
     role: String,
     password: String,
+    /// The caller's own password.
+    #[serde(default)]
+    current_password: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Confirm {
+    current_password: String,
 }
 
 pub(super) async fn user_add(State(app): St, u: User, Json(n): Json<NewUser>) -> R<StatusCode> {
@@ -221,6 +248,7 @@ pub(super) async fn user_add(State(app): St, u: User, Json(n): Json<NewUser>) ->
             "name (letters/digits), password >= 10 chars, role admin|viewer",
         ));
     }
+    confirm_password(&app, &u, &n.current_password, "user-add").await?;
     let c = app.db();
     c.execute(
         "INSERT INTO users(name, hash, role) VALUES (?1, ?2, ?3)",
@@ -244,6 +272,7 @@ pub(super) async fn user_put(
     if n.password.len() < 10 {
         return Err(err(StatusCode::BAD_REQUEST, "password >= 10 chars"));
     }
+    confirm_password(&app, &u, &n.current_password, "password").await?;
     let hash = hash_password(&n.password)?;
     let c = app.db();
     c.execute("UPDATE users SET hash=?1 WHERE name=?2", params![hash, name])?;
@@ -260,11 +289,12 @@ pub(super) async fn user_put(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) async fn user_delete(State(app): St, u: User, Path(name): Path<String>) -> R<StatusCode> {
+pub(super) async fn user_delete(State(app): St, u: User, Path(name): Path<String>, Json(k): Json<Confirm>) -> R<StatusCode> {
     u.admin()?;
     if u.name == name {
         return Err(err(StatusCode::BAD_REQUEST, "cannot delete yourself"));
     }
+    confirm_password(&app, &u, &k.current_password, "user-delete").await?;
     let c = app.db();
     c.execute("DELETE FROM users WHERE name=?1", [&name])?;
     c.execute("DELETE FROM sessions WHERE user=?1", [&name])?;

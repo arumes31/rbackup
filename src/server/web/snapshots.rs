@@ -145,6 +145,13 @@ impl std::io::Read for ChunkReader {
     }
 }
 
+/// Bytes stored for `e`, read from its chunks.
+fn stored_size(repo: &crate::repo::Repo, e: &Entry) -> Result<u64> {
+    let mut n = Count(std::io::sink(), 0);
+    crate::repo::restore_file(repo, e, &mut n)?;
+    Ok(n.1)
+}
+
 pub(super) fn write_archive(
     repo: Arc<crate::repo::Repo>,
     entries: Vec<Entry>,
@@ -188,7 +195,7 @@ pub(super) fn write_archive(
         }
         z.finish()?;
     } else {
-        let mut t = tar::Builder::new(zstd::Encoder::new(w, 3)?.auto_finish());
+        let mut t = tar::Builder::new(zstd::Encoder::new(w, 3)?);
         for e in &entries {
             let name = rel(&e.path)?;
             if name.is_empty() {
@@ -206,14 +213,22 @@ pub(super) fn write_archive(
                     t.append_data(&mut h, &name, std::io::empty())?;
                 }
                 'f' => {
-                    h.set_size(e.size);
-                    let r = ChunkReader {
-                        repo: repo.clone(),
-                        chunks: e.chunks.clone().into_iter(),
-                        buf: vec![],
-                        pos: 0,
-                    };
-                    t.append_data(&mut h, &name, r)?;
+                    // agents up to 0.6.0 gave a reused database copy the size of the live file
+                    let size = if e.sqlite { stored_size(&repo, e)? } else { e.size };
+                    h.set_size(size);
+                    let mut r = std::io::Read::take(
+                        ChunkReader {
+                            repo: repo.clone(),
+                            chunks: e.chunks.clone().into_iter(),
+                            buf: vec![],
+                            pos: 0,
+                        },
+                        size,
+                    );
+                    t.append_data(&mut h, &name, &mut r)?;
+                    // content past the announced size would be read as further archive entries
+                    let exact = r.limit() == 0 && std::io::Read::read(&mut r.into_inner(), &mut [0])? == 0;
+                    anyhow::ensure!(exact, "{:?}: stored content and recorded size differ", e.path);
                 }
                 'l' => {
                     h.set_entry_type(tar::EntryType::Symlink);
@@ -223,9 +238,37 @@ pub(super) fn write_archive(
                 _ => {}
             }
         }
-        t.into_inner()?;
+        // only here: after an error the end is missing, and the archive does not pass for complete
+        t.into_inner()?.finish()?;
     }
     Ok(())
+}
+
+/// What a task writes, and an error instead of the end when the task failed: the client must not
+/// take a file that stops early for a complete one.
+pub(super) struct Download {
+    pub rd: tokio::io::DuplexStream,
+    pub done: tokio::task::JoinHandle<Result<()>>,
+}
+
+impl tokio::io::AsyncRead for Download {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        std::task::ready!(std::pin::Pin::new(&mut self.rd).poll_read(cx, buf))?;
+        if buf.filled().len() > before {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        let failed = !matches!(std::task::ready!(std::pin::Pin::new(&mut self.done).poll(cx)), Ok(Ok(())));
+        std::task::Poll::Ready(if failed {
+            Err(std::io::Error::other("download failed"))
+        } else {
+            Ok(())
+        })
+    }
 }
 
 pub(super) async fn snap_download(
@@ -239,11 +282,25 @@ pub(super) async fn snap_download(
     u.admin()?;
     let s = load(&app, host.clone(), id.clone()).await?;
     let path = if q.path.is_empty() { "/".to_string() } else { q.path.clone() };
-    let sel = select_entries(&s, std::slice::from_ref(&path));
+    let mut sel = select_entries(&s, std::slice::from_ref(&path));
     if sel.is_empty() && path != "/_db" {
         return Err(err(StatusCode::NOT_FOUND, "path not in snapshot"));
     }
     let single = sel.len() == 1 && sel[0].kind == 'f';
+    // counted as a reader first, then GC checked (GC does the reverse): never both at once
+    let reading = super::super::Reader::new(&app);
+    if app.gc_running.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance is running; try again in a few minutes",
+        ));
+    }
+    if single && sel[0].sqlite {
+        let (repo, e) = (app.repo.clone(), sel[0].clone());
+        sel[0].size = tokio::task::spawn_blocking(move || stored_size(&repo, &e))
+            .await
+            .map_err(|e| anyhow::anyhow!(e))??;
+    }
     // Single files can be resumed (HTTP range requests); archives are generated on the fly.
     let range = if single {
         headers
@@ -268,15 +325,7 @@ pub(super) async fn snap_download(
     } else {
         format!("{host}-{id}-{name}.tar.zst")
     };
-    // counted as a reader first, then GC checked (GC does the reverse): never both at once
-    let reading = super::super::Reader::new(&app);
-    if app.gc_running.load(std::sync::atomic::Ordering::SeqCst) {
-        return Err(err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "maintenance is running; try again in a few minutes",
-        ));
-    }
-    tokio::task::spawn_blocking(move || {
+    let done = tokio::task::spawn_blocking(move || {
         let _reading = reading;
         let mut w = tokio_util::io::SyncIoBridge::new(wr);
         let r = if let Some((a, b)) = range {
@@ -286,12 +335,13 @@ pub(super) async fn snap_download(
         } else {
             write_archive(repo, sel, path, zip, &mut w)
         };
-        if let Err(e) = r {
+        if let Err(e) = &r {
             eprintln!("download failed: {e:#}");
         }
         let _ = std::io::Write::flush(&mut w);
+        r
     });
-    let body = Body::from_stream(tokio_util::io::ReaderStream::new(rd));
+    let body = Body::from_stream(tokio_util::io::ReaderStream::new(Download { rd, done }));
     let safe: String = filename
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' })
