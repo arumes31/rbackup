@@ -45,7 +45,7 @@ The numbers below are the versions that `Cargo.toml` and `rbackup version` had, 
 - Restores to the original location refuse symlinks that do not belong to root, and `dr-restore` refuses symlinks below its target.
 - Backups read each file through one open handle and never follow a link that replaced it.
 - Restores hold the checked folder open and set owner, mode and attributes on the open file. A new target folder is readable by the agent only, and a target that another user prepared in a shared folder such as `/var/tmp`, or that leads through another user's link, is refused.
-- Windows: restores refuse links, junctions and mounted volumes on the way, database copies are staged in the protected folder, and the installer takes over an existing data folder.
+- Windows: restores refuse links, junctions and mounted volumes on the way, database copies are staged in the protected folder, and the installer takes over an existing data folder. The first installer left that folder readable for every local user, and updating the agent does not close it: run the current `install-agent.ps1` once more with `-Exe` only, then rotate the host's agent key.
 - Point-in-time recovery no longer trusts links in the log spool or in a base backup.
 - MySQL and MariaDB dumps are loaded with client commands turned off (`--binary-mode`), which needs a client of MySQL 5.6 or MariaDB 5.5 at least.
 - The server closes its database folder to other local users at every start.
