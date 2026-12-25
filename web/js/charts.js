@@ -14,11 +14,11 @@ const label = (x, y, text, anchor) => svg("text", { x, y, "text-anchor": anchor 
 // Line chart. series: [{name, values: [y], color, dash?, xs?}] over xs (a series may bring its
 // own xs, e.g. a trend line); fmt formats y values.
 // Returns a <figure> with an accessible description and a legend.
-export function lineChart({ title, xs, series, fmt, xfmt, height = 140, ymax }) {
+export function lineChart({ title, xs, series, fmt, xfmt, height = 140 }) {
   const W = 560, H = height, L = 64, B = 18, T = 8;
   const w = W - L - 8, h = H - B - T;
   const all = series.flatMap((s) => s.values).filter((v) => Number.isFinite(v));
-  const top = ymax ?? niceMax(Math.max(...all, 0));
+  const top = niceMax(Math.max(...all, 0));
   const xmin = Math.min(...xs), xmax = Math.max(...xs);
   const g = svg("g", { transform: `translate(${L},${T})` });
   for (const f of [0, 0.5, 1]) {
