@@ -1,5 +1,7 @@
 # Verify the first database backup
 
+[Back to the README](../README.md) · [Operator guide](operator-guide.md)
+
 Use one restore-point ID throughout. For a file-only host, skip the database steps and restore representative files as usual. This check is opt-in and does not change backup or maintenance jobs.
 
 1. **Capture:** Before the backup, record each database dump expected for the host. Open the backup result and the restore point created by that job. Investigate every warning; a failed database dump can leave raw data files instead of a consistent dump. Confirm that each expected dump is listed in this restore point, not just an earlier one.

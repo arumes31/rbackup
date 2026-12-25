@@ -1,6 +1,6 @@
 # rbackup operator guide
 
-[Back to the README](../README.md)
+[Back to the README](../README.md) · [How rbackup works](how-it-works.md) · [Verify the first database backup](first-database-restore.md)
 
 ## Database consistency
 
@@ -162,6 +162,7 @@ These values are tied to the original setup; change them when you run your own c
 | `compose.yaml`, `.github/workflows/ci.yml` | public GHCR image `ghcr.io/arumes31/rbackup:latest` | your registry, or build locally with `RBACKUP_IMAGE=rbackup:local` |
 | `Dockerfile` | `org.opencontainers.image.source` label | your repository URL |
 | `deploy/rbackup-agent.service`, `deploy/rbackup-agent.openrc` | start after `tailscaled` / `tailscale` | the service of your VPN (WireGuard, …), or remove it |
-| `.env` (server) | `RBACKUP_LISTEN`, `RBACKUP_DATA_DIR`, `RBACKUP_KEYS_DIR`, `TZ` | your private address, directories and time zone |
+| `.env` (server, from `.env.example`) | `RBACKUP_LISTEN`, `RBACKUP_DATA_DIR`, `RBACKUP_KEYS_DIR` | your private address and directories |
+| Settings → General | default time zone of the schedules (UTC at first; `TZ` does not change it) | your time zone |
 | `deploy-agent.sh` environment | `SERVER_SSH`, `SERVER_URL` | your server's ssh alias and URL |
 | Settings → E-mail alerts | SMTP host, sender, recipients | your mail server |
