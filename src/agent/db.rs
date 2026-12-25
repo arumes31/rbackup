@@ -379,7 +379,10 @@ pub fn detect(ctrs: &[Ctr]) -> Vec<DbInfo> {
 }
 
 const MYSQL_SH: &str = r#"exec "$(command -v mariadb-dump || command -v mysqldump)" "$@""#;
-const MYSQL_CLI_SH: &str = r#"exec "$(command -v mariadb || command -v mysql)" "$@""#;
+/// Loads SQL from stdin. --binary-mode: the client runs `\! command` and `system command` lines
+/// in a shell otherwise, and a dump comes from another machine. Some mariadb-dump versions (e.g.
+/// 10.11.8) start with a client command that their own client rejects in that mode: dropped.
+const MYSQL_CLI_SH: &str = r#"C="$(command -v mariadb || command -v mysql)"; { IFS= read -r l; case "$l" in '/*!999999\-'*|'/*M!999999\-'*) ;; *) printf '%s\n' "$l" ;; esac; cat; } | "$C" --binary-mode "$@""#;
 /// Dump that records the binlog position (a comment), where point-in-time replay starts.
 const MYSQL_PITR_SH: &str = r#"D="$(command -v mariadb-dump || command -v mysqldump)"; case "$D" in *mariadb*) P=--master-data=2 ;; *) P=--source-data=2 ;; esac; exec "$D" "$P" "$@""#;
 
@@ -713,6 +716,38 @@ crond"
         assert_eq!(data_dir(&ls, "mysql"), "/opt/mdb/databases");
         let none = ctr("postgres:16", &[], &[]);
         assert_eq!(data_dir(&none, "postgres"), "");
+    }
+
+    #[test]
+    fn a_loaded_dump_runs_no_shell_commands() {
+        let l = load_cmd("mysql", "", &[], "", "").unwrap();
+        assert!(l.iter().any(|a| a.contains(" --binary-mode ")), "{l:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_sandbox_line_of_a_dump_is_dropped() {
+        use std::io::Write;
+        let d = tempfile::tempdir().unwrap();
+        let client = d.path().join("mariadb");
+        std::fs::write(&client, "#!/bin/sh\ncat\n").unwrap();
+        crate::plat::set_mode(&client, 0o755).unwrap();
+        let path = format!("{}:{}", d.path().display(), std::env::var("PATH").unwrap());
+        for (dump, loaded) in [
+            ("/*!999999\\- enable the sandbox mode */ \n-- x\nSELECT 1;\n", "-- x\nSELECT 1;\n"),
+            ("/*M!999999\\- enable the sandbox mode */ \nSELECT 1;\n", "SELECT 1;\n"),
+            ("-- MySQL dump\n  a\\b\n", "-- MySQL dump\n  a\\b\n"),
+        ] {
+            let mut c = std::process::Command::new("sh")
+                .args(["-c", MYSQL_CLI_SH, "sh"])
+                .env("PATH", &path)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            c.stdin.take().unwrap().write_all(dump.as_bytes()).unwrap();
+            assert_eq!(String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap(), loaded);
+        }
     }
 
     #[test]

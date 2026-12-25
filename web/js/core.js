@@ -45,7 +45,7 @@ export const ICONS = {
   health: "M3 12h4l3-7 4 14 3-7h4", job: "M4 5h16v14H4zM4 9h16M8 13h8", disk: "M4 6h16v12H4zM4 14h16M16 16h.01",
   gear: "M12 9a3 3 0 1 1 0 6 3 3 0 0 1 0-6zM12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9L7 7M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1",
   user: "M12 4a4 4 0 1 1 0 8 4 4 0 0 1 0-8zM4 21c1-4 4-6 8-6s7 2 8 6", mail: "M3 6h18v12H3zM3 7l9 6 9-6",
-  list: "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01", up: "M12 19V5M5 12l7-7 7 7", refresh: "M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5",
+  list: "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01", up: "M12 19V5M5 12l7-7 7 7",
   back: "M15 5l-7 7 7 7", forward: "M9 5l7 7-7 7", collapse: "M5 15l7-7 7 7", expand: "M5 9l7 7 7-7",
   theme: "M12 3a9 9 0 1 0 0 18zM12 3a9 9 0 0 1 0 18", eye: "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM12 9a3 3 0 1 1 0 6 3 3 0 0 1 0-6z",
   clock: "M12 3a9 9 0 1 1 0 18 9 9 0 0 1 0-18zM12 7v5l3 2", calendar: "M4 6h16v14H4zM4 10h16M8 3v5M16 3v5",

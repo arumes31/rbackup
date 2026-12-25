@@ -2,4 +2,6 @@ target/
 dist/
 docs/
 .git/
-*.key
+data/
+.env
+**/*.key

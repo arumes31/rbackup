@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security problem
+    url: https://github.com/arumes31/rbackup/security/advisories/new
+    about: Private report to the maintainers. Please do not open a public issue.
+  - name: Operator guide
+    url: https://github.com/arumes31/rbackup/blob/main/docs/operator-guide.md
+    about: Databases, agents, health checks, copies and disaster recovery.

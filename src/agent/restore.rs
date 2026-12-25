@@ -73,7 +73,7 @@ pub fn target_path(target: &str, p: &str) -> Result<PathBuf> {
 pub fn through_symlink(target: &str, dst: &Path) -> bool {
     let link = |a: &Path| a.symlink_metadata().ok().filter(|m| m.file_type().is_symlink());
     if target.is_empty() {
-        return foreign_link(dst, 0);
+        return trusted_path(dst, 0).is_none();
     }
     let t = Path::new(target);
     dst.ancestors()
@@ -81,44 +81,121 @@ pub fn through_symlink(target: &str, dst: &Path) -> bool {
         .any(|a| link(a).is_some())
 }
 
-/// A symlink not owned by root on the way to `p`, also one reached through a root-owned link
-/// (/srv/app -> /home/alice/current -> /etc): every hop is followed and checked.
-fn foreign_link(p: &Path, depth: u8) -> bool {
+/// `p` with the links on the way resolved; None when one of them is not owned by root, also one
+/// reached through a root-owned link (/srv/app -> /home/alice/current -> /etc). On Windows None for
+/// any link or junction: their owner is not known here.
+fn trusted_path(p: &Path, depth: u8) -> Option<PathBuf> {
     if depth > 40 {
-        return true; // a loop, or deeper than the kernel follows: refuse
+        return None; // a loop, or deeper than the kernel follows: refuse
     }
-    p.ancestors().any(|a| match a.symlink_metadata() {
-        Ok(m) if m.file_type().is_symlink() => {
-            plat::unix_meta(&m).1 != 0 || fs::read_link(a).map_or(true, |t| foreign_link(&a.parent().unwrap_or(a).join(t), depth + 1))
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        if c == std::path::Component::ParentDir {
+            out.pop();
+            continue;
         }
-        _ => false,
-    })
+        let parent = out.clone();
+        out.push(c);
+        if let Ok(m) = out.symlink_metadata()
+            && m.file_type().is_symlink()
+        {
+            if cfg!(windows) || plat::unix_meta(&m).1 != 0 {
+                return None;
+            }
+            out = trusted_path(&parent.join(fs::read_link(&out).ok()?), depth + 1)?;
+        }
+    }
+    Some(out)
+}
+
+/// Where the restore target really is; with `create`, made owner-only when missing. Below a folder
+/// everyone can write to (/var/tmp) any user could have made it first and would own what is restored.
+pub(super) fn prepare_target(target: &str, create: bool) -> Result<PathBuf> {
+    let t = trusted_path(Path::new(target), 0)
+        .with_context(|| format!("{target} leads through a link that is not trusted: name the real folder instead"))?;
+    if create && t.symlink_metadata().is_err() {
+        fs::create_dir_all(t.parent().unwrap_or(&t))?;
+        plat::create_private_dir(&t).with_context(|| format!("creating {target}"))?;
+    }
+    let theirs = |m: &fs::Metadata| ![0, plat::euid()].contains(&plat::unix_meta(m).1);
+    // A network share can report one fixed owner for everything, also for a file made just now:
+    // there that owner says nothing about who made a folder. Any other owner still does: NFS that
+    // only maps root to nobody reports real users.
+    let fixed_owner = || {
+        let at = t.ancestors().find(|a| a.is_dir())?;
+        let m = tempfile::tempfile_in(at).ok()?.metadata().ok()?;
+        theirs(&m).then(|| (plat::device(&m), plat::unix_meta(&m).1))
+    };
+    let foreign = |a: &Path| {
+        let shared = a
+            .parent()
+            .and_then(|p| p.metadata().ok())
+            .is_some_and(|m| plat::unix_meta(&m).0 & 0o002 != 0);
+        shared
+            && a.metadata()
+                .is_ok_and(|m| theirs(&m) && fixed_owner() != Some((plat::device(&m), plat::unix_meta(&m).1)))
+    };
+    if t.ancestors().any(foreign) {
+        bail!("{target} belongs to another user in a folder everyone can write to: restore to a new folder, or one owned by root");
+    }
+    Ok(t)
+}
+
+/// Checks the folder `dir` (see `through_symlink`) and holds it open. On Linux the returned path
+/// leads to that open folder even if its name is given to another one meanwhile.
+/// shortcut: other systems have no such path and use the name that was checked, switch to openat
+/// if restores below folders of untrusted users matter there.
+pub(super) fn pin(target: &str, dir: &Path) -> Result<(Option<fs::File>, PathBuf)> {
+    let real = if target.is_empty() {
+        trusted_path(dir, 0)
+    } else {
+        (!through_symlink(target, dir)).then(|| dir.to_path_buf())
+    };
+    let real = real.with_context(|| format!("{} leads through a symlink that is not trusted", dir.display()))?;
+    let f = plat::open_dir(&real)?;
+    #[cfg(target_os = "linux")]
+    if let Some(f) = f {
+        if plat::real_path(&f, &real)? != real {
+            bail!("{} was replaced during the restore", dir.display());
+        }
+        let at = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&f));
+        return Ok((Some(f), at.into()));
+    }
+    Ok((f, real))
 }
 
 /// Owner, mode, extended attributes and mtime (in that order: chown clears capabilities).
+/// `file` is the open file or folder: by the time its metadata is set, its name may lead
+/// elsewhere. None: `path` is a symlink (never followed), or a folder on Windows.
 /// Returns the number of extended attributes that could not be set.
-pub(super) fn set_meta(path: &Path, e: &Entry, symlink: bool, keep_owner: bool, strip_acls: bool) -> usize {
+pub(super) fn set_meta(path: &Path, file: Option<&fs::File>, e: &Entry, keep_owner: bool, strip_acls: bool) -> usize {
     let mut failed = 0;
     if keep_owner {
-        let _ = plat::lchown(path, e.uid, e.gid);
-        if !symlink {
-            let _ = plat::set_mode(path, e.mode);
+        if let Some(f) = file {
+            let _ = plat::set_file_owner(f, e.uid, e.gid);
+            let _ = plat::set_file_mode(f, e.mode);
             // A default ACL of the target directory is inherited by new files; the backup
             // recorded the real ACLs, so drop any the original did not have.
             if strip_acls {
                 for acl in ["system.posix_acl_access", "system.posix_acl_default"] {
                     if !e.xattrs.iter().any(|(n, _)| n == acl) {
-                        fsx::remove_xattr(path, acl);
+                        fsx::remove_xattr(f, acl);
                     }
                 }
             }
+        } else {
+            let _ = plat::lchown(path, e.uid, e.gid);
+            if e.kind != 'l' {
+                let _ = plat::set_mode(path, e.mode);
+            }
         }
-        failed = fsx::write_xattrs(path, &e.xattrs);
+        failed = fsx::write_xattrs(path, file, &e.xattrs);
     }
-    if symlink {
-        return failed;
-    }
-    let _ = plat::set_mtime(path, e.mtime);
+    let _ = match file {
+        Some(f) => plat::set_file_mtime(f, e.mtime),
+        None if e.kind != 'l' => plat::set_mtime(path, e.mtime),
+        None => Ok(()),
+    };
     failed
 }
 
@@ -187,9 +264,15 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
         total,
         if o.no_meta { ", without owner/permissions" } else { "" }
     ));
+    let target = if o.target.is_empty() {
+        PathBuf::new()
+    } else {
+        prepare_target(o.target, !o.dry_run)?
+    };
     if o.dry_run {
         return restore_plan(&entries, o, rep);
     }
+    let target = target.to_str().context("the target path is not valid UTF-8")?;
     let limit = Some(upload::Limiter::new(o.bwlimit_kbit));
     let live = rep.live.clone();
     if let Some(l) = &limit {
@@ -203,11 +286,11 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
     }
     let mut dirs = vec![];
     for e in &entries {
-        let mut dst = target_path(o.target, &e.path)?;
+        let mut dst = target_path(target, &e.path)?;
         let before = done;
         let res: Result<bool> = (|| match e.kind {
             // a file or link at dst itself is replaced by the rename below, never followed
-            _ if through_symlink(o.target, if e.kind == 'd' { &dst } else { dst.parent().unwrap_or(&dst) }) => {
+            _ if through_symlink(target, if e.kind == 'd' { &dst } else { dst.parent().unwrap_or(&dst) }) => {
                 bail!(
                     "refusing to restore through a symlink (below the target, or not owned by root): {}",
                     dst.display()
@@ -217,7 +300,8 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
                 fs::create_dir_all(&dst)?;
                 if o.resume {
                     // temp files of the interrupted run (written, never renamed into place)
-                    for f in fs::read_dir(&dst).into_iter().flatten().flatten() {
+                    let (_open, at) = pin(target, &dst)?;
+                    for f in fs::read_dir(at).into_iter().flatten().flatten() {
                         if f.file_name().to_string_lossy().starts_with(".rbackup-tmp-") {
                             let _ = fs::remove_file(f.path());
                         }
@@ -227,9 +311,12 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
                 Ok(true)
             }
             'l' | 'f' => {
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent)?;
-                }
+                let (Some(parent), Some(name)) = (dst.parent(), dst.file_name()) else {
+                    bail!("not a file name")
+                };
+                fs::create_dir_all(parent)?;
+                let (_open, at) = pin(target, parent)?;
+                dst = at.join(name);
                 if o.resume {
                     // rename mode wrote new files under their own name, existing ones next to it
                     let renamed = PathBuf::from(format!("{}.rbackup-restored", dst.display()));
@@ -246,15 +333,16 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
                     }
                 }
                 let tmp = dst.with_file_name(format!(".rbackup-tmp-{}", rand::random::<u64>()));
-                if e.kind == 'l' {
+                let file = if e.kind == 'l' {
                     plat::symlink(e.target.as_deref().unwrap_or(""), &tmp)?;
+                    None
                 } else {
                     // The default permissions (umask, default ACLs) are kept for restores without
                     // metadata, but the content stays owner-only until complete: a restored
                     // /etc/shadow must not be readable meanwhile. The file is still empty here.
                     let f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
                     let default_perm = f.metadata()?.permissions();
-                    plat::set_mode(&tmp, 0o600)?;
+                    plat::set_file_mode(&f, 0o600)?;
                     let written = if e.sparse {
                         let mut w = fsx::SparseWriter::new(f);
                         fetch_file(c, e, &mut w, limit.as_deref(), &mut done, Some(&*live), o.ids).and_then(|_| Ok(w.finish()?))
@@ -262,18 +350,21 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
                         let mut f = f;
                         fetch_file(c, e, &mut f, limit.as_deref(), &mut done, Some(&*live), o.ids).map(|_| f)
                     };
-                    match written {
-                        Ok(f) => f.sync_all()?,
+                    let f = match written {
+                        Ok(f) => f,
                         Err(err) => {
                             let _ = fs::remove_file(&tmp);
                             return Err(err);
                         }
-                    }
+                    };
+                    f.sync_all()?;
                     if o.no_meta {
-                        fs::set_permissions(&tmp, default_perm)?;
+                        f.set_permissions(default_perm)?;
                     }
-                }
-                xattr_failed += set_meta(&tmp, e, e.kind == 'l', !o.no_meta, o.strip_acls);
+                    Some(f)
+                };
+                xattr_failed += set_meta(&tmp, file.as_ref(), e, !o.no_meta, o.strip_acls);
+                drop(file); // Windows does not rename an open file
                 fs::rename(&tmp, &dst)?;
                 Ok(true)
             }
@@ -307,14 +398,10 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
     // Directory metadata last, deepest first, so file writes do not bump mtimes again.
     for (d, e) in dirs.iter().rev() {
         // checked again: a directory may have been swapped for a symlink while files were written
-        if through_symlink(o.target, d) {
-            rep.log(format!(
-                "ERROR {}: became a symlink during the restore, metadata not set",
-                d.display()
-            ));
-            continue;
+        match pin(target, d) {
+            Ok((f, at)) => xattr_failed += set_meta(&at, f.as_ref(), e, !o.no_meta, o.strip_acls),
+            Err(err) => rep.log(format!("ERROR {}: {err:#}, metadata not set", d.display())),
         }
-        xattr_failed += set_meta(d, e, false, !o.no_meta, o.strip_acls);
     }
     if xattr_failed > 0 {
         rep.log(format!(
@@ -340,9 +427,13 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
 pub(super) fn restore_plan(entries: &[Entry], o: &RestoreOpts, rep: &mut Reporter) -> Result<serde_json::Value> {
     let (mut new, mut replace, mut skip, mut rename, mut bytes) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut shown = 0;
-    for e in entries.iter().filter(|e| e.kind != 'd') {
+    for e in entries {
         let dst = target_path(o.target, &e.path)?;
-        let action = if through_symlink(o.target, dst.parent().unwrap_or(&dst)) {
+        let refused = through_symlink(o.target, if e.kind == 'd' { &dst } else { dst.parent().unwrap_or(&dst) });
+        if e.kind == 'd' && !refused {
+            continue;
+        }
+        let action = if refused {
             skip += 1;
             "refuse (passes through a symlink below the target)"
         } else if dst.symlink_metadata().is_err() {

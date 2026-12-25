@@ -1,6 +1,6 @@
 # rbackup operator guide
 
-[Back to the README](../README.md)
+[Back to the README](../README.md) · [How rbackup works](how-it-works.md) · [Verify the first database backup](first-database-restore.md)
 
 ## Database consistency
 
@@ -10,7 +10,7 @@ Before every backup the agent detects databases running natively or in Docker an
 |---|---|
 | PostgreSQL (incl. Immich) | `pg_dumpall --clean --if-exists`, streamed into the snapshot as `/_db/<container>/postgres.sql`; in addition each database as `/_db/<container>/postgres/<db>.dump` (`pg_dump -Fc -Z0`, per host option, on by default) so one database or one table can be restored |
 | PostgreSQL under Patroni | same, connecting with `connect_address`, superuser and TLS settings from the Patroni config (read at dump time, never stored) |
-| MySQL / MariaDB | `mariadb-dump`/`mysqldump --single-transaction` (`--lock-all-tables` for Aria images) |
+| MySQL / MariaDB | `mariadb-dump`/`mysqldump --single-transaction` (`--lock-all-tables` for Aria images); a restore needs a client of MySQL 5.6 or MariaDB 5.5 at least |
 | MongoDB | `mongodump --archive` |
 | Redis / Valkey | `BGSAVE` (password from env or `--requirepass`), then the fresh RDB file is backed up |
 | SQLite (any file with the SQLite header) | online backup API copy; incrementals reuse the copy while the database file and its `-wal` are unchanged (WAL writes change the `-wal`), otherwise it is copied again; old `-wal`/`-shm` files are left out |
@@ -162,6 +162,7 @@ These values are tied to the original setup; change them when you run your own c
 | `compose.yaml`, `.github/workflows/ci.yml` | public GHCR image `ghcr.io/arumes31/rbackup:latest` | your registry, or build locally with `RBACKUP_IMAGE=rbackup:local` |
 | `Dockerfile` | `org.opencontainers.image.source` label | your repository URL |
 | `deploy/rbackup-agent.service`, `deploy/rbackup-agent.openrc` | start after `tailscaled` / `tailscale` | the service of your VPN (WireGuard, …), or remove it |
-| `.env` (server) | `RBACKUP_LISTEN`, `RBACKUP_DATA_DIR`, `RBACKUP_KEYS_DIR`, `TZ` | your private address, directories and time zone |
+| `.env` (server, from `.env.example`) | `RBACKUP_LISTEN`, `RBACKUP_DATA_DIR`, `RBACKUP_KEYS_DIR` | your private address and directories |
+| Settings → General | default time zone of the schedules (UTC at first; `TZ` does not change it) | your time zone |
 | `deploy-agent.sh` environment | `SERVER_SSH`, `SERVER_URL` | your server's ssh alias and URL |
 | Settings → E-mail alerts | SMTP host, sender, recipients | your mail server |

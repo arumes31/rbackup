@@ -171,7 +171,12 @@ pub(super) fn is_sqlite(f: &fs::File, len: u64) -> bool {
 pub(super) fn sqlite_copy(src: &Path, tmpdir: &Path) -> Result<PathBuf> {
     use rusqlite::{Connection, OpenFlags};
     let dst = tmpdir.join(format!("sqlite-{}.db", rand::random::<u64>()));
-    let s = Connection::open_with_flags(src, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    // `src` is the file's real path here (plat::real_path): a link on it was put there since
+    if cfg!(target_os = "linux") {
+        flags |= OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    }
+    let s = Connection::open_with_flags(src, flags)?;
     s.busy_timeout(Duration::from_secs(30))?;
     let mut d = Connection::open(&dst)?;
     {
@@ -220,6 +225,13 @@ pub(super) const CHECKPOINT: &str = "/var/lib/rbackup/checkpoint.json.zst";
 pub(super) const PARENT_CACHE: &str = "C:/ProgramData/rbackup/state/parent.json.zst";
 #[cfg(windows)]
 pub(super) const CHECKPOINT: &str = "C:/ProgramData/rbackup/state/checkpoint.json.zst";
+
+/// Where database copies are staged. Windows has no owner-only mode for a new folder: it inherits
+/// the permissions the installer gave the agent's own one.
+#[cfg(unix)]
+const STAGING: &str = "/var/tmp";
+#[cfg(windows)]
+pub(super) const STAGING: &str = STATE_DIR;
 
 /// Agent state holds file lists of the host: root-only directory and files.
 pub(super) fn write_state(path: &str, data: &[u8]) -> Result<()> {
@@ -433,21 +445,14 @@ pub(super) fn backup(c: &Client, b: &BackupJob, rep: &mut Reporter) -> Result<se
     }
 
     // unpredictable and created fresh: another local user cannot prepare it in advance
-    let tmpdir = PathBuf::from(format!("/var/tmp/rbackup-{job}-{:016x}", rand::random::<u64>()));
-    fs::create_dir_all("/var/tmp")?;
-    {
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut b = fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-        b.create(&tmpdir)?;
-    }
+    let tmpdir = PathBuf::from(format!("{STAGING}/rbackup-{job}-{:016x}", rand::random::<u64>()));
+    fs::create_dir_all(STAGING)?;
+    plat::create_private_dir(&tmpdir)?;
     // Staged database copies: private to the agent, and not a directory another user prepared.
     #[cfg(unix)]
     {
         let m = fs::symlink_metadata(&tmpdir)?;
-        // SAFETY: geteuid has no preconditions.
-        if !m.is_dir() || std::os::unix::fs::MetadataExt::uid(&m) != unsafe { libc::geteuid() } {
+        if !m.is_dir() || std::os::unix::fs::MetadataExt::uid(&m) != plat::euid() {
             bail!("{} is not a directory owned by the agent", tmpdir.display());
         }
         fs::set_permissions(&tmpdir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
@@ -960,7 +965,15 @@ pub(super) fn walk(
                     }
                     entries.push(en);
                 } else {
-                    match file_content(up, e.path(), &m, tmpdir) {
+                    let read = plat::open_regular(e.path()).map_err(anyhow::Error::from).and_then(|(f, m)| {
+                        // owner and mode of the file that is read, whatever its name led to before
+                        en = Entry {
+                            xattrs: std::mem::take(&mut en.xattrs),
+                            ..meta_entry(&path, &m, 'f')
+                        };
+                        file_content(up, f, &m, e.path(), tmpdir)
+                    });
+                    match read {
                         Ok((chunks, hash, size, sqlite, copied, warn, sig)) => {
                             // A database is never reused by incrementals (WAL writes keep the
                             // mtime); its -wal/-shm are only dropped when the online copy worked.
@@ -1044,15 +1057,14 @@ pub(super) fn walk(
 /// source fingerprint for reusing the copy)
 pub(super) type Content = (Vec<String>, String, u64, bool, bool, Option<String>, Option<String>);
 
-pub(super) fn file_content(up: &mut Uploader, p: &Path, m: &fs::Metadata, tmpdir: &Path) -> Result<Content> {
-    let f = fs::File::open(p)?;
+pub(super) fn file_content(up: &mut Uploader, f: fs::File, m: &fs::Metadata, p: &Path, tmpdir: &Path) -> Result<Content> {
     let mut sqlite_warn = None;
     let sqlite = m.len() <= SQLITE_MAX && is_sqlite(&f, m.len());
     if sqlite {
         let before = sqlite_source(p);
-        match sqlite_copy(p, tmpdir) {
+        match plat::real_path(&f, p).map_err(Into::into).and_then(|p| sqlite_copy(&p, tmpdir)) {
             Ok(copy) => {
-                let r = up.file(&copy);
+                let r = fs::File::open(&copy).map_err(Into::into).and_then(|f| up.file(f));
                 let _ = fs::remove_file(&copy);
                 let (c, h, s) = r?;
                 let sig = sqlite_signature(before, sqlite_source(p));
@@ -1066,7 +1078,6 @@ pub(super) fn file_content(up: &mut Uploader, p: &Path, m: &fs::Metadata, tmpdir
             }
         }
     }
-    drop(f);
-    let (c, h, s) = up.file(p)?;
+    let (c, h, s) = up.file(f)?;
     Ok((c, h, s, sqlite, false, sqlite_warn, None))
 }

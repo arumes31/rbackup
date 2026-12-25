@@ -165,17 +165,28 @@ impl App {
 /// (free, total) bytes of the filesystem holding `p`; zeros when it cannot be read.
 pub use crate::plat::disk_space;
 
+/// The database holds the mail and S3 secrets: its folder is for the service user only, also one
+/// an earlier version created with other permissions.
+fn private_db_dir(data: &std::path::Path) -> Result<PathBuf> {
+    let dir = data.join("db");
+    std::fs::create_dir_all(&dir)?;
+    if let Err(e) = crate::plat::set_mode(&dir, 0o700) {
+        eprintln!("WARNING: cannot restrict {} to this user: {e}", dir.display());
+    }
+    Ok(dir)
+}
+
 pub async fn run_server() -> Result<()> {
     let data = PathBuf::from(std::env::var("RBACKUP_DATA").unwrap_or_else(|_| "/data".into()));
     let listen = std::env::var("RBACKUP_LISTEN").unwrap_or_else(|_| "0.0.0.0:8470".into());
     let key_path = std::env::var("RBACKUP_KEY")
         .map(PathBuf::from)
         .unwrap_or_else(|_| data.join("keys/repo.key"));
-    std::fs::create_dir_all(data.join("db"))?;
+    let db_dir = private_db_dir(&data)?;
     let key = load_or_create_key(&key_path)?;
     let repo = Arc::new(Repo::open(&data.join("repo"), key)?);
     let sign = ed25519_dalek::SigningKey::from_bytes(&load_or_create_key(&data.join("keys/agent-sign.key"))?);
-    let conn = db::open(&data.join("db/rbackup.db"))?;
+    let conn = db::open(&db_dir.join("rbackup.db"))?;
     web::ensure_admin(&conn, &data)?;
     reindex(&conn, &repo)?;
     pitr::reindex(&conn, &repo)?;
@@ -1282,6 +1293,16 @@ mod tests {
         assert_eq!(sel("/").len(), 4);
         assert_eq!(sel("//").len(), 4);
         assert!(sel("/dat").is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_existing_database_folder_is_closed_to_others() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("db")).unwrap();
+        crate::plat::set_mode(&d.path().join("db"), 0o755).unwrap();
+        let dir = private_db_dir(d.path()).unwrap();
+        assert_eq!(crate::plat::unix_meta(&std::fs::metadata(dir).unwrap()).0, 0o700);
     }
 
     #[test]

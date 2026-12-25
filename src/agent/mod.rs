@@ -43,7 +43,7 @@ pub const STATE_DIR: &str = "/var/lib/rbackup";
 #[cfg(windows)]
 pub const STATE_DIR: &str = "C:/ProgramData/rbackup/state";
 
-/// Backups should not slow down the services on the host: lowest CPU and idle I/O priority,
+/// Backups should not slow down the services on the host: low CPU and lowest best-effort I/O priority,
 /// inherited by every thread and child process (systemd sets the same; OpenRC does not).
 fn lower_priority() {
     // SAFETY: plain syscalls on the calling process; failures only leave the default priority.
@@ -246,7 +246,8 @@ mod tests {
         let mut e = meta_entry("/f", &fs::metadata(&p).unwrap(), 'f');
         e.mtime = 1_700_000_000_123_456_789;
         assert!(!already_restored(&p, &e), "mtime not set yet: an unfinished file");
-        set_meta(&p, &e, false, false, false);
+        let f = fs::File::options().write(true).open(&p).unwrap();
+        set_meta(&p, Some(&f), &e, false, false);
         assert!(already_restored(&p, &e));
         e.size = 6;
         assert!(!already_restored(&p, &e));
@@ -386,6 +387,298 @@ CREATE TABLE t (x int);"
             assert!(through_symlink("", &t.join("via/cron.d")));
         } // else: running as root without CAP_CHOWN, no foreign link to test with
         assert!(!through_symlink("", &t.join("etc")));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_file_swapped_for_a_link_or_fifo_is_not_read() {
+        let d = tempfile::tempdir().unwrap();
+        let secret = d.path().join("secret.db");
+        let conn = rusqlite::Connection::open(&secret).unwrap();
+        conn.execute_batch("CREATE TABLE t(x)").unwrap();
+        let link = d.path().join("mine.db");
+        plat::symlink(&secret, &link).unwrap();
+        assert!(plat::open_regular(&link).is_err());
+        assert!(sqlite_copy(&link, d.path()).is_err());
+        let fifo = d.path().join("fifo");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        assert!(plat::open_regular(&fifo).is_err(), "and does not wait for a writer");
+        let (f, m) = plat::open_regular(&secret).unwrap();
+        assert_eq!(m.len(), fs::metadata(&secret).unwrap().len());
+        assert_eq!(plat::real_path(&f, &secret).unwrap(), secret.canonicalize().unwrap());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn spool_notes_replace_a_planted_link() {
+        let d = tempfile::tempdir().unwrap();
+        let (dir, victim) = (d.path().join("db"), d.path().join("host-file"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(&victim, "host").unwrap();
+        plat::symlink(&victim, dir.join(".last")).unwrap();
+        pitr::note(&dir, ".last", b"binlog.000002").unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"host");
+        assert_eq!(plat::open_regular(&dir.join(".last")).unwrap().1.len(), 13);
+    }
+
+    /// A server with one restore job of these files; `on_chunk` runs before each chunk is sent.
+    #[cfg(unix)]
+    fn serve(files: Vec<(Entry, Vec<u8>)>, on_chunk: impl Fn() + Send + 'static) -> Client {
+        use std::io::BufRead;
+        let (mut entries, mut chunks) = (vec![], HashMap::new());
+        for (mut e, data) in files {
+            let h = crate::repo::hash_hex(&data);
+            (e.size, e.chunks) = (data.len() as u64, vec![h.clone()]);
+            chunks.insert(h, zstd::encode_all(&data[..], 1).unwrap());
+            entries.push(e);
+        }
+        let entries = zstd::encode_all(&serde_json::to_vec(&entries).unwrap()[..], 1).unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+                let (mut req, mut len) = (String::new(), 0);
+                r.read_line(&mut req).unwrap();
+                loop {
+                    let mut h = String::new();
+                    r.read_line(&mut h).unwrap();
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    if h.trim().is_empty() {
+                        break;
+                    }
+                }
+                std::io::copy(&mut r.take(len), &mut std::io::sink()).unwrap();
+                let path = req.split(' ').nth(1).unwrap();
+                let body = if path.ends_with("/entries") {
+                    &entries[..]
+                } else if let Some((_, h)) = path.split_once("/chunk/") {
+                    on_chunk();
+                    &chunks[h][..]
+                } else {
+                    br#"{"cancel":false}"#
+                };
+                write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+                s.write_all(body).unwrap();
+            }
+        });
+        Client::new(&url, "key")
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_base_backup_cannot_lead_out_of_the_data_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let (file, folder) = (d.path().join("host-file"), d.path().join("host-folder"));
+        fs::write(&file, "host").unwrap();
+        fs::create_dir(&folder).unwrap();
+        let (_, uid, gid, _) = plat::unix_meta(&fs::metadata(d.path()).unwrap());
+        let segment = "000000010000000000000001";
+        for (i, (link, to, usable)) in [
+            ("PG_VERSION", &file, false),
+            ("postgresql.auto.conf", &file, false),
+            ("recovery.signal", &file, false),
+            ("pitr_wal", &folder, true),
+            (format!("pitr_wal/{segment}").as_str(), &file, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut t = tar::Builder::new(vec![]);
+            let mut h = tar::Header::new_gnu();
+            h.set_mode(0o600);
+            h.set_uid(uid.into());
+            h.set_gid(gid.into());
+            if link != "PG_VERSION" {
+                h.set_size(3);
+                t.append_data(&mut h.clone(), "PG_VERSION", &b"17\n"[..]).unwrap();
+            }
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            t.append_link(&mut h, link, to).unwrap();
+            let e = |p: &str| file_entry(p.into(), 0, vec![], String::new(), 0);
+            let mut files = vec![
+                (e("/_db/pg/pitr-base.tar"), t.into_inner().unwrap()),
+                (e(&format!("/_pitr/pg/postgres/{segment}")), b"wal".to_vec()),
+            ];
+            files.iter_mut().for_each(|(e, _)| e.hash = None);
+            let c = serve(files, || ());
+            let target = d.path().join(format!("data{i}"));
+            let r = pitr::restore(
+                &c,
+                1,
+                "postgres",
+                target.to_str().unwrap(),
+                1_700_000_000,
+                ChunkIds::Plain,
+                &mut Reporter::new(&c, 1),
+            );
+            assert_eq!(r.is_ok(), usable, "{link}: {r:?}");
+            assert_eq!(fs::read(&file).unwrap(), b"host", "{link}");
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), 0, "{link}");
+            if usable {
+                assert_eq!(fs::read(target.join("pitr_wal").join(segment)).unwrap(), b"wal");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_dry_run_reports_folders_that_would_be_refused() {
+        let d = tempfile::tempdir().unwrap();
+        plat::symlink("/etc", d.path().join("link")).unwrap();
+        let folder = |p: &str| {
+            let mut e = file_entry(p.into(), 0, vec![], String::new(), 0);
+            e.kind = 'd';
+            e
+        };
+        let c = serve(vec![(folder("/link"), vec![]), (folder("/new"), vec![])], || {});
+        let o = RestoreOpts {
+            target: d.path().to_str().unwrap(),
+            overwrite: "overwrite",
+            bwlimit_kbit: 0,
+            dry_run: true,
+            no_meta: false,
+            strip_acls: false,
+            ids: ChunkIds::Plain,
+            resume: false,
+        };
+        let plan = restore(&c, 1, &o, &mut Reporter::new(&c, 1)).unwrap();
+        assert_eq!((&plan["skip"], &plan["new"]), (&1.into(), &0.into()), "{plan}");
+        assert!(!d.path().join("new").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn swapping_the_temp_file_does_not_redirect_its_metadata() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let (target, victim) = (d.path().join("restore"), d.path().join("host-file"));
+        fs::create_dir(&target).unwrap();
+        fs::write(&victim, "host").unwrap();
+        plat::set_mode(&victim, 0o600).unwrap();
+        let mut e = file_entry("/f".into(), 0, vec![], String::new(), 0);
+        (e.mode, e.hash) = (0o666, None);
+        let (t, v) = (target.clone(), victim.clone());
+        let c = serve(vec![(e, b"data".to_vec())], move || {
+            // what the owner of the folder can do while the file downloads
+            for f in fs::read_dir(&t).unwrap().flatten() {
+                fs::remove_file(f.path()).unwrap();
+                plat::symlink(&v, f.path()).unwrap();
+            }
+        });
+        for no_meta in [false, true] {
+            let o = RestoreOpts {
+                target: target.to_str().unwrap(),
+                overwrite: "overwrite",
+                bwlimit_kbit: 0,
+                dry_run: false,
+                no_meta,
+                strip_acls: false,
+                ids: ChunkIds::Plain,
+                resume: false,
+            };
+            restore(&c, 1, &o, &mut Reporter::new(&c, 1)).unwrap();
+            let m = fs::metadata(&victim).unwrap();
+            assert_eq!(m.permissions().mode() & 0o777, 0o600, "no_meta: {no_meta}");
+        }
+        plat::symlink(&target, d.path().join("folder")).unwrap();
+        assert!(
+            plat::open_dir(&d.path().join("folder")).is_err(),
+            "nor is a link taken for a folder"
+        );
+        assert!(plat::open_dir(&target).unwrap().is_some());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn writes_stay_in_the_folder_that_was_checked() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().canonicalize().unwrap().join("restore");
+        let elsewhere = d.path().join("elsewhere");
+        fs::create_dir_all(t.join("sub")).unwrap();
+        fs::create_dir(&elsewhere).unwrap();
+        let ts = t.to_str().unwrap();
+        for target in [ts, ""] {
+            let (_open, at) = pin(target, &t.join("sub")).unwrap();
+            fs::rename(t.join("sub"), t.join("moved")).unwrap();
+            plat::symlink(&elsewhere, t.join("sub")).unwrap();
+            fs::write(at.join("f"), "x").unwrap();
+            assert!(t.join("moved/f").exists());
+            assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+            assert!(pin(ts, &t.join("sub")).is_err(), "already swapped");
+            fs::remove_file(t.join("sub")).unwrap();
+            fs::rename(t.join("moved"), t.join("sub")).unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_target_another_user_prepared_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| plat::unix_meta(&fs::metadata(p).unwrap()).0 & 0o7777;
+        let shared = d.path().canonicalize().unwrap().join("shared");
+        fs::create_dir(&shared).unwrap();
+        plat::set_mode(&shared, 0o1777).unwrap();
+        let t = shared.join("restore");
+        assert_eq!(prepare_target(t.to_str().unwrap(), false).unwrap(), t);
+        assert!(!t.exists(), "a dry run creates nothing");
+        for _ in 0..2 {
+            assert_eq!(prepare_target(t.to_str().unwrap(), true).unwrap(), t, "new, then its own");
+            assert_eq!(mode(&t), 0o700);
+        }
+        plat::symlink(&t, shared.join("link")).unwrap();
+        if plat::lchown(&t, 1000, 1000).is_err() || plat::lchown(&shared.join("link"), 1000, 1000).is_err() {
+            return; // not root: no folder of another user to test with
+        }
+        assert!(prepare_target(t.to_str().unwrap(), true).is_err());
+        assert!(prepare_target(t.to_str().unwrap(), false).is_err());
+        assert!(prepare_target(t.join("below").to_str().unwrap(), true).is_err());
+        assert!(prepare_target(shared.join("link/x").to_str().unwrap(), true).is_err());
+        // a share that maps root to nobody: only a folder of nobody can be the agent's own
+        #[cfg(target_os = "linux")]
+        for (owner, ok) in [(1000, false), (65534, true)] {
+            plat::set_mode(d.path(), 0o755).unwrap();
+            plat::set_mode(&t, 0o777).unwrap();
+            plat::lchown(&t, owner, owner).unwrap();
+            // SAFETY: changes only the user this thread works on files as
+            unsafe { libc::setfsuid(65534) };
+            let r = prepare_target(t.to_str().unwrap(), true);
+            unsafe { libc::setfsuid(0) };
+            assert_eq!(r.is_ok(), ok, "owner {owner}: {r:?}");
+        }
+        plat::set_mode(&shared, 0o755).unwrap();
+        assert!(
+            prepare_target(t.to_str().unwrap(), true).is_ok(),
+            "a user's folder elsewhere is a choice"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn junctions_are_not_followed() {
+        let d = tempfile::tempdir().unwrap();
+        let (real, link) = (d.path().join("real"), d.path().join("link"));
+        fs::create_dir(&real).unwrap();
+        // a junction, unlike a symlink, needs no privilege
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .status();
+        assert!(made.unwrap().success());
+        assert!(!through_symlink("", &real.join("f")));
+        assert!(through_symlink("", &link.join("f")));
+        assert!(prepare_target(link.to_str().unwrap(), true).is_err());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn database_copies_are_staged_in_the_protected_folder() {
+        assert!(Path::new(STAGING).starts_with(Path::new(CONFIG).parent().unwrap()));
     }
 
     #[test]

@@ -94,9 +94,84 @@ pub fn read_exact_at(f: &File, mut buf: &mut [u8], mut off: u64) -> io::Result<(
     Ok(())
 }
 
+/// Open the regular file `p` and return what is known about the file that was opened. The name
+/// may have been swapped since it was listed: a link is not followed (a user could have root
+/// read any file as theirs) and a FIFO is not waited for.
+pub fn open_regular(p: &Path) -> io::Result<(File, Metadata)> {
+    #[cfg(target_os = "linux")]
+    let f = {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let c = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(p.as_os_str()))?;
+        // O_PATH takes hold of the name without opening a FIFO or device behind it (O_NONBLOCK
+        // would do for a FIFO, but fails on files under a lease, e.g. those Samba has open).
+        // Not OpenOptions: it drops the flag on musl, where O_ACCMODE includes O_PATH.
+        // SAFETY: a valid C string; the descriptor is new and owned by the File alone.
+        let at = unsafe {
+            match libc::open(c.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) {
+                -1 => return Err(io::Error::last_os_error()),
+                fd => File::from_raw_fd(fd),
+            }
+        };
+        if !at.metadata()?.is_file() {
+            return Err(io::Error::other("no longer a regular file"));
+        }
+        // callers skip a file that is "not found" as vanished: a missing /proc must not look like that
+        File::open(format!("/proc/self/fd/{}", at.as_raw_fd())).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound if !Path::new("/proc/self/fd").exists() => io::Error::other("cannot read files without /proc"),
+            _ => e,
+        })?
+    };
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let f = {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(p)?
+    };
+    #[cfg(windows)]
+    let f = File::open(p)?;
+    let m = f.metadata()?;
+    if !m.is_file() {
+        return Err(io::Error::other("no longer a regular file"));
+    }
+    Ok((f, m))
+}
+
+/// Where the open file or folder `f` really is, without links (Linux; elsewhere the path `p`
+/// it was opened by).
+pub fn real_path(f: &File, p: &Path) -> io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = p;
+        fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(f)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = f;
+        Ok(p.to_path_buf())
+    }
+}
+
+/// Open the folder `p` itself, not a link's target. Windows: None (a folder's metadata is set by
+/// name there).
+#[cfg(unix)]
+pub fn open_dir(p: &Path) -> io::Result<Option<File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(p)
+        .map(Some)
+}
+
+#[cfg(windows)]
+pub fn open_dir(_: &Path) -> io::Result<Option<File>> {
+    Ok(None)
+}
+
 /// Set the modification time (ns since the epoch); also on read-only files and directories.
 pub fn set_mtime(p: &Path, ns: i64) -> io::Result<()> {
-    let t = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(ns.max(0) as u64);
     #[cfg(unix)]
     let f = File::open(p)?;
     // FILE_WRITE_ATTRIBUTES is enough to set times and is allowed on read-only files;
@@ -106,7 +181,11 @@ pub fn set_mtime(p: &Path, ns: i64) -> io::Result<()> {
         use std::os::windows::fs::OpenOptionsExt;
         OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(p)?
     };
-    f.set_modified(t)
+    set_file_mtime(&f, ns)
+}
+
+pub fn set_file_mtime(f: &File, ns: i64) -> io::Result<()> {
+    f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(ns.max(0) as u64))
 }
 
 /// A recorded mtime as this platform's filesystems keep it (Windows: 100 ns steps).
@@ -154,6 +233,38 @@ pub fn set_file_mode(f: &File, mode: u32) -> io::Result<()> {
     f.set_permissions(perm)
 }
 
+/// A new folder only this user can enter; fails when the name is taken. Windows: inherited ACLs.
+pub fn create_private_dir(p: &Path) -> io::Result<()> {
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut b = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(p)
+}
+
+/// The filesystem a file is on (Windows: always 0).
+#[cfg(unix)]
+pub fn device(m: &Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::dev(m)
+}
+
+#[cfg(windows)]
+pub fn device(_: &Metadata) -> u64 {
+    0
+}
+
+/// Uid this process works as (Windows: 0, like the owner in `unix_meta`).
+#[cfg(unix)]
+pub fn euid() -> u32 {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(windows)]
+pub fn euid() -> u32 {
+    0
+}
+
 /// Creation mode of a new file (before the umask); Windows: inherited ACLs instead.
 #[cfg(unix)]
 pub fn create_mode(o: &mut OpenOptions, mode: u32) -> &mut OpenOptions {
@@ -172,6 +283,16 @@ pub fn lchown(p: &Path, uid: u32, gid: u32) -> io::Result<()> {
 
 #[cfg(windows)]
 pub fn lchown(_: &Path, _: u32, _: u32) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn set_file_owner(f: &File, uid: u32, gid: u32) -> io::Result<()> {
+    std::os::unix::fs::fchown(f, Some(uid), Some(gid))
+}
+
+#[cfg(windows)]
+pub fn set_file_owner(_: &File, _: u32, _: u32) -> io::Result<()> {
     Ok(())
 }
 
