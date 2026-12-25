@@ -38,7 +38,8 @@ The numbers below are the versions that `Cargo.toml` and `rbackup version` had, 
 - Schedules close to midnight start on the right day.
 - Several races between cleanup, uploads and running restores could lose chunks.
 - A folder of the repository that cannot be read is an error and no longer counts as empty.
-- An unchanged SQLite database was recorded with the size of the live file instead of its copy, which could break downloads of its folder. Restores were not affected. Downloads from older restore points work too.
+- An unchanged SQLite database was recorded with the size of the live file instead of its copy, so a `.tar.zst` download of its folder could contain a broken database and miss the files after it, without an error. Restores were not affected. Downloads from older restore points are complete now, too.
+- A download that fails half-way is reported as failed. Until now an incomplete archive could look complete.
 - `dr-restore` replaces each file in one step, so an interrupted restore keeps the previous file.
 
 ### Security
