@@ -527,6 +527,32 @@ CREATE TABLE t (x int);"
 
     #[test]
     #[cfg(unix)]
+    fn a_dry_run_reports_folders_that_would_be_refused() {
+        let d = tempfile::tempdir().unwrap();
+        plat::symlink("/etc", d.path().join("link")).unwrap();
+        let folder = |p: &str| {
+            let mut e = file_entry(p.into(), 0, vec![], String::new(), 0);
+            e.kind = 'd';
+            e
+        };
+        let c = serve(vec![(folder("/link"), vec![]), (folder("/new"), vec![])], || {});
+        let o = RestoreOpts {
+            target: d.path().to_str().unwrap(),
+            overwrite: "overwrite",
+            bwlimit_kbit: 0,
+            dry_run: true,
+            no_meta: false,
+            strip_acls: false,
+            ids: ChunkIds::Plain,
+            resume: false,
+        };
+        let plan = restore(&c, 1, &o, &mut Reporter::new(&c, 1)).unwrap();
+        assert_eq!((&plan["skip"], &plan["new"]), (&1.into(), &0.into()), "{plan}");
+        assert!(!d.path().join("new").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn swapping_the_temp_file_does_not_redirect_its_metadata() {
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
@@ -612,6 +638,18 @@ CREATE TABLE t (x int);"
         assert!(prepare_target(t.to_str().unwrap(), false).is_err());
         assert!(prepare_target(t.join("below").to_str().unwrap(), true).is_err());
         assert!(prepare_target(shared.join("link/x").to_str().unwrap(), true).is_err());
+        // a share that maps root to nobody: only a folder of nobody can be the agent's own
+        #[cfg(target_os = "linux")]
+        for (owner, ok) in [(1000, false), (65534, true)] {
+            plat::set_mode(d.path(), 0o755).unwrap();
+            plat::set_mode(&t, 0o777).unwrap();
+            plat::lchown(&t, owner, owner).unwrap();
+            // SAFETY: changes only the user this thread works on files as
+            unsafe { libc::setfsuid(65534) };
+            let r = prepare_target(t.to_str().unwrap(), true);
+            unsafe { libc::setfsuid(0) };
+            assert_eq!(r.is_ok(), ok, "owner {owner}: {r:?}");
+        }
         plat::set_mode(&shared, 0o755).unwrap();
         assert!(
             prepare_target(t.to_str().unwrap(), true).is_ok(),

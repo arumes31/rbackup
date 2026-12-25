@@ -119,18 +119,21 @@ pub(super) fn prepare_target(target: &str, create: bool) -> Result<PathBuf> {
     }
     let theirs = |m: &fs::Metadata| ![0, plat::euid()].contains(&plat::unix_meta(m).1);
     // A network share can report one fixed owner for everything, also for a file made just now:
-    // there an owner says nothing about who made a folder.
+    // there that owner says nothing about who made a folder. Any other owner still does: NFS that
+    // only maps root to nobody reports real users.
     let fixed_owner = || {
         let at = t.ancestors().find(|a| a.is_dir())?;
         let m = tempfile::tempfile_in(at).ok()?.metadata().ok()?;
-        theirs(&m).then(|| plat::device(&m))
+        theirs(&m).then(|| (plat::device(&m), plat::unix_meta(&m).1))
     };
     let foreign = |a: &Path| {
         let shared = a
             .parent()
             .and_then(|p| p.metadata().ok())
             .is_some_and(|m| plat::unix_meta(&m).0 & 0o002 != 0);
-        shared && a.metadata().is_ok_and(|m| theirs(&m) && fixed_owner() != Some(plat::device(&m)))
+        shared
+            && a.metadata()
+                .is_ok_and(|m| theirs(&m) && fixed_owner() != Some((plat::device(&m), plat::unix_meta(&m).1)))
     };
     if t.ancestors().any(foreign) {
         bail!("{target} belongs to another user in a folder everyone can write to: restore to a new folder, or one owned by root");
@@ -424,9 +427,13 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
 pub(super) fn restore_plan(entries: &[Entry], o: &RestoreOpts, rep: &mut Reporter) -> Result<serde_json::Value> {
     let (mut new, mut replace, mut skip, mut rename, mut bytes) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut shown = 0;
-    for e in entries.iter().filter(|e| e.kind != 'd') {
+    for e in entries {
         let dst = target_path(o.target, &e.path)?;
-        let action = if through_symlink(o.target, dst.parent().unwrap_or(&dst)) {
+        let refused = through_symlink(o.target, if e.kind == 'd' { &dst } else { dst.parent().unwrap_or(&dst) });
+        if e.kind == 'd' && !refused {
+            continue;
+        }
+        let action = if refused {
             skip += 1;
             "refuse (passes through a symlink below the target)"
         } else if dst.symlink_metadata().is_err() {

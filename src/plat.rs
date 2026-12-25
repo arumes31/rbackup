@@ -115,9 +115,9 @@ pub fn open_regular(p: &Path) -> io::Result<(File, Metadata)> {
         if !at.metadata()?.is_file() {
             return Err(io::Error::other("no longer a regular file"));
         }
-        // the file is held: only a missing /proc is "not found" here, and callers skip vanished files
+        // callers skip a file that is "not found" as vanished: a missing /proc must not look like that
         File::open(format!("/proc/self/fd/{}", at.as_raw_fd())).map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => io::Error::other("cannot read files without /proc"),
+            io::ErrorKind::NotFound if !Path::new("/proc/self/fd").exists() => io::Error::other("cannot read files without /proc"),
             _ => e,
         })?
     };
