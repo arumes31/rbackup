@@ -289,11 +289,10 @@ fn restore_pg(
     ids: ChunkIds,
     rep: &mut Reporter,
 ) -> Result<serde_json::Value> {
-    let dir = Path::new(target);
-    if dir.symlink_metadata().is_ok() && fs::read_dir(dir).map(|mut d| d.next().is_some()).unwrap_or(true) {
+    let dir = &prepare_target(target)?;
+    if fs::read_dir(dir).map(|mut d| d.next().is_some()).unwrap_or(true) {
         bail!("{target} exists and is not an empty directory");
     }
-    fs::create_dir_all(dir)?;
     plat::set_mode(dir, 0o700)?;
     // the base tar is unpacked while it downloads
     let (rd, mut wr) = std::io::pipe()?;

@@ -225,6 +225,27 @@ pub fn set_file_mode(f: &File, mode: u32) -> io::Result<()> {
     f.set_permissions(perm)
 }
 
+/// A new folder only this user can enter; fails when the name is taken. Windows: inherited ACLs.
+pub fn create_private_dir(p: &Path) -> io::Result<()> {
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut b = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(p)
+}
+
+/// Uid this process works as (Windows: 0, like the owner in `unix_meta`).
+#[cfg(unix)]
+pub fn euid() -> u32 {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(windows)]
+pub fn euid() -> u32 {
+    0
+}
+
 /// Creation mode of a new file (before the umask); Windows: inherited ACLs instead.
 #[cfg(unix)]
 pub fn create_mode(o: &mut OpenOptions, mode: u32) -> &mut OpenOptions {

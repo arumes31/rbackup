@@ -568,6 +568,52 @@ CREATE TABLE t (x int);"
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn writes_stay_in_the_folder_that_was_checked() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().canonicalize().unwrap().join("restore");
+        let elsewhere = d.path().join("elsewhere");
+        fs::create_dir_all(t.join("sub")).unwrap();
+        fs::create_dir(&elsewhere).unwrap();
+        let ts = t.to_str().unwrap();
+        for target in [ts, ""] {
+            let (_open, at) = pin(target, &t.join("sub")).unwrap();
+            fs::rename(t.join("sub"), t.join("moved")).unwrap();
+            plat::symlink(&elsewhere, t.join("sub")).unwrap();
+            fs::write(at.join("f"), "x").unwrap();
+            assert!(t.join("moved/f").exists());
+            assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+            assert!(pin(ts, &t.join("sub")).is_err(), "already swapped");
+            fs::remove_file(t.join("sub")).unwrap();
+            fs::rename(t.join("moved"), t.join("sub")).unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_target_another_user_prepared_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| plat::unix_meta(&fs::metadata(p).unwrap()).0 & 0o7777;
+        let shared = d.path().canonicalize().unwrap().join("shared");
+        fs::create_dir(&shared).unwrap();
+        plat::set_mode(&shared, 0o1777).unwrap();
+        let t = shared.join("restore");
+        for _ in 0..2 {
+            assert_eq!(prepare_target(t.to_str().unwrap()).unwrap(), t, "new, then its own");
+            assert_eq!(mode(&t), 0o700);
+        }
+        plat::symlink(&t, shared.join("link")).unwrap();
+        if plat::lchown(&t, 1000, 1000).is_err() || plat::lchown(&shared.join("link"), 1000, 1000).is_err() {
+            return; // not root: no folder of another user to test with
+        }
+        assert!(prepare_target(t.to_str().unwrap()).is_err());
+        assert!(prepare_target(t.join("below").to_str().unwrap()).is_err());
+        assert!(prepare_target(shared.join("link/x").to_str().unwrap()).is_err());
+        plat::set_mode(&shared, 0o755).unwrap();
+        assert!(prepare_target(t.to_str().unwrap()).is_ok(), "a user's folder elsewhere is a choice");
+    }
+
+    #[test]
     fn target_paths() {
         assert_eq!(target_path("", "/etc/x").unwrap(), PathBuf::from("/etc/x"));
         assert_eq!(target_path("/restore", "/etc/x").unwrap(), PathBuf::from("/restore/etc/x"));

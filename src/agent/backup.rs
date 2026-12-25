@@ -440,19 +440,12 @@ pub(super) fn backup(c: &Client, b: &BackupJob, rep: &mut Reporter) -> Result<se
     // unpredictable and created fresh: another local user cannot prepare it in advance
     let tmpdir = PathBuf::from(format!("/var/tmp/rbackup-{job}-{:016x}", rand::random::<u64>()));
     fs::create_dir_all("/var/tmp")?;
-    {
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut b = fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-        b.create(&tmpdir)?;
-    }
+    plat::create_private_dir(&tmpdir)?;
     // Staged database copies: private to the agent, and not a directory another user prepared.
     #[cfg(unix)]
     {
         let m = fs::symlink_metadata(&tmpdir)?;
-        // SAFETY: geteuid has no preconditions.
-        if !m.is_dir() || std::os::unix::fs::MetadataExt::uid(&m) != unsafe { libc::geteuid() } {
+        if !m.is_dir() || std::os::unix::fs::MetadataExt::uid(&m) != plat::euid() {
             bail!("{} is not a directory owned by the agent", tmpdir.display());
         }
         fs::set_permissions(&tmpdir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
