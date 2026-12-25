@@ -7,7 +7,7 @@ use std::ffi::CString;
 use std::fs;
 use std::io::{Seek, SeekFrom, Write};
 #[cfg(target_os = "linux")]
-use std::os::unix::ffi::OsStrExt;
+use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
@@ -53,9 +53,10 @@ pub fn read_xattrs(p: &Path) -> Vec<(String, String)> {
 }
 
 #[cfg(target_os = "linux")]
-/// Set extended attributes (after chown, which clears file capabilities). Returns how many
-/// failed (e.g. SELinux labels on a host without SELinux).
-pub fn write_xattrs(p: &Path, attrs: &[(String, String)]) -> usize {
+/// Set extended attributes (after chown, which clears file capabilities) through the open `file`,
+/// or on the link `p` itself. Returns how many failed (e.g. SELinux labels on a host without
+/// SELinux).
+pub fn write_xattrs(p: &Path, file: Option<&fs::File>, attrs: &[(String, String)]) -> usize {
     let Ok(c) = cpath(p) else { return attrs.len() };
     let mut failed = 0;
     for (name, val) in attrs {
@@ -63,8 +64,14 @@ pub fn write_xattrs(p: &Path, attrs: &[(String, String)]) -> usize {
             failed += 1;
             continue;
         };
-        // SAFETY: valid C strings and a value buffer of the given length.
-        if unsafe { libc::lsetxattr(c.as_ptr(), cn.as_ptr(), v.as_ptr().cast(), v.len(), 0) } != 0 {
+        // SAFETY: an open file, valid C strings and a value buffer of the given length.
+        let r = unsafe {
+            match file {
+                Some(f) => libc::fsetxattr(f.as_raw_fd(), cn.as_ptr(), v.as_ptr().cast(), v.len(), 0),
+                None => libc::lsetxattr(c.as_ptr(), cn.as_ptr(), v.as_ptr().cast(), v.len(), 0),
+            }
+        };
+        if r != 0 {
             failed += 1;
         }
     }
@@ -73,10 +80,10 @@ pub fn write_xattrs(p: &Path, attrs: &[(String, String)]) -> usize {
 
 #[cfg(target_os = "linux")]
 /// Remove one extended attribute (ignored when it is not set).
-pub fn remove_xattr(p: &Path, name: &str) {
-    if let (Ok(c), Ok(n)) = (cpath(p), CString::new(name)) {
-        // SAFETY: valid C strings.
-        unsafe { libc::lremovexattr(c.as_ptr(), n.as_ptr()) };
+pub fn remove_xattr(f: &fs::File, name: &str) {
+    if let Ok(n) = CString::new(name) {
+        // SAFETY: an open file and a valid C string.
+        unsafe { libc::fremovexattr(f.as_raw_fd(), n.as_ptr()) };
     }
 }
 
@@ -88,12 +95,12 @@ pub fn read_xattrs(_: &Path) -> Vec<(String, String)> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn write_xattrs(_: &Path, attrs: &[(String, String)]) -> usize {
+pub fn write_xattrs(_: &Path, _: Option<&fs::File>, attrs: &[(String, String)]) -> usize {
     attrs.len()
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn remove_xattr(_: &Path, _: &str) {}
+pub fn remove_xattr(_: &fs::File, _: &str) {}
 
 /// Writes a file, leaving holes for runs of zero blocks (files that were sparse when backed up).
 pub struct SparseWriter {
@@ -548,9 +555,14 @@ tmpfs /srv/tmp tmpfs rw 0 0
         let p = d.path().join("f");
         fs::write(&p, b"x").unwrap();
         let attrs = vec![("user.rbackup".to_string(), hex::encode(b"v1\0bin"))];
-        if write_xattrs(&p, &attrs) > 0 {
+        if write_xattrs(&p, None, &attrs) > 0 {
             return; // filesystem without user xattrs (e.g. some overlay setups)
         }
+        assert_eq!(read_xattrs(&p), attrs);
+        let f = fs::File::open(&p).unwrap();
+        remove_xattr(&f, "user.rbackup");
+        assert_eq!(read_xattrs(&p), []);
+        assert_eq!(write_xattrs(&p, Some(&f), &attrs), 0);
         assert_eq!(read_xattrs(&p), attrs);
     }
 

@@ -96,29 +96,37 @@ fn foreign_link(p: &Path, depth: u8) -> bool {
 }
 
 /// Owner, mode, extended attributes and mtime (in that order: chown clears capabilities).
+/// `file` is the open file or folder: by the time its metadata is set, its name may lead
+/// elsewhere. None: `path` is a symlink (never followed), or a folder on Windows.
 /// Returns the number of extended attributes that could not be set.
-pub(super) fn set_meta(path: &Path, e: &Entry, symlink: bool, keep_owner: bool, strip_acls: bool) -> usize {
+pub(super) fn set_meta(path: &Path, file: Option<&fs::File>, e: &Entry, keep_owner: bool, strip_acls: bool) -> usize {
     let mut failed = 0;
     if keep_owner {
-        let _ = plat::lchown(path, e.uid, e.gid);
-        if !symlink {
-            let _ = plat::set_mode(path, e.mode);
+        if let Some(f) = file {
+            let _ = plat::set_file_owner(f, e.uid, e.gid);
+            let _ = plat::set_file_mode(f, e.mode);
             // A default ACL of the target directory is inherited by new files; the backup
             // recorded the real ACLs, so drop any the original did not have.
             if strip_acls {
                 for acl in ["system.posix_acl_access", "system.posix_acl_default"] {
                     if !e.xattrs.iter().any(|(n, _)| n == acl) {
-                        fsx::remove_xattr(path, acl);
+                        fsx::remove_xattr(f, acl);
                     }
                 }
             }
+        } else {
+            let _ = plat::lchown(path, e.uid, e.gid);
+            if e.kind != 'l' {
+                let _ = plat::set_mode(path, e.mode);
+            }
         }
-        failed = fsx::write_xattrs(path, &e.xattrs);
+        failed = fsx::write_xattrs(path, file, &e.xattrs);
     }
-    if symlink {
-        return failed;
-    }
-    let _ = plat::set_mtime(path, e.mtime);
+    let _ = match file {
+        Some(f) => plat::set_file_mtime(f, e.mtime),
+        None if e.kind != 'l' => plat::set_mtime(path, e.mtime),
+        None => Ok(()),
+    };
     failed
 }
 
@@ -246,15 +254,16 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
                     }
                 }
                 let tmp = dst.with_file_name(format!(".rbackup-tmp-{}", rand::random::<u64>()));
-                if e.kind == 'l' {
+                let file = if e.kind == 'l' {
                     plat::symlink(e.target.as_deref().unwrap_or(""), &tmp)?;
+                    None
                 } else {
                     // The default permissions (umask, default ACLs) are kept for restores without
                     // metadata, but the content stays owner-only until complete: a restored
                     // /etc/shadow must not be readable meanwhile. The file is still empty here.
                     let f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
                     let default_perm = f.metadata()?.permissions();
-                    plat::set_mode(&tmp, 0o600)?;
+                    plat::set_file_mode(&f, 0o600)?;
                     let written = if e.sparse {
                         let mut w = fsx::SparseWriter::new(f);
                         fetch_file(c, e, &mut w, limit.as_deref(), &mut done, Some(&*live), o.ids).and_then(|_| Ok(w.finish()?))
@@ -262,18 +271,21 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
                         let mut f = f;
                         fetch_file(c, e, &mut f, limit.as_deref(), &mut done, Some(&*live), o.ids).map(|_| f)
                     };
-                    match written {
-                        Ok(f) => f.sync_all()?,
+                    let f = match written {
+                        Ok(f) => f,
                         Err(err) => {
                             let _ = fs::remove_file(&tmp);
                             return Err(err);
                         }
-                    }
+                    };
+                    f.sync_all()?;
                     if o.no_meta {
-                        fs::set_permissions(&tmp, default_perm)?;
+                        f.set_permissions(default_perm)?;
                     }
-                }
-                xattr_failed += set_meta(&tmp, e, e.kind == 'l', !o.no_meta, o.strip_acls);
+                    Some(f)
+                };
+                xattr_failed += set_meta(&tmp, file.as_ref(), e, !o.no_meta, o.strip_acls);
+                drop(file); // Windows does not rename an open file
                 fs::rename(&tmp, &dst)?;
                 Ok(true)
             }
@@ -314,7 +326,10 @@ pub(super) fn restore(c: &Client, job: i64, o: &RestoreOpts, rep: &mut Reporter)
             ));
             continue;
         }
-        xattr_failed += set_meta(d, e, false, !o.no_meta, o.strip_acls);
+        match plat::open_dir(d) {
+            Ok(f) => xattr_failed += set_meta(d, f.as_ref(), e, !o.no_meta, o.strip_acls),
+            Err(err) => rep.log(format!("ERROR {}: {err}, metadata not set", d.display())),
+        }
     }
     if xattr_failed > 0 {
         rep.log(format!(

@@ -246,7 +246,8 @@ mod tests {
         let mut e = meta_entry("/f", &fs::metadata(&p).unwrap(), 'f');
         e.mtime = 1_700_000_000_123_456_789;
         assert!(!already_restored(&p, &e), "mtime not set yet: an unfinished file");
-        set_meta(&p, &e, false, false, false);
+        let f = fs::File::options().write(true).open(&p).unwrap();
+        set_meta(&p, Some(&f), &e, false, false);
         assert!(already_restored(&p, &e));
         e.size = 6;
         assert!(!already_restored(&p, &e));
@@ -522,6 +523,48 @@ CREATE TABLE t (x int);"
                 assert_eq!(fs::read(target.join("pitr_wal").join(segment)).unwrap(), b"wal");
             }
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn swapping_the_temp_file_does_not_redirect_its_metadata() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let (target, victim) = (d.path().join("restore"), d.path().join("host-file"));
+        fs::create_dir(&target).unwrap();
+        fs::write(&victim, "host").unwrap();
+        plat::set_mode(&victim, 0o600).unwrap();
+        let mut e = file_entry("/f".into(), 0, vec![], String::new(), 0);
+        (e.mode, e.hash) = (0o666, None);
+        let (t, v) = (target.clone(), victim.clone());
+        let c = serve(vec![(e, b"data".to_vec())], move || {
+            // what the owner of the folder can do while the file downloads
+            for f in fs::read_dir(&t).unwrap().flatten() {
+                fs::remove_file(f.path()).unwrap();
+                plat::symlink(&v, f.path()).unwrap();
+            }
+        });
+        for no_meta in [false, true] {
+            let o = RestoreOpts {
+                target: target.to_str().unwrap(),
+                overwrite: "overwrite",
+                bwlimit_kbit: 0,
+                dry_run: false,
+                no_meta,
+                strip_acls: false,
+                ids: ChunkIds::Plain,
+                resume: false,
+            };
+            restore(&c, 1, &o, &mut Reporter::new(&c, 1)).unwrap();
+            let m = fs::metadata(&victim).unwrap();
+            assert_eq!(m.permissions().mode() & 0o777, 0o600, "no_meta: {no_meta}");
+        }
+        plat::symlink(&target, d.path().join("folder")).unwrap();
+        assert!(
+            plat::open_dir(&d.path().join("folder")).is_err(),
+            "nor is a link taken for a folder"
+        );
+        assert!(plat::open_dir(&target).unwrap().is_some());
     }
 
     #[test]

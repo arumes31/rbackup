@@ -145,9 +145,25 @@ pub fn real_path(f: &File, p: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// Open the folder `p` itself, not a link's target. Windows: None (a folder's metadata is set by
+/// name there).
+#[cfg(unix)]
+pub fn open_dir(p: &Path) -> io::Result<Option<File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(p)
+        .map(Some)
+}
+
+#[cfg(windows)]
+pub fn open_dir(_: &Path) -> io::Result<Option<File>> {
+    Ok(None)
+}
+
 /// Set the modification time (ns since the epoch); also on read-only files and directories.
 pub fn set_mtime(p: &Path, ns: i64) -> io::Result<()> {
-    let t = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(ns.max(0) as u64);
     #[cfg(unix)]
     let f = File::open(p)?;
     // FILE_WRITE_ATTRIBUTES is enough to set times and is allowed on read-only files;
@@ -157,7 +173,11 @@ pub fn set_mtime(p: &Path, ns: i64) -> io::Result<()> {
         use std::os::windows::fs::OpenOptionsExt;
         OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(p)?
     };
-    f.set_modified(t)
+    set_file_mtime(&f, ns)
+}
+
+pub fn set_file_mtime(f: &File, ns: i64) -> io::Result<()> {
+    f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(ns.max(0) as u64))
 }
 
 /// A recorded mtime as this platform's filesystems keep it (Windows: 100 ns steps).
@@ -223,6 +243,16 @@ pub fn lchown(p: &Path, uid: u32, gid: u32) -> io::Result<()> {
 
 #[cfg(windows)]
 pub fn lchown(_: &Path, _: u32, _: u32) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn set_file_owner(f: &File, uid: u32, gid: u32) -> io::Result<()> {
+    std::os::unix::fs::fchown(f, Some(uid), Some(gid))
+}
+
+#[cfg(windows)]
+pub fn set_file_owner(_: &File, _: u32, _: u32) -> io::Result<()> {
     Ok(())
 }
 
