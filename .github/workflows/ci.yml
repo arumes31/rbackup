@@ -112,6 +112,24 @@ jobs:
           New-Item -ItemType Directory -Force C:\rbt | Out-Null
           $env:RBACKUP_TEST_DIR = 'C:\rbt'
           cargo test --locked -- --ignored snapshot_keeps
+      # A data folder that a user made first, with an entry of their own, has to end up closed.
+      - name: Installer takes over the data folder
+        shell: pwsh
+        run: |
+          $data = 'C:\ProgramData\rbackup'
+          New-Item -ItemType Directory -Force "$data\state" | Out-Null
+          Set-Content "$data\agent.json" '{}'
+          icacls $data /grant '*S-1-5-32-546:(OI)(CI)F' /Q
+          icacls "$data\agent.json" /grant '*S-1-1-0:F' /Q
+          # any program will do: the permissions do not depend on it
+          deploy\install-agent.ps1 -Exe C:\Windows\System32\whoami.exe
+          foreach ($p in $data, "$data\state", "$data\agent.json") {
+            $acl = Get-Acl $p
+            $who = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]).IdentityReference.Value | Sort-Object -Unique
+            $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+            "$p owner $owner access $who"
+            if ("$who" -ne 'S-1-5-18 S-1-5-32-544' -or $owner -ne 'S-1-5-32-544') { throw "$p is open to others" }
+          }
 
   web-ui:
     name: web UI (ESLint, unit tests)
@@ -264,7 +282,7 @@ jobs:
           path: ${{ runner.temp }}/rbackup-release
       - name: Install OCI image tooling
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo
-      - name: Copy without rebuilding and verify release tags
+      - name: Copy without rebuilding and verify the commit tag
         env:
           GH_TOKEN: ${{ github.token }}
           CANDIDATE_DIGEST: ${{ needs.release-candidate.outputs.digest }}
@@ -289,12 +307,7 @@ jobs:
           export REGISTRY_AUTH_FILE="$auth"
           skopeo copy --all --preserve-digests oci:layout:candidate "docker://$image:$revision_tag"
           test "$(manifest_digest "docker://$image:$revision_tag")" = "$CANDIDATE_DIGEST"
-          current_main
-          for tag in latest edge; do
-            skopeo copy --all --preserve-digests "docker://$image@$CANDIDATE_DIGEST" "docker://$image:$tag"
-            test "$(manifest_digest "docker://$image:$tag")" = "$CANDIDATE_DIGEST"
-          done
-      # only for the attestation push: skopeo above uses its own short-lived credentials file
+      # for the attestation push and the step after it; skopeo above uses its own credentials file
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -308,3 +321,17 @@ jobs:
           push-to-registry: true
           # storage records exist only for organization-owned repositories
           create-storage-record: false
+      # Last, so that latest and edge never point to an image without an attestation.
+      - name: Move latest and edge to the attested digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_DIGEST: ${{ needs.release-candidate.outputs.digest }}
+        run: |
+          image=ghcr.io/arumes31/rbackup
+          export REGISTRY_AUTH_FILE="$HOME/.docker/config.json"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          for tag in latest edge; do
+            skopeo copy --all --preserve-digests "docker://$image@$CANDIDATE_DIGEST" "docker://$image:$tag"
+            result=$(skopeo inspect --raw "docker://$image:$tag" | sha256sum)
+            test "sha256:${result%% *}" = "$CANDIDATE_DIGEST"
+          done

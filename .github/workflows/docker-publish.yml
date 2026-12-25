@@ -35,7 +35,15 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # adds latest for a stable version, not for a pre-release such as v1.2.3-rc.1
+      - name: Require the image that ci.yml tested for this commit
+        id: tested
+        run: |
+          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE:sha-${GITHUB_SHA:0:7}") || {
+            echo "::error::ci.yml has not published this commit: tag a commit of main after its CI run passed"
+            exit 1
+          }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      # adds latest for a stable version, not for a pre-release such as v1.2.3-rc.1; the sha tag is ci.yml's
       - name: Tags and labels
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
@@ -44,7 +52,6 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=sha
       - name: Build both platforms and push them without a tag
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -80,18 +87,15 @@ jobs:
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
           TAGS: ${{ steps.meta.outputs.tags }}
+          TESTED: ${{ steps.tested.outputs.digest }}
         run: |
           digest_of() {
-            docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$1" 2>/dev/null || true
+            docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$1"
           }
-          sha_tag="$IMAGE:sha-${GITHUB_SHA:0:7}"
-          tested=$(digest_of "$sha_tag")
           for tag in $TAGS; do
+            # latest follows main: move it only while it is ci.yml's build of this same commit
             case "$tag" in
-              # the build that ci.yml tested for this commit keeps the sha tag
-              "$sha_tag") if [ -n "$tested" ]; then continue; fi ;;
-              # latest follows main: move it only while it is ci.yml's build of this same commit
-              *:latest) if [ -z "$tested" ] || [ "$(digest_of "$tag")" != "$tested" ]; then continue; fi ;;
+              *:latest) if [ "$(digest_of "$tag")" != "$TESTED" ]; then continue; fi ;;
             esac
             docker buildx imagetools create --tag "$tag" "$IMAGE@$DIGEST"
             test "$(digest_of "$tag")" = "$DIGEST"
